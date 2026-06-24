@@ -76,9 +76,21 @@ func (s *HTTPServer) Shutdown(ctx context.Context) error {
 	return s.srv.Shutdown(ctx)
 }
 
-// wrap composes CORS → auth → request-log around a handler.
+// wrap composes CORS → auth → request-log → recover around a handler.
 func (s *HTTPServer) wrap(h http.HandlerFunc) http.Handler {
-	return s.corsMiddleware(s.authMiddleware(s.logMiddleware(h)))
+	return s.corsMiddleware(s.authMiddleware(s.logMiddleware(recoverMiddleware(h))))
+}
+
+// recoverMiddleware catches panics and writes a 500 envelope.
+func recoverMiddleware(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				WriteErr(w, CodeInternal, fmt.Sprintf("internal panic: %v", rec))
+			}
+		}()
+		next.ServeHTTP(w, r)
+	}
 }
 
 // ---- middleware -----------------------------------------------------------
@@ -158,19 +170,24 @@ func (r *statusRecorder) Write(b []byte) (int, error) {
 func (s *HTTPServer) logMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		rec := &statusRecorder{ResponseWriter: w}
-		next.ServeHTTP(rec, r)
-		latency := time.Since(start).Milliseconds()
-		code := 0
 		pageID := r.Header.Get("X-Page-Id")
 		action := r.Header.Get("X-Action-Or-Info")
+
+		// 记录请求开始日志，帮助诊断挂起请求
+		s.logger.Infof("=> %s %s page_id=%q action=%q", r.Method, r.URL.Path, pageID, action)
+
+		rec := &statusRecorder{ResponseWriter: w}
+		next.ServeHTTP(rec, r)
+
+		latency := time.Since(start).Milliseconds()
+		code := 0
 		if rec.captured != nil {
 			var env Envelope
 			if err := json.Unmarshal(rec.captured, &env); err == nil {
 				code = env.Code
 			}
 		}
-		s.logger.Infof("%s %s page_id=%q action=%q latency_ms=%d code=%d",
+		s.logger.Infof("<= %s %s page_id=%q action=%q latency_ms=%d code=%d",
 			r.Method, r.URL.Path, pageID, action, latency, code)
 	})
 }

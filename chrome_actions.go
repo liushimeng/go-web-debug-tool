@@ -18,9 +18,19 @@ import (
 // Each action receives the params map from the request body. We try to be
 // lenient with types: e.g. coordinates may arrive as float64 (JSON number).
 func DispatchAction(e *PageEntry, action string, params map[string]any) (any, error) {
+	return DispatchActionWithCtx(e.Ctx, e, action, params)
+}
+
+// DispatchActionWithCtx 使用指定的 context 执行 action，支持超时控制。
+func DispatchActionWithCtx(ctx context.Context, e *PageEntry, action string, params map[string]any) (any, error) {
 	if params == nil {
 		params = map[string]any{}
 	}
+	// 使用传入的 ctx 替换 e.Ctx，用于超时控制
+	origCtx := e.Ctx
+	e.Ctx = ctx
+	defer func() { e.Ctx = origCtx }()
+
 	switch action {
 	case "click":
 		return actClick(e, params)
@@ -211,10 +221,25 @@ func actInputText(e *PageEntry, p map[string]any) (any, error) {
 		return nil, err
 	}
 	text, _ := pStr(p, "text")
-	if err := runCDP(e.Ctx, chromedp.SendKeys(sel, text, chromedp.ByQuery)); err != nil {
+
+	// 支持 clear 参数，默认 true
+	clearField := true
+	if v, ok := p["clear"]; ok {
+		if b, ok2 := v.(bool); ok2 {
+			clearField = b
+		}
+	}
+
+	var tasks []chromedp.Action
+	if clearField {
+		tasks = append(tasks, chromedp.Clear(sel, chromedp.ByQuery))
+	}
+	tasks = append(tasks, chromedp.SendKeys(sel, text, chromedp.ByQuery))
+
+	if err := runCDP(e.Ctx, tasks...); err != nil {
 		return nil, wrapAction(err)
 	}
-	return map[string]any{"selector": sel, "text": text}, nil
+	return map[string]any{"selector": sel, "text": text, "clear": clearField}, nil
 }
 
 func actUploadFile(e *PageEntry, p map[string]any) (any, error) {
@@ -276,7 +301,7 @@ func actHistory(e *PageEntry, delta int) (any, error) {
 	return map[string]any{"delta": delta}, nil
 }
 
-func actReload(e *PageEntry, p map[string]any) (any, error) {
+func actReload(e *PageEntry, _ map[string]any) (any, error) {
 	if err := runCDP(e.Ctx, chromedp.Reload()); err != nil {
 		return nil, wrapAction(err)
 	}
@@ -304,9 +329,13 @@ func actWait(e *PageEntry, p map[string]any) (any, error) {
 }
 
 func actEvalJS(e *PageEntry, p map[string]any) (any, error) {
-	script, err := pStrReq(p, "script")
+	// 兼容文档中的 expression 字段和旧版 script 字段
+	script, err := pStrReq(p, "expression")
 	if err != nil {
-		return nil, err
+		script, err = pStrReq(p, "script")
+		if err != nil {
+			return nil, err
+		}
 	}
 	var result any
 	if err := runCDP(e.Ctx, chromedp.Evaluate(script, &result)); err != nil {

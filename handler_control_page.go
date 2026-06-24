@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"time"
 )
 
 type controlReq struct {
@@ -46,7 +48,11 @@ func ControlPageHandler(s *HTTPServer) http.HandlerFunc {
 		// Snapshot page ids before the action so we can detect spawned tabs.
 		before := s.pm.IDs()
 
-		result, err := DispatchAction(entry, req.Action, req.Params)
+		// 使用带超时的 context 执行 action，避免无限挂起
+		actionCtx, actionCancel := context.WithTimeout(entry.Ctx, time.Duration(s.cfg.PageTimeoutSeconds)*time.Second)
+		defer actionCancel()
+
+		result, err := DispatchActionWithCtx(actionCtx, entry, req.Action, req.Params)
 		if err != nil {
 			switch {
 			case errors.Is(err, ErrInvalidParam):

@@ -5,6 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -258,16 +261,31 @@ func (pm *PageManager) Get(id string) (*PageEntry, error) {
 // Close cancels & removes a page from the registry.
 func (pm *PageManager) Close(id string) error {
 	pm.mu.Lock()
-	defer pm.mu.Unlock()
 	e, ok := pm.entries[id]
 	if !ok {
+		pm.mu.Unlock()
 		return ErrPageNotFound
 	}
+	// 先从注册表移除，避免后续请求访问
+	delete(pm.entries, id)
+	pm.mu.Unlock()
+
 	if e.Cancel != nil {
 		e.Cancel()
 	}
 	e.State = PageStateClosed
-	delete(pm.entries, id)
+
+	// 如果使用了自定义 UserDataDir，等待 Chrome 进程退出并清理锁文件
+	if pm.cfg != nil && pm.cfg.ChromeUserDataDir != "" {
+		// 给 Chrome 一点时间优雅退出
+		time.Sleep(500 * time.Millisecond)
+		// 清理可能的残留锁文件
+		singletonLock := filepath.Join(pm.cfg.ChromeUserDataDir, "SingletonLock")
+		if _, err := os.Stat(singletonLock); err == nil {
+			_ = os.Remove(singletonLock)
+		}
+	}
+
 	return nil
 }
 
@@ -351,17 +369,18 @@ func (pm *PageManager) attachListeners(e *PageEntry) {
 	chromedp.ListenTarget(e.Ctx, func(ev any) {
 		switch v := ev.(type) {
 		case *runtime.EventConsoleAPICalled:
-			text := ""
+			var sb strings.Builder
 			for i, arg := range v.Args {
 				if i > 0 {
-					text += " "
+					sb.WriteString(" ")
 				}
 				if arg.Value != nil {
-					text += string(arg.Value)
+					sb.Write(arg.Value)
 				} else if arg.Description != "" {
-					text += arg.Description
+					sb.WriteString(arg.Description)
 				}
 			}
+			text := sb.String()
 			e.mu.Lock()
 			e.console.push(ConsoleEvent{
 				Timestamp: time.Now().UTC(),

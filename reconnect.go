@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/chromedp/chromedp"
 )
@@ -36,8 +37,15 @@ func isDisconnect(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
-	// chromedp wraps disconnects in a "websocket: close" / "context canceled"
-	// — we treat any unknown error as non-disconnect, only retry the explicit
-	// cancellation cases above.
+	// 增强：检查 chromedp 常见的断开错误
+	errStr := err.Error()
+	if strings.Contains(errStr, "websocket: close") ||
+		strings.Contains(errStr, "cdp: no targets") ||
+		strings.Contains(errStr, "context canceled") ||
+		strings.Contains(errStr, "connection refused") ||
+		strings.Contains(errStr, "net/http: request canceled") ||
+		strings.Contains(errStr, "page load error") {
+		return true
+	}
 	return false
 }
