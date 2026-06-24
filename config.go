@@ -1,0 +1,175 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+// Config mirrors the JSON object stored in GoWebDebugTool.conf.
+// Keys MUST match the shared spec exactly.
+type Config struct {
+	ListenHost         string   `json:"listen_host"`
+	ListenPort         int      `json:"listen_port"`
+	AutoConnect        bool     `json:"auto_connect"`
+	RemoteDebugURL     string   `json:"remote_debug_url"`
+	AuthToken          string   `json:"auth_token"`
+	AllowOrigins       []string `json:"allow_origins"`
+	LogFile            string   `json:"log_file"`
+	LogLevel           string   `json:"log_level"`
+	PIDFile            string   `json:"pid_file"`
+	PageTimeoutSeconds int      `json:"page_timeout_seconds"`
+	ChromeHeadless     bool     `json:"chrome_headless"`
+	ChromeUserDataDir  string   `json:"chrome_user_data_dir"`
+	MaxPages           int      `json:"max_pages"`
+}
+
+// DefaultConfig returns a *Config with the spec's default values.
+func DefaultConfig() *Config {
+	return &Config{
+		ListenHost:         "localhost",
+		ListenPort:         28999,
+		AutoConnect:        false,
+		RemoteDebugURL:     "",
+		AuthToken:          "",
+		AllowOrigins:       []string{"*"},
+		LogFile:            "./GoWebDebugTool.log",
+		LogLevel:           "info",
+		PIDFile:            "./GoWebDebugTool.pid",
+		PageTimeoutSeconds: 30,
+		ChromeHeadless:     false,
+		ChromeUserDataDir:  "",
+		MaxPages:           32,
+	}
+}
+
+// LoadOrCreateConfig loads the JSON config from path; if the file does not
+// exist it is created with defaults. Missing keys in an existing file are
+// filled with defaults and the file is re-written (pretty). Syntax errors
+// abort with a clear message — never silently overwrite.
+func LoadOrCreateConfig(path string) (*Config, error) {
+	cfg := DefaultConfig()
+
+	if path == "" {
+		path = "./GoWebDebugTool.conf"
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("read config %s: %w", path, err)
+		}
+		// File missing: write defaults.
+		if err := writeConfig(path, cfg); err != nil {
+			return nil, fmt.Errorf("write default config %s: %w", path, err)
+		}
+		return cfg, nil
+	}
+
+	// Decode into a generic map first so we can detect which keys are present.
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		line := offendingLine(raw, err)
+		return nil, fmt.Errorf("invalid JSON in config file %s (near line %d): %v", path, line, err)
+	}
+
+	if err := json.Unmarshal(raw, cfg); err != nil {
+		line := offendingLine(raw, err)
+		return nil, fmt.Errorf("invalid JSON in config file %s (near line %d): %v", path, line, err)
+	}
+
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid config %s: %w", path, err)
+	}
+
+	// Round-trip: write back so missing keys appear with their defaults.
+	if err := writeConfig(path, cfg); err != nil {
+		return nil, fmt.Errorf("rewrite config %s: %w", path, err)
+	}
+
+	return cfg, nil
+}
+
+// Validate checks required invariants per the spec.
+func (c *Config) Validate() error {
+	if c.ListenPort < 1 || c.ListenPort > 65535 {
+		return fmt.Errorf("listen_port must be in 1..65535 (got %d)", c.ListenPort)
+	}
+	switch c.LogLevel {
+	case "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("log_level must be one of debug|info|warn|error (got %q)", c.LogLevel)
+	}
+	if c.MaxPages < 1 {
+		return fmt.Errorf("max_pages must be >= 1 (got %d)", c.MaxPages)
+	}
+	if c.PageTimeoutSeconds < 1 {
+		return fmt.Errorf("page_timeout_seconds must be >= 1 (got %d)", c.PageTimeoutSeconds)
+	}
+	if c.AllowOrigins == nil {
+		c.AllowOrigins = []string{"*"}
+	}
+	if c.LogFile == "" {
+		c.LogFile = "./GoWebDebugTool.log"
+	}
+	if c.PIDFile == "" {
+		c.PIDFile = "./GoWebDebugTool.pid"
+	}
+	if c.ListenHost == "" {
+		c.ListenHost = "localhost"
+	}
+	return nil
+}
+
+func writeConfig(path string, cfg *Config) error {
+	if d := filepath.Dir(path); d != "" && d != "." {
+		_ = os.MkdirAll(d, 0o755)
+	}
+	buf, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, buf, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// offendingLine attempts to extract a line number from a json error.
+func offendingLine(raw []byte, err error) int {
+	var syn *json.SyntaxError
+	var typ *json.UnmarshalTypeError
+	var off int64
+	if jsonErrAs(err, &syn) {
+		off = syn.Offset
+	} else if jsonErrAs(err, &typ) {
+		off = typ.Offset
+	} else {
+		return 0
+	}
+	line := 1
+	for i := int64(0); i < off && i < int64(len(raw)); i++ {
+		if raw[i] == '\n' {
+			line++
+		}
+	}
+	return line
+}
+
+func jsonErrAs(err error, target any) bool {
+	switch t := target.(type) {
+	case **json.SyntaxError:
+		if v, ok := err.(*json.SyntaxError); ok {
+			*t = v
+			return true
+		}
+	case **json.UnmarshalTypeError:
+		if v, ok := err.(*json.UnmarshalTypeError); ok {
+			*t = v
+			return true
+		}
+	}
+	return false
+}

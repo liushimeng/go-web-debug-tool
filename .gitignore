@@ -1,0 +1,7 @@
+GoWebDebugTool
+GoWebDebugTool.log
+GoWebDebugTool.pid
+*.test
+*.out
+.DS_Store
+coverage.txt

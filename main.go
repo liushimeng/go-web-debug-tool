@@ -1,0 +1,173 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+)
+
+// Version is the build version tag (overridable via -ldflags).
+var Version = "0.1.0"
+
+func main() {
+	var (
+		flagDaemon  bool
+		flagStop    bool
+		flagConfig  string
+		flagVersion bool
+		flagHelp    bool
+	)
+	flag.BoolVar(&flagDaemon, "d", false, "daemon mode (restart if already running)")
+	flag.BoolVar(&flagStop, "u", false, "stop the running service via PID file")
+	flag.StringVar(&flagConfig, "c", "./GoWebDebugTool.conf", "config file path")
+	flag.BoolVar(&flagVersion, "v", false, "print version and exit")
+	flag.BoolVar(&flagHelp, "h", false, "print help and exit")
+	flag.Parse()
+
+	if flagHelp {
+		printHelp()
+		return
+	}
+	if flagVersion {
+		fmt.Printf("GoWebDebugTool %s\n", Version)
+		return
+	}
+
+	cfg, err := LoadOrCreateConfig(flagConfig)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err.Error())
+		os.Exit(2)
+	}
+
+	if flagStop {
+		if err := stopService(cfg); err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			os.Exit(1)
+		}
+		fmt.Println("stopped")
+		return
+	}
+
+	if flagDaemon {
+		// In daemon mode, kill any existing PID, then re-exec ourselves
+		// detached. The respawned child runs in foreground mode but writes
+		// its PID to the file and ignores the controlling terminal.
+		if os.Getenv("GWDT_DAEMON_CHILD") == "" {
+			if err := killExisting(cfg); err != nil {
+				fmt.Fprintln(os.Stderr, err.Error())
+				os.Exit(1)
+			}
+			if err := relaunchDetached(flagConfig); err != nil {
+				fmt.Fprintln(os.Stderr, err.Error())
+				os.Exit(1)
+			}
+			fmt.Println("started (daemon)")
+			return
+		}
+		// Child: fall through to normal run, but write our PID.
+	}
+
+	// Write PID (foreground or daemon-child).
+	if err := WritePID(cfg.PIDFile, os.Getpid()); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: cannot write PID file: %v\n", err)
+	}
+	defer ClearPID(cfg.PIDFile)
+
+	logger := NewLogger(cfg.LogLevel, cfg.LogFile)
+	defer logger.Close()
+	logger.Infof("GoWebDebugTool %s starting (pid=%d)", Version, os.Getpid())
+
+	pm := NewPageManager(cfg, logger)
+	server := NewHTTPServer(cfg, logger, pm)
+
+	// graceful shutdown
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- server.Start()
+	}()
+
+	select {
+	case sig := <-sigCh:
+		logger.Infof("received signal %s — shutting down", sig)
+	case err := <-errCh:
+		if err != nil {
+			logger.Errorf("server error: %v", err)
+		}
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		logger.Errorf("http shutdown: %v", err)
+	}
+	pm.Shutdown()
+	logger.Infof("shutdown complete")
+}
+
+func printHelp() {
+	fmt.Println(`GoWebDebugTool — MCP-style HTTP service driving Chrome via CDP.
+
+Usage:
+  GoWebDebugTool          run in foreground
+  GoWebDebugTool -d       daemon mode (restart if already running)
+  GoWebDebugTool -u       stop the running service
+  GoWebDebugTool -c PATH  alternate config path
+  GoWebDebugTool -v       print version
+  GoWebDebugTool -h       print this help`)
+}
+
+func stopService(cfg *Config) error {
+	pid, err := ReadPID(cfg.PIDFile)
+	if err != nil {
+		return fmt.Errorf("read PID file: %w", err)
+	}
+	if pid == 0 {
+		return fmt.Errorf("no PID file at %s; service not running", cfg.PIDFile)
+	}
+	if err := KillByPID(pid, 5*time.Second); err != nil {
+		return fmt.Errorf("kill pid %d: %w", pid, err)
+	}
+	return ClearPID(cfg.PIDFile)
+}
+
+func killExisting(cfg *Config) error {
+	pid, err := ReadPID(cfg.PIDFile)
+	if err != nil || pid == 0 {
+		return nil
+	}
+	if !PIDAlive(pid) {
+		return ClearPID(cfg.PIDFile)
+	}
+	if err := KillByPID(pid, 5*time.Second); err != nil {
+		return err
+	}
+	return ClearPID(cfg.PIDFile)
+}
+
+func relaunchDetached(configPath string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	abs, _ := filepath.Abs(configPath)
+	cmd := exec.Command(exe, "-d", "-c", abs)
+	cmd.Env = append(os.Environ(), "GWDT_DAEMON_CHILD=1")
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	cmd.Stdin = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	// Release so the child outlives us.
+	return cmd.Process.Release()
+}

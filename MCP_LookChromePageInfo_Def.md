@@ -1,0 +1,263 @@
+# MCP_LookChromePageInfo_Def — 查询 Chrome 页面信息
+
+## 1. 用途
+
+只读地查询指定 `page_id` 页面的运行时信息：Console 日志、网络请求、DOM 快照、Cookies、Storage、
+性能 Trace、Lighthouse 报告、截图、关键指标等。不会修改页面状态。
+
+本接口是 Agent 在执行交互动作之后 **观察结果** 的主入口，与 `/ControlChromePage` 形成「写 / 读」对偶。
+
+## 2. URL
+
+```
+POST http://<listen_host>:<listen_port>/LookChromePageInfo
+Content-Type: application/json
+```
+
+认证规则同 [`MCP_Proc_Def.md`](./MCP_Proc_Def.md) 第 3 节。
+
+## 3. Request Body 参数表
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `page_id` | string | 是 | 目标页面 ID。 |
+| `info` | string | 是 | 信息种类，见下表。 |
+| `params` | object | 否 | 该信息种类的查询参数；无参数时可省略或传 `{}`。 |
+
+## 4. 支持的 info 与 params
+
+| info | params 字段 | 返回 `data.data` 概述 |
+|------|-------------|------------------------|
+| `console` | `level` (string[], 可选: `"log"/"info"/"warn"/"error"`), `limit` (int, 默认 100, 上限 500), `since` (RFC3339, 可选) | 控制台日志数组 |
+| `network` | `method` (string[], 可选), `status_min`/`status_max` (int, 可选), `url_contains` (string, 可选), `limit` (默认 100, 上限 500) | 网络请求/响应数组 |
+| `elements` | `selector` (string, 必填), `attrs` (string[], 可选) | 匹配元素的属性 / 文本 / 边界框 |
+| `dom` | `selector` (可选, 默认 `html`), `max_depth` (int, 默认 5) | 子树 outerHTML 与简化 JSON tree |
+| `localstorage` | `keys` (string[], 可选) | `{ key: value }` |
+| `sessionstorage` | `keys` (string[], 可选) | `{ key: value }` |
+| `cookies` | `name` (string, 可选), `domain` (string, 可选) | Cookie 数组 |
+| `performance` | `action` (string, 必填: `"start"`/`"stop"`), `categories` (string[], 可选) | 见下 4.1 |
+| `lighthouse` | `categories` (string[], 默认全部), `form_factor` (`"mobile"`/`"desktop"`, 默认 `"desktop"`) | 见下 4.2 |
+| `screenshot` | `full_page` (bool, 默认 `false`), `format` (`"png"`/`"jpeg"`), `quality` (int) | `{ image_base64, format, width, height }` |
+| `metrics` | — | 浏览器即时指标 (`Timestamp`, `JSHeapUsedSize`, `LayoutCount` 等) |
+| `page_meta` | — | `{ url, title, ready_state, viewport, user_agent, created_at }` |
+
+### 4.1 `performance` — Performance Trace
+
+通过 `params.action` 控制采集生命周期：
+
+- `params.action = "start"`：服务端开始记录 CDP Tracing；返回 `{ "tracing": true }`。
+- `params.action = "stop"`：停止并返回采集到的 trace JSON (`{ "trace": {...}, "duration_ms": 1234 }`)。
+
+可选 `params.categories` 限定 Tracing 类别 (例如 `["devtools.timeline", "v8"]`)。
+若在未 start 的情况下 stop，返回 `1001`；若重复 start，已在跑的会先 stop 再 start 并在响应里附 `restarted: true` 标记。
+
+### 4.2 `lighthouse` — 性能审计
+
+服务端通过外部 **Lighthouse CLI** (Node.js 工具链) 调用。若环境未安装 `lighthouse` 命令，
+将返回 `2002` 并在 `message` 中提示「lighthouse CLI not found」。
+建议在 Agent 侧将 lighthouse 标记为「可选能力」，失败时回退到 `performance` + `metrics`。
+
+返回结构 (`data.data`)：
+
+```json
+{
+  "report": { ... 原始 Lighthouse JSON ... },
+  "scores": {
+    "performance": 0.92,
+    "accessibility": 0.95,
+    "best-practices": 0.93,
+    "seo": 1.0
+  }
+}
+```
+
+## 5. Response Body 数据结构
+
+```json
+{
+  "code": 0,
+  "message": "ok",
+  "data": {
+    "info": "console",
+    "data": [ ... info-specific payload ... ]
+  }
+}
+```
+
+- `data.info`：回显请求的 `info`，便于客户端解析。
+- `data.data`：按上表语义返回。
+
+## 6. 行为说明
+
+1. 服务端从 `page_manager` 查找 `page_id`，未找到返回 `2000`。
+2. Console / Network 直接从环形缓冲读取，**不发起新的浏览器请求**，性能开销可忽略。
+3. `dom`/`elements`/`localstorage` 等通过 CDP 现场查询，受 `page_timeout_seconds` 控制。
+4. `performance start/stop` 必须成对调用；若 Agent 中途崩溃未 stop，下次 `start` 会自动收尾旧 trace。
+5. `lighthouse` 为长耗时操作 (10-60 秒)，Agent 应放宽客户端 HTTP 超时。
+
+## 7. 错误码示例
+
+| Code | 触发条件 |
+|------|----------|
+| 1000 | 请求体不是合法 JSON |
+| 1001 | `info` 未知，或必填 `params` 缺失 (例如 `elements.selector`, `performance.action`) |
+| 1002 | 未通过认证 |
+| 2000 | `page_id` 不存在 |
+| 2001 | CDP 断开 |
+| 2002 | 查询失败：selector 无匹配 / lighthouse CLI 缺失 / trace 状态机异常 |
+| 2003 | 页面崩溃 |
+| 3000 | 内部错误 |
+
+错误响应示例：
+
+```json
+{
+  "code": 2002,
+  "message": "lighthouse CLI not found in PATH",
+  "data": null
+}
+```
+
+## 8. 调用示例
+
+### 8.1 读取 Console (仅 error 级别)
+
+请求：
+
+```json
+{
+  "page_id": "p_8f2a3c91",
+  "info": "console",
+  "params": { "level": ["error"], "limit": 50 }
+}
+```
+
+响应：
+
+```json
+{
+  "code": 0,
+  "message": "ok",
+  "data": {
+    "info": "console",
+    "data": [
+      {
+        "level": "error",
+        "text": "Uncaught TypeError: x is undefined",
+        "url": "https://example.com/app.js",
+        "line": 128,
+        "ts": "2026-06-24T09:15:21Z"
+      }
+    ]
+  }
+}
+```
+
+### 8.2 抓最近 100 条 Network
+
+请求：
+
+```json
+{
+  "page_id": "p_8f2a3c91",
+  "info": "network",
+  "params": { "limit": 100, "status_min": 400 }
+}
+```
+
+### 8.3 Performance Trace 全流程
+
+启动：
+
+```json
+{ "page_id": "p_8f2a3c91", "info": "performance", "params": { "action": "start" } }
+```
+
+停止并取结果：
+
+```json
+{ "page_id": "p_8f2a3c91", "info": "performance", "params": { "action": "stop" } }
+```
+
+响应：
+
+```json
+{
+  "code": 0,
+  "message": "ok",
+  "data": {
+    "info": "performance",
+    "data": { "trace": { "...": "..." }, "duration_ms": 4280 }
+  }
+}
+```
+
+### 8.4 Lighthouse 审计
+
+请求：
+
+```json
+{
+  "page_id": "p_8f2a3c91",
+  "info": "lighthouse",
+  "params": { "categories": ["performance", "seo"], "form_factor": "mobile" }
+}
+```
+
+### 8.5 截图 (full page)
+
+请求：
+
+```json
+{
+  "page_id": "p_8f2a3c91",
+  "info": "screenshot",
+  "params": { "full_page": true, "format": "png" }
+}
+```
+
+响应：
+
+```json
+{
+  "code": 0,
+  "message": "ok",
+  "data": {
+    "info": "screenshot",
+    "data": {
+      "image_base64": "iVBORw0KGgo...",
+      "format": "png",
+      "width": 1280,
+      "height": 4200
+    }
+  }
+}
+```
+
+### 8.6 页面元信息
+
+请求：
+
+```json
+{ "page_id": "p_8f2a3c91", "info": "page_meta" }
+```
+
+响应：
+
+```json
+{
+  "code": 0,
+  "message": "ok",
+  "data": {
+    "info": "page_meta",
+    "data": {
+      "url": "https://example.com/",
+      "title": "Example Domain",
+      "ready_state": "complete",
+      "viewport": { "width": 1280, "height": 800 },
+      "user_agent": "Mozilla/5.0 ...",
+      "created_at": "2026-06-24T09:14:55Z"
+    }
+  }
+}
+```

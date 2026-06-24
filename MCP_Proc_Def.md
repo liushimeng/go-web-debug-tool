@@ -1,0 +1,204 @@
+# GoWebDebugTool — Agent 接入主文档 (MCP_Proc_Def)
+
+> 本文件是所有外部 Agent / MCP 客户端接入 **GoWebDebugTool** 的权威入口文档。
+> 修改任何 HTTP 接口字段、错误码或配置项前，必须先同步本文件与对应的 `MCP_*_Def.md`。
+
+---
+
+## 1. 服务概览
+
+**GoWebDebugTool** 是一个以 Go 实现、对接 Chrome DevTools Protocol (CDP) 的本地 HTTP 调试服务，
+专门用于让具备工具调用能力的 LLM Agent (例如 Claude Code、Kilo、其它基于 MCP 协议的 Agent)
+**远程驱动真实 Chrome 浏览器**进行页面浏览、调试、数据采集与自动化操作。
+
+### 它解决的问题
+- Agent 在「写代码 — 看效果」的闭环中无法直接观察浏览器渲染状态。
+- 传统 Headless 工具只能跑无头浏览器，不利于人工旁观与多 Tab 调试。
+- 各家 Agent 实现自己的 CDP 客户端，重复造轮子、能力不齐、稳定性参差。
+
+### 它服务的角色
+- **主 Agent** (Orchestrator)：负责拆解任务、维护页面索引、最终把结果汇总给用户。
+- **SubAgent** (Worker)：在主 Agent 调度下持有 1-2 个 `page_id`，专注完成局部交互。
+- **DevOps / 开发者**：通过命令行直接 `curl` 接口排查问题。
+
+### 核心特性
+- 单进程常驻、本地监听 (默认 `localhost:28999`)，零外部依赖。
+- 五个 RESTful 风格的接口，全部 `POST + application/json`，统一信封 `{code,message,data}`。
+- 内置 PID 文件 + 守护进程模式，支持热重启 (`-d`)、优雅停止 (`-u`)。
+- 自动追踪新开标签页 (`target.Created`)，把新页面的 `page_id` 通过 `spawned_page_id` 字段回传。
+- Console / Network 环形缓冲 (各 500 条)，供 Agent 按需拉取。
+
+---
+
+## 2. 启动与停止 (CLI)
+
+可执行文件名：`GoWebDebugTool`。
+
+| 命令 | 说明 |
+|------|------|
+| `./GoWebDebugTool` | 前台运行，日志输出到 `log_file`；适合开发与单测。 |
+| `./GoWebDebugTool -d` | 守护进程模式。若已有 PID 文件且进程存活，先 `SIGTERM`，等待最多 5 秒后 `SIGKILL`，再以分离方式重新拉起，并写入新的 `pid_file`。 |
+| `./GoWebDebugTool -u` | 通过 `pid_file` 停止正在运行的服务 (`SIGTERM` → 等待 → `SIGKILL`)，成功后删除 PID 文件。 |
+| `./GoWebDebugTool -c <path>` | 指定其他配置文件路径，默认 `./GoWebDebugTool.conf`。 |
+| `./GoWebDebugTool -v` | 输出版本号。 |
+| `./GoWebDebugTool -h` | 输出帮助。 |
+
+> `-d` 与 `-u` 不能同时使用。`-c` 与其余参数可叠加。
+
+**首次启动行为**：若 `GoWebDebugTool.conf` 不存在，会按默认值生成；若存在但语法非法 (JSON 解析失败)，
+不会被覆盖，进程以非零退出并在日志中明确指出错误所在行，等待人工修复。
+
+---
+
+## 3. 服务地址与认证
+
+- 监听地址：`http://<listen_host>:<listen_port>`，默认 `http://localhost:28999`。
+- 所有接口均为 `POST`，`Content-Type: application/json`。
+- 若配置文件中 `auth_token` 非空，则每个请求必须在 HTTP 头中携带其中之一：
+  - `Authorization: Bearer <token>`
+  - `X-Auth-Token: <token>`
+  否则返回错误码 `1002 Unauthorized`。
+- CORS 行为遵循配置 `allow_origins`，默认为 `["*"]`。
+
+---
+
+## 4. 全局响应信封
+
+**所有**接口 (含错误) 都返回如下 JSON 结构：
+
+```json
+{
+  "code": 0,
+  "message": "ok",
+  "data": { }
+}
+```
+
+- `code`：整数，`0` 表示成功，非零见下方错误码表。
+- `message`：人类可读的描述，调试用。
+- `data`：接口语义数据，错误时通常为 `null` 或附带诊断信息。
+
+### 错误码表 (与 spec 完全一致)
+
+| Code | 含义 | Agent 推荐动作 |
+|------|------|----------------|
+| 0    | Success | 正常处理 `data` |
+| 1000 | Invalid JSON body | 检查请求体语法，不要重试 |
+| 1001 | Missing/invalid parameter | 校对参数表，不要重试 |
+| 1002 | Unauthorized | 检查 `auth_token` 与请求头 |
+| 2000 | page_id not found | 先调用 `/ListChromePages` 恢复页面索引 |
+| 2001 | CDP disconnected / browser unreachable | 等待重连或重新调用 `/NewChromePage` |
+| 2003 | Page crashed | 关闭该 page，重新打开 |
+| 2002 | Action execution failed | 检查 selector / 参数，可有限重试 |
+| 3000 | Internal server error | 查看服务日志，必要时上报 |
+
+---
+
+## 5. 五个接口一览
+
+| 接口 | URL | 用途 | 详细文档 |
+|------|-----|------|----------|
+| 新建页面 | `POST /NewChromePage` | 打开一个新的 Chrome 页面/标签 | [`MCP_NewChromePage_Def.md`](./MCP_NewChromePage_Def.md) |
+| 控制页面 | `POST /ControlChromePage` | 在指定 page 上执行交互动作 | [`MCP_ControlChromePage_Def.md`](./MCP_ControlChromePage_Def.md) |
+| 查询页面 | `POST /LookChromePageInfo` | 读取页面信息 (Console / Network / DOM / 截图等) | [`MCP_LookChromePageInfo_Def.md`](./MCP_LookChromePageInfo_Def.md) |
+| 关闭页面 | `POST /CloseChromePage` | 关闭页面并释放 CDP 上下文 | [`MCP_CloseChromePage_Def.md`](./MCP_CloseChromePage_Def.md) |
+| 列出页面 | `POST /ListChromePages` | 枚举当前所有受管页面 | [`MCP_ListChromePages_Def.md`](./MCP_ListChromePages_Def.md) |
+
+> 所有 `page_id` 形如 `p_xxxxxxxx`，8 位以上随机后缀，由服务端生成，Agent 必须把它视为不透明字符串。
+
+---
+
+## 6. 典型调用流程
+
+### 6.1 单页面基础流程
+
+1. **`POST /ListChromePages`** — Agent 启动 (或失联恢复) 时先列出当前页面，避免重复打开。
+2. **`POST /NewChromePage`** — `{ "url": "https://example.com" }`，拿到 `page_id`。
+3. **`POST /ControlChromePage`** — 多次调用：
+   - `action: "input_text"` 填表单
+   - `action: "click"` 点击提交
+4. **`POST /LookChromePageInfo`** — `info: "screenshot"` / `info: "console"` / `info: "network"`，
+   读取页面状态作为下一步决策依据。
+5. **`POST /CloseChromePage`** — 任务结束后释放资源。
+
+### 6.2 多标签页 (Agent 编排) 流程
+
+1. **`POST /NewChromePage`** — 打开主页面 A，记录 `page_id_A`。
+2. **`POST /ControlChromePage`** — 在 A 上 `action: "click"` 一个会打开新标签的链接。
+3. 响应里出现 `spawned_page_id = page_id_B` — Agent 必须把 B 也纳入索引。
+4. 主 Agent **可选**：把 B 的后续操作派发给一个 SubAgent (详见 [`AGENT.md`](./AGENT.md))。
+5. 主 Agent 同时在 A 上继续操作 (例如 `/LookChromePageInfo info=network` 抓接口)。
+6. 流程结束后对所有 `page_id` 调用 `/CloseChromePage`，再 `/ListChromePages` 校验是否归零。
+
+---
+
+## 7. SubAgent 协作建议
+
+主 Agent **应该**派生 SubAgent 的典型场景：
+
+- **每页面隔离**：≥2 个页面联动 (例如登录页 + 业务页 + iframe 站外回调)，每个 SubAgent 持有 1-2 个 `page_id`。
+- **长流程**：单一业务流程超过 10 个连续步骤 (表单填写、上传、等待、断言)，避免主 Agent 上下文爆炸。
+- **多页面并行采集**：需要同时抓多个页面的 Console / Network，每个 SubAgent 一份摘要回流。
+
+派生原则与契约的形式化定义参见 [`AGENT.md`](./AGENT.md) 第 4 节「SubAgent 任务拆分标准」。
+
+---
+
+## 8. 异常处理与重连
+
+| 现象 | 错误码 | 推荐处理 |
+|------|--------|----------|
+| Chrome 进程崩溃 / CDP socket 关闭 | `2001` | 服务端会自动重试一次重建 allocator；Agent 收到 `2001` 后建议等待 1-3 秒，再调用 `/ListChromePages` 看页面是否仍存活；若不在，则重新 `/NewChromePage`。 |
+| 单页崩溃 (Tab `Aw, Snap!`) | `2003` | 该 `page_id` 已失效；Agent 必须调用 `/CloseChromePage` 清理，再开新页。 |
+| `2000` | `page_id` 已不存在 | 大多由本端缓存过期导致；调用 `/ListChromePages` 同步真实状态。 |
+
+> 主 Agent **不应**对 `2001/2003` 无限重试；建议 3 次重连失败后将错误上抛给用户。
+
+---
+
+## 9. 日志与可观测性
+
+- 日志文件路径：配置项 `log_file`，默认 `./GoWebDebugTool.log`。
+- 日志级别：`log_level`，可选 `debug / info / warn / error`，默认 `info`。
+- 每个 HTTP 请求都会记录一条结构化日志，至少包含：
+  - `method`、`path`
+  - `page_id` (若有)
+  - `action` 或 `info` (若有)
+  - `latency_ms`
+  - 返回的 `code`
+- `debug` 级别下，错误日志附带完整 stack trace。
+- Agent 可通过 SSH/文件系统挂载读取日志，**不建议**通过 HTTP 接口暴露日志内容。
+
+---
+
+## 10. 配置文件参考
+
+配置文件默认路径：`./GoWebDebugTool.conf`，纯 JSON。
+
+| 键名 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `listen_host` | string | `"localhost"` | HTTP 监听地址 |
+| `listen_port` | int | `28999` | 监听端口 (1-65535) |
+| `auto_connect` | bool | `false` | 是否在启动时自动连接 `remote_debug_url` |
+| `remote_debug_url` | string | `""` | 已有 Chrome 的远程调试 URL (例如 `http://127.0.0.1:9222`) |
+| `auth_token` | string | `""` | 非空则启用 Bearer Token 校验 |
+| `allow_origins` | []string | `["*"]` | CORS 白名单 |
+| `log_file` | string | `"./GoWebDebugTool.log"` | 日志文件路径 |
+| `log_level` | string | `"info"` | `debug / info / warn / error` |
+| `pid_file` | string | `"./GoWebDebugTool.pid"` | 守护模式下的 PID 文件 |
+| `page_timeout_seconds` | int | `30` | 单次动作超时 |
+| `chrome_headless` | bool | `false` | 是否以 Headless 模式启动 |
+| `chrome_user_data_dir` | string | `""` | 自定义用户数据目录；空则使用临时目录 |
+| `max_pages` | int | `32` | 同时受管的最大页面数 |
+
+> 启动时会进行校验：端口范围、`log_level` 取值、`max_pages >= 1`；任何不合法都会被回退为默认值并写回磁盘。
+> **JSON 语法错误**则视为致命错误：进程拒绝启动，不覆盖文件，等待人工修复。
+
+---
+
+## 11. 版本与维护
+
+- 版本号通过 `-v` 输出；遵循语义化版本。
+- 开发、构建、测试与目录约定参见 [`CLAUDE.md`](./CLAUDE.md) 中的 SOP。
+- 任何对接口字段、错误码、行为的变更必须同步本文件与对应的 `MCP_*_Def.md`，
+  并在 PR 中显式列出 (这是 CLAUDE.md 内部 SOP 的强制项)。
