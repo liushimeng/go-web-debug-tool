@@ -99,6 +99,13 @@ type PageEntry struct {
 	mu      sync.Mutex
 	console *ringBuf[ConsoleEvent]
 	network *ringBuf[NetworkEvent]
+
+	// actionMu serializes action execution on this entry. It guards the
+	// (ctx, params, state) triple against concurrent requests on the same
+	// page_id — chromedp is not safe for interleaved Run()s on a single
+	// browser context. While held, the caller is free to swap entry-local
+	// state (Ctx, etc.) without racing.
+	actionMu sync.Mutex
 }
 
 // CreateCtxFunc is the (injectable) function that spins up a chromedp ctx for

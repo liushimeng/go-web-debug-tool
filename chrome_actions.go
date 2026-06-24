@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -23,11 +24,19 @@ func DispatchAction(e *PageEntry, action string, params map[string]any) (any, er
 }
 
 // DispatchActionWithCtx 使用指定的 context 执行 action，支持超时控制。
+//
+// 同时持有 entry.actionMu，保证同一 page_id 上的并发请求串行化——
+// chromedp 在同一个 browser context 上并发 Run() 是不安全的（既会互相
+// 打断对方，又会把对方传入的 ctx 互相覆盖）。锁释放后所有 action
+// 副作用都对其他请求可见。
 func DispatchActionWithCtx(ctx context.Context, e *PageEntry, action string, params map[string]any) (any, error) {
 	if params == nil {
 		params = map[string]any{}
 	}
-	// 使用传入的 ctx 替换 e.Ctx，用于超时控制
+	e.actionMu.Lock()
+	defer e.actionMu.Unlock()
+
+	// 用传入的 ctx 替换 e.Ctx，用于超时控制；锁内操作，外部并发不会撞到。
 	origCtx := e.Ctx
 	e.Ctx = ctx
 	defer func() { e.Ctx = origCtx }()
@@ -407,16 +416,89 @@ func actInputText(e *PageEntry, p map[string]any) (any, error) {
 		}
 	}
 
+	// use_js 字段：
+	//   "auto"  (默认) 先尝试 chromedp.SendKeys；若因 ctx 超时失败则
+	//             自动回落到 JS 路径（React/Vue 受控输入兼容）
+	//   "true"  强制走 JS 路径，跳过 SendKeys
+	//   "false" 强制走 SendKeys，不回落（保留旧行为以便调试）
+	// use_js 也接受 bool（true → "true"；false → "false"）。
+	useJS := "auto"
+	if v, ok := p["use_js"]; ok {
+		if b, ok2 := v.(bool); ok2 {
+			if b {
+				useJS = "true"
+			} else {
+				useJS = "false"
+			}
+		} else if s, ok2 := v.(string); ok2 {
+			s = strings.ToLower(strings.TrimSpace(s))
+			if s == "true" || s == "false" || s == "auto" {
+				useJS = s
+			}
+		}
+	}
+
+	if useJS == "true" {
+		return inputTextViaJS(e, sel, text, clearField)
+	}
+
+	// 默认 SendKeys 路径；失败后再 fallback 到 JS（auto）
 	var tasks []chromedp.Action
 	if clearField {
 		tasks = append(tasks, chromedp.Clear(sel, chromedp.ByQuery))
 	}
 	tasks = append(tasks, chromedp.SendKeys(sel, text, chromedp.ByQuery))
 
-	if err := runCDP(e.Ctx, tasks...); err != nil {
+	err = runCDP(e.Ctx, tasks...)
+	if err == nil {
+		return map[string]any{"selector": sel, "text": text, "clear": clearField, "mode": "sendkeys"}, nil
+	}
+
+	// auto 模式：ctx 超时 → JS 兜底（对 React/Vue 受控 input 有效）。
+	// 其它错误（selector 未找到 / DOM 没准备好）保持原错误透出。
+	if useJS == "auto" && isCtxExpiry(err) {
+		res, jsErr := inputTextViaJS(e, sel, text, clearField)
+		if jsErr == nil {
+			return res, nil
+		}
+		return nil, fmt.Errorf("%w: sendkeys timed out and js fallback failed: %v / %v",
+			ErrActionFailed, err, jsErr)
+	}
+	return nil, wrapAction(err)
+}
+
+// inputTextViaJS 通过原生 JS 给元素赋值，并触发 React 友好的 input/change 事件。
+//
+// 关键点：必须用 Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,
+// 'value').set.call(el, v)，不能直接 el.value=v。后者会被 React 的 prototype
+// getter 屏蔽（React 把 input value 改写为受控字段），从而 onChange 监听器
+// 拿不到通知。原生 setter 才是 React 唯一认的"用户输入"信号。
+func inputTextViaJS(e *PageEntry, sel, text string, clearField bool) (any, error) {
+	js := fmt.Sprintf(`(()=>{
+const el=document.querySelector(%q);
+if(!el)return {ok:false,reason:'not found'};
+const tag=el.tagName;
+const proto=tag==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+const desc=Object.getOwnPropertyDescriptor(proto,'value');
+const set=desc&&desc.set?desc.set:function(e,v){e.value=v;};
+if(%t){
+  set.call(el,'');
+  el.dispatchEvent(new Event('input',{bubbles:true}));
+}
+set.call(el,%q);
+el.dispatchEvent(new Event('input',{bubbles:true}));
+el.dispatchEvent(new Event('change',{bubbles:true}));
+return {ok:true,value:el.value,tag:tag.toLowerCase()};
+})()`, sel, clearField, text)
+	var out map[string]any
+	if err := runCDP(e.Ctx, chromedp.Evaluate(js, &out)); err != nil {
 		return nil, wrapAction(err)
 	}
-	return map[string]any{"selector": sel, "text": text, "clear": clearField}, nil
+	if ok, _ := out["ok"].(bool); !ok {
+		reason, _ := out["reason"].(string)
+		return nil, fmt.Errorf("%w: %s", ErrActionFailed, reason)
+	}
+	return map[string]any{"selector": sel, "text": text, "clear": clearField, "mode": "js", "applied_value": out["value"]}, nil
 }
 
 func actUploadFile(e *PageEntry, p map[string]any) (any, error) {
@@ -913,11 +995,22 @@ func actScreenshot(e *PageEntry, p map[string]any) (any, error) {
 
 // wrapAction tags a chromedp error with our action error sentinel so the
 // HTTP handler can map it to a code 2002 / 2001.
+//
+// Important: per-action context expiry (Canceled / DeadlineExceeded) is
+// NOT a CDP disconnect. The CDP connection is still alive; the caller's
+// per-action deadline just ran out. Mapping that to 2001 would have two
+// bad effects: (1) the page entry would be marked disconnected and every
+// subsequent call on the same page_id would fail-fast, (2) operators
+// would see a misleading "CDP disconnected" message when the connection
+// is fine.
 func wrapAction(err error) error {
 	if err == nil {
 		return nil
 	}
-	if isDisconnect(err) || err == ErrCDPDisconnected {
+	if isCtxExpiry(err) {
+		return fmt.Errorf("%w: %v", ErrActionFailed, err)
+	}
+	if errors.Is(err, ErrCDPDisconnected) || isTransportDisconnect(err) {
 		return fmt.Errorf("%w: %v", ErrCDPDisconnected, err)
 	}
 	return fmt.Errorf("%w: %v", ErrActionFailed, err)

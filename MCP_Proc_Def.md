@@ -87,9 +87,9 @@
 | 1001 | Missing/invalid parameter | 校对参数表，不要重试 |
 | 1002 | Unauthorized | 检查 `auth_token` 与请求头 |
 | 2000 | page_id not found | 先调用 `/ListChromePages` 恢复页面索引 |
-| 2001 | CDP disconnected / browser unreachable | 等待重连或重新调用 `/NewChromePage` |
+| 2001 | CDP disconnected / browser unreachable（**仅**在 websocket 真的断开 / 连接被拒 / 进程消失时返回） | 等待重连或重新调用 `/NewChromePage` |
 | 2003 | Page crashed | 关闭该 page，重新打开 |
-| 2002 | Action execution failed | 检查 selector / 参数，可有限重试 |
+| 2002 | Action execution failed（含 **per-action 超时** `context.DeadlineExceeded` —— 即 chromedp.SendKeys / Click 在 React 受控组件上的 stable-wait 死循环直到 `page_timeout_seconds` 到期；**页面状态保持 active**，可直接重试或切到 `input_text use_js=true` 绕过） | 检查 selector / 参数，可有限重试 |
 | 3000 | Internal server error | 查看服务日志，必要时上报 |
 
 ---
