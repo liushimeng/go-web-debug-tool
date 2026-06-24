@@ -97,3 +97,16 @@ func TestValidateRejectsBadPort(t *testing.T) {
 		t.Error("expected error for bad log level")
 	}
 }
+
+func TestValidateRejectsBadWindowSize(t *testing.T) {
+	c := DefaultConfig()
+	c.ChromeWidth = 0
+	if err := c.Validate(); err == nil {
+		t.Error("expected error for chrome_width 0")
+	}
+	c = DefaultConfig()
+	c.ChromeHeight = -1
+	if err := c.Validate(); err == nil {
+		t.Error("expected error for chrome_height -1")
+	}
+}

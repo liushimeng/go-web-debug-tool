@@ -104,6 +104,8 @@ type CreatePageOpts struct {
 	UseRemote        bool
 	WaitUntil        string
 	PageTimeout      time.Duration
+	Width            int
+	Height           int
 }
 
 // PageManager keeps the live registry of chromedp contexts.
@@ -165,6 +167,8 @@ func (pm *PageManager) New(url string, headless bool, waitUntil string) (string,
 		UseRemote:      pm.cfg.AutoConnect && pm.cfg.RemoteDebugURL != "",
 		WaitUntil:      waitUntil,
 		PageTimeout:    time.Duration(pm.cfg.PageTimeoutSeconds) * time.Second,
+		Width:          pm.cfg.ChromeWidth,
+		Height:         pm.cfg.ChromeHeight,
 	}
 
 	ctx, cancel, err := pm.createCtx(pm.rootCtx, opts)
@@ -413,6 +417,7 @@ func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Cont
 	} else {
 		execOpts := append(chromedp.DefaultExecAllocatorOptions[:],
 			chromedp.Flag("headless", opts.Headless),
+			chromedp.WindowSize(opts.Width, opts.Height),
 		)
 		if opts.UserDataDir != "" {
 			execOpts = append(execOpts, chromedp.UserDataDir(opts.UserDataDir))

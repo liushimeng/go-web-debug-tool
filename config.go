@@ -22,6 +22,8 @@ type Config struct {
 	PageTimeoutSeconds int      `json:"page_timeout_seconds"`
 	ChromeHeadless     bool     `json:"chrome_headless"`
 	ChromeUserDataDir  string   `json:"chrome_user_data_dir"`
+	ChromeWidth        int      `json:"chrome_width"`
+	ChromeHeight       int      `json:"chrome_height"`
 	MaxPages           int      `json:"max_pages"`
 }
 
@@ -40,6 +42,8 @@ func DefaultConfig() *Config {
 		PageTimeoutSeconds: 30,
 		ChromeHeadless:     false,
 		ChromeUserDataDir:  "",
+		ChromeWidth:        1920,
+		ChromeHeight:       1080,
 		MaxPages:           32,
 	}
 }
@@ -106,6 +110,12 @@ func (c *Config) Validate() error {
 	}
 	if c.PageTimeoutSeconds < 1 {
 		return fmt.Errorf("page_timeout_seconds must be >= 1 (got %d)", c.PageTimeoutSeconds)
+	}
+	if c.ChromeWidth < 1 {
+		return fmt.Errorf("chrome_width must be >= 1 (got %d)", c.ChromeWidth)
+	}
+	if c.ChromeHeight < 1 {
+		return fmt.Errorf("chrome_height must be >= 1 (got %d)", c.ChromeHeight)
 	}
 	if c.AllowOrigins == nil {
 		c.AllowOrigins = []string{"*"}
