@@ -42,6 +42,7 @@ Content-Type: application/json
 | `reload` | `ignore_cache` (bool, 默认 `false`) | 重载页面 |
 | `wait` | `selector` (可选), `timeout_ms` (int, 默认 `page_timeout_seconds * 1000`), `state` (可选: `"visible"` / `"hidden"` / `"attached"`) | 等待元素或超时；无 `selector` 时等 `timeout_ms` |
 | `eval_js` | `expression` (string), `await_promise` (bool, 默认 `false`) | 在页面上下文执行 JS，返回结果序列化为 JSON |
+| `add_script` | `script` (string) | 通过 `Page.addScriptToEvaluateOnNewDocument` 在每个新文档创建前注入脚本（一次注入，对所有后续导航生效），返回 `{"script_id": "..."}`。常用于反检测场景：覆盖 `navigator.webdriver`、`navigator.languages`、`window.chrome.runtime` 等；与 `eval_js` 的区别是 `eval_js` 只对当前帧执行一次，`add_script` 跨导航持续生效。 |
 | `set_cookie` | `name`, `value`, `domain` (可选), `path` (可选), `expires` (可选, RFC3339) | 设置 Cookie |
 | `screenshot` | `full_page` (bool, 默认 `false`), `format` (`"png"`/`"jpeg"`, 默认 `"png"`), `quality` (int 1-100, 仅 jpeg) | 立即截图 (与 `/LookChromePageInfo info=screenshot` 等价，提供给习惯 control 入口的 Agent) |
 
@@ -229,3 +230,32 @@ Content-Type: application/json
   "params": { "full_page": true, "format": "png" }
 }
 ```
+
+### 8.7 跨导航注入脚本（反检测 / 自定义 hook）
+
+请求：
+
+```json
+{
+  "page_id": "p_8f2a3c91",
+  "action": "add_script",
+  "params": {
+    "script": "Object.defineProperty(navigator, 'webdriver', {get: () => false, configurable: true}); Object.defineProperty(navigator, 'languages', {get: () => ['zh-CN', 'zh', 'en']});"
+  }
+}
+```
+
+返回：
+
+```json
+{
+  "code": 0,
+  "message": "ok",
+  "data": { "result": { "script_id": "1" } }
+}
+```
+
+**与 `eval_js` 的区别：** `eval_js` 仅在当前页面上下文中执行一次，页面一旦导航即丢失；
+`add_script` 通过 `Page.addScriptToEvaluateOnNewDocument` 在每个新文档创建前自动执行，对该页后续所有跳转生效。
+新页面默认已由服务端预装 `navigator.webdriver` shim（见 `MCP_Proc_Def.md` 第 6 节），仅在
+adopt 已有标签、或需要补装其它 hook 时调用此 action。

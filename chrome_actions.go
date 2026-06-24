@@ -52,6 +52,8 @@ func DispatchAction(e *PageEntry, action string, params map[string]any) (any, er
 		return actWait(e, params)
 	case "eval_js":
 		return actEvalJS(e, params)
+	case "add_script":
+		return actAddScript(e, params)
 	case "set_cookie":
 		return actSetCookie(e, params)
 	case "screenshot":
@@ -311,6 +313,36 @@ func actEvalJS(e *PageEntry, p map[string]any) (any, error) {
 		return nil, wrapAction(err)
 	}
 	return result, nil
+}
+
+// actAddScript installs a script via Page.addScriptToEvaluateOnNewDocument,
+// so it runs before every navigation's first script. Returns the CDP
+// identifier so the Agent can later remove / replace it (currently no
+// remove action — but the id is useful for debugging).
+//
+// Use this for anti-detection tweaks that need to survive reload:
+//   * redefining navigator.webdriver
+//   * fixing navigator.languages / navigator.plugins
+//   * stubbing window.chrome.runtime
+//
+// This is the page-level companion to the startup flags added by
+// defaultCreateCtx; on a freshly-minted page the same webdriver shim is
+// already installed by the page_manager. Use add_script when you want to
+// layer additional stealth on top, or when you adopted an existing tab.
+func actAddScript(e *PageEntry, p map[string]any) (any, error) {
+	script, err := pStrReq(p, "script")
+	if err != nil {
+		return nil, err
+	}
+	var identifier page.ScriptIdentifier
+	if err := runCDP(e.Ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		var innerErr error
+		identifier, innerErr = page.AddScriptToEvaluateOnNewDocument(script).Do(ctx)
+		return innerErr
+	})); err != nil {
+		return nil, wrapAction(err)
+	}
+	return map[string]any{"script_id": string(identifier)}, nil
 }
 
 func actSetCookie(e *PageEntry, p map[string]any) (any, error) {

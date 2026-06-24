@@ -110,3 +110,35 @@ func TestValidateRejectsBadWindowSize(t *testing.T) {
 		t.Error("expected error for chrome_height -1")
 	}
 }
+
+func TestAntiDetectDefault(t *testing.T) {
+	// DefaultConfig must have AntiDetect=true so a fresh install immediately
+	// benefits from the webdriver shim without manual .conf editing.
+	c := DefaultConfig()
+	if !c.AntiDetect {
+		t.Fatalf("DefaultConfig.AntiDetect should be true, got %v", c.AntiDetect)
+	}
+
+	// Round-trip through disk to confirm the JSON key is honored.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "anti.conf")
+	cfg, err := LoadOrCreateConfig(path)
+	if err != nil {
+		t.Fatalf("load default: %v", err)
+	}
+	if !cfg.AntiDetect {
+		t.Fatalf("loaded cfg.AntiDetect should be true, got %v", cfg.AntiDetect)
+	}
+
+	// User can override to false via JSON.
+	if err := os.WriteFile(path, []byte(`{"anti_detect": false}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := LoadOrCreateConfig(path)
+	if err != nil {
+		t.Fatalf("load with override: %v", err)
+	}
+	if cfg2.AntiDetect {
+		t.Fatalf("override to false failed: got %v", cfg2.AntiDetect)
+	}
+}

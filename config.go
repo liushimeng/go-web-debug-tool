@@ -24,6 +24,12 @@ type Config struct {
 	ChromeUserDataDir  string   `json:"chrome_user_data_dir"`
 	ChromeWidth        int      `json:"chrome_width"`
 	ChromeHeight       int      `json:"chrome_height"`
+	// AntiDetect toggles the anti-bot flags + the navigator.webdriver shim
+	// that defaultCreateCtx applies to every freshly-spawned Chrome. Default
+	// true: most users want WAFs to see webdriver=false. Set false only when
+	// you need the original chromedp behavior (e.g. testing the flags
+	// themselves, or debugging a regression that the shim masks).
+	AntiDetect         bool     `json:"anti_detect"`
 	MaxPages           int      `json:"max_pages"`
 }
 
@@ -44,6 +50,7 @@ func DefaultConfig() *Config {
 		ChromeUserDataDir:  "",
 		ChromeWidth:        1920,
 		ChromeHeight:       1080,
+		AntiDetect:         true,
 		MaxPages:           32,
 	}
 }

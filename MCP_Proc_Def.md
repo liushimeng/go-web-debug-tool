@@ -189,7 +189,28 @@
 | `page_timeout_seconds` | int | `30` | 单次动作超时 |
 | `chrome_headless` | bool | `false` | 是否以 Headless 模式启动 |
 | `chrome_user_data_dir` | string | `""` | 自定义用户数据目录；空则使用临时目录 |
+| `chrome_width` | int | `1920` | 浏览器窗口宽度 |
+| `chrome_height` | int | `1080` | 浏览器窗口高度 |
+| `anti_detect` | bool | `true` | 反自动化检测开关。开启时新建 Chrome 会注入 `--enable-automation=false` + `--disable-blink-features=AutomationControlled`，并预装 `navigator.webdriver` 的 `Page.addScriptToEvaluateOnNewDocument` shim，对 WAF 的 webdriver 检测返回 `false`。需要原始 chromedp 行为时改为 `false`。 |
 | `max_pages` | int | `32` | 同时受管的最大页面数 |
+
+### 6.4 反自动化检测说明 (anti_detect)
+
+为绕过常见 WAF/反爬对 `navigator.webdriver === true` 的判定，`defaultCreateCtx`
+对**所有本地启动**的 Chrome 默认应用三层防护：
+
+1. 启动 flag `--enable-automation=false`：覆盖 chromedp 默认 `true`，禁止 Chrome 自动
+   设置 `navigator.webdriver`，并消除地址栏的「正被自动化软件控制」横幅。
+2. 启动 flag `--disable-blink-features=AutomationControlled`：关闭 Blink 引擎的
+   AutomationControlled 特性。
+3. 页面级 `Page.addScriptToEvaluateOnNewDocument` shim：在每个新文档创建前
+   执行 `Object.defineProperty(navigator, 'webdriver', {get: () => false, configurable: true})`。
+
+三层互为冗余，任何一层回归不会单独暴露指纹。当通过 `auto_connect=true` 接入外部 Chrome 时，
+`defaultCreateCtx` 不注入 flag，但 page-level shim 仍会装上（取决于 opts）。
+
+如需进一步定制（例如覆写 `navigator.languages` / `navigator.plugins`），使用 `action=add_script`
+跨导航注入自定义脚本。
 
 > 启动时会进行校验：端口范围、`log_level` 取值、`max_pages >= 1`；任何不合法都会被回退为默认值并写回磁盘。
 > **JSON 语法错误**则视为致命错误：进程拒绝启动，不覆盖文件，等待人工修复。

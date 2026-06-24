@@ -9,10 +9,18 @@ import (
 	"time"
 
 	"github.com/chromedp/cdproto/network"
+	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 )
+
+// antiDetectWebdriverScript is injected into every new document via
+// Page.addScriptToEvaluateOnNewDocument. It hides the WebDriver fingerprint
+// (`navigator.webdriver`) and the related blink feature flag — even if a
+// later flag toggle somehow re-enables them. Keep this minimal: it runs in
+// every frame and we do not want surprises.
+const antiDetectWebdriverScript = `Object.defineProperty(navigator, 'webdriver', {get: () => false, configurable: true});`
 
 // PageState enumerates the lifecycle of a registered tab.
 type PageState string
@@ -106,6 +114,11 @@ type CreatePageOpts struct {
 	PageTimeout      time.Duration
 	Width            int
 	Height           int
+	// AntiDetect propagates Config.AntiDetect. When true the freshly-spawned
+	// Chrome receives --disable-blink-features=AutomationControlled +
+	// --enable-automation=false and the navigator.webdriver shim. When false
+	// the original chromedp default flags stay in effect.
+	AntiDetect       bool
 }
 
 // PageManager keeps the live registry of chromedp contexts.
@@ -169,6 +182,7 @@ func (pm *PageManager) New(url string, headless bool, waitUntil string) (string,
 		PageTimeout:    time.Duration(pm.cfg.PageTimeoutSeconds) * time.Second,
 		Width:          pm.cfg.ChromeWidth,
 		Height:         pm.cfg.ChromeHeight,
+		AntiDetect:     pm.cfg.AntiDetect,
 	}
 
 	ctx, cancel, err := pm.createCtx(pm.rootCtx, opts)
@@ -405,6 +419,15 @@ func (e *PageEntry) NetworkSnapshot() []NetworkEvent {
 // uses chromedp.NewRemoteAllocator (attaching to an existing Chrome over its
 // DevTools WebSocket URL). Otherwise it uses chromedp.NewExecAllocator which
 // spawns a fresh Chrome process locally.
+//
+// When opts.AntiDetect is true (default for Config.AntiDetect=true) the
+// freshly-spawned Chrome receives --disable-blink-features=AutomationControlled
+// + --enable-automation=false to disable Chrome's "controlled by automated
+// software" banner and the WebDriver flag set by Blink. We also inject
+// Page.addScriptToEvaluateOnNewDocument with a defineProperty shim so any
+// later nav sees navigator.webdriver === false. Three independent layers
+// (startup flag, blink feature, page-level shim) so that a flag regression
+// alone won't re-expose the fingerprint.
 func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Context, context.CancelFunc, error) {
 	var (
 		allocCtx    context.Context
@@ -419,6 +442,15 @@ func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Cont
 			chromedp.Flag("headless", opts.Headless),
 			chromedp.WindowSize(opts.Width, opts.Height),
 		)
+		if opts.AntiDetect {
+			// Override the chromedp default (--enable-automation=true) and
+			// disable the Blink AutomationControlled feature so that
+			// navigator.webdriver stays undefined unless we explicitly define it.
+			execOpts = append(execOpts,
+				chromedp.Flag("enable-automation", false),
+				chromedp.Flag("disable-blink-features", "AutomationControlled"),
+			)
+		}
 		if opts.UserDataDir != "" {
 			execOpts = append(execOpts, chromedp.UserDataDir(opts.UserDataDir))
 		}
@@ -436,10 +468,23 @@ func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Cont
 		return nil, nil, err
 	}
 	// Enable runtime+network for the listeners.
-	_ = chromedp.Run(ctx,
+	if err := chromedp.Run(ctx,
 		runtime.Enable(),
 		network.Enable(),
-	)
+	); err != nil {
+		combined()
+		return nil, nil, err
+	}
+	// Page-level shim: runs before any of the page's own scripts on every
+	// navigation, so navigator.webdriver === false even on the first paint.
+	// Best-effort: a failure here just means the flag/script layers above
+	// remain in effect.
+	if opts.AntiDetect {
+		_ = chromedp.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+			_, err := page.AddScriptToEvaluateOnNewDocument(antiDetectWebdriverScript).Do(ctx)
+			return err
+		}))
+	}
 	return ctx, combined, nil
 }
 
