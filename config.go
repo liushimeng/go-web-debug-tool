@@ -31,6 +31,15 @@ type Config struct {
 	// themselves, or debugging a regression that the shim masks).
 	AntiDetect         bool     `json:"anti_detect"`
 	MaxPages           int      `json:"max_pages"`
+	// BlockResources 全局默认要拦截的资源类型，如 ["image","stylesheet","font"]。
+	// 空数组/nil 表示不拦截任何资源（默认行为）。可在 /NewChromePage 请求中逐页覆盖。
+	BlockResources     []string `json:"block_resources"`
+	// DefaultUserAgent 全局默认 User-Agent 字符串。
+	// 空字符串表示使用 Chrome 原生 UA（默认行为）。可在 /NewChromePage 请求中逐页覆盖。
+	DefaultUserAgent   string   `json:"default_user_agent"`
+	// HumanLike 启用人类行为模拟，包括后台鼠标抖动。
+	// 默认 false。启用后每个页面会启动一个后台 goroutine 定期发送微小的鼠标移动事件。
+	HumanLike          bool     `json:"human_like"`
 }
 
 // DefaultConfig returns a *Config with the spec's default values.
@@ -52,6 +61,9 @@ func DefaultConfig() *Config {
 		ChromeHeight:       1080,
 		AntiDetect:         true,
 		MaxPages:           32,
+		BlockResources:     nil, // 默认不拦截任何资源
+		DefaultUserAgent:   "",  // 默认使用 Chrome 原生 UA
+		HumanLike:          false, // 默认不启用人类行为模拟
 	}
 }
 

@@ -7,3 +7,6 @@ GoWebDebugTool.pid
 coverage.txt
 代码分析报告_20260624_092744.md
 代码分析报告_20260624_102342.md
+go-web-debug-tool
+test_anti_detect.sh
+test_resource_block.sh

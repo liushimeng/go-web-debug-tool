@@ -509,8 +509,8 @@ func inspectNetwork(e *PageEntry, p map[string]any) (any, error) {
 	urlContains, _ := pStr(p, "url_contains")
 	filtered := make([]NetworkEvent, 0, len(events))
 	for _, ev := range events {
-		if ev.Phase != "response" {
-			continue // 只暴露响应事件，请求事件可以由 url 配对
+		if ev.Phase != "response" && ev.Phase != "blocked" {
+			continue // 暴露响应事件和被拦截的 blocked 事件
 		}
 		if len(methods) > 0 {
 			if _, ok := methods[strings.ToUpper(ev.Method)]; !ok {

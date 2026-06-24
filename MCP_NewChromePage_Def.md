@@ -27,6 +27,8 @@ Content-Type: application/json
 | `url` | string | 是 | — | 目标 URL，必须包含 scheme (`http://` 或 `https://`)，本地文件用 `file://`。 |
 | `headless` | bool | 否 | 跟随配置 `chrome_headless` | 单次覆盖：是否以无头模式打开 (仅在首个页面创建 allocator 时生效；后续页面共享同一 Chrome)。 |
 | `wait_until` | string | 否 | `"load"` | 页面就绪等待条件，可选：`"load"` (window.onload)、`"domcontentloaded"`、`"networkidle"`。 |
+| `user_agent` | string | 否 | `""` | 自定义 User-Agent 字符串。设置后会覆盖浏览器默认 UA，同时影响 `navigator.userAgent`。 |
+| `block_resources` | string[] | 否 | `null` | 需要拦截的资源类型列表。支持的类型：`"image"`、`"stylesheet"`、`"font"`、`"media"`、`"script"`。拦截后页面加载更快，且可避免某些反爬检测。 |
 
 ## 4. Response Body 数据结构
 

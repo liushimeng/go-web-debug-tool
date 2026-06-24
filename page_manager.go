@@ -5,12 +5,16 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/chromedp/cdproto/emulation"
+	"github.com/chromedp/cdproto/fetch"
+	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/runtime"
@@ -24,6 +28,94 @@ import (
 // later flag toggle somehow re-enables them. Keep this minimal: it runs in
 // every frame and we do not want surprises.
 const antiDetectWebdriverScript = `Object.defineProperty(navigator, 'webdriver', {get: () => false, configurable: true});`
+
+// antiDetectNavigatorScript 补充 navigator 属性的伪装，使浏览器指纹更接近真实用户。
+// 包括 languages、plugins 长度、platform 等。
+const antiDetectNavigatorScript = `
+Object.defineProperty(navigator, 'languages', {get: () => ['zh-CN', 'zh', 'en'], configurable: true});
+Object.defineProperty(navigator, 'plugins', {get: () => {
+  const arr = [
+    {name: 'Chrome PDF Plugin', filename: 'internal-pdf-viewer', description: 'Portable Document Format'},
+    {name: 'Chrome PDF Viewer', filename: 'mhjfbmdgcfjbbpaeojkfohaompmmhcnb', description: ''},
+    {name: 'Native Client', filename: 'internal-nacl-plugin', description: ''}
+  ];
+  arr.refresh = () => {};
+  return arr;
+}, configurable: true});
+`
+
+// antiDetectFingerprintScript 注入 Canvas/WebGL 指纹噪点，使每次生成的指纹都有微小差异。
+// Canvas: 在 getImageData 返回时对随机像素点添加 ±1 的噪点。
+// WebGL: 对 getParameter 的 UNMASKED_RENDERER/VENDOR 结果追加不可见字符。
+const antiDetectFingerprintScript = `
+(function() {
+  // Canvas 指纹噪点
+  const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
+  CanvasRenderingContext2D.prototype.getImageData = function(...args) {
+    const imageData = origGetImageData.apply(this, args);
+    const data = imageData.data;
+    // 对最多 5 个随机像素位置添加 ±1 噪点
+    const numNoise = Math.min(5, Math.floor(data.length / 4));
+    for (let i = 0; i < numNoise; i++) {
+      const idx = Math.floor(Math.random() * (data.length / 4)) * 4;
+      data[idx] = Math.max(0, Math.min(255, data[idx] + (Math.random() > 0.5 ? 1 : -1)));
+    }
+    return imageData;
+  };
+
+  // WebGL 指纹噪点
+  if (typeof WebGLRenderingContext !== 'undefined') {
+    const origGetParameter = WebGLRenderingContext.prototype.getParameter;
+    WebGLRenderingContext.prototype.getParameter = function(param) {
+      // UNMASKED_VENDOR_WEBGL = 0x9245, UNMASKED_RENDERER_WEBGL = 0x9246
+      if (param === 37445 || param === 37446) {
+        const val = origGetParameter.call(this, param);
+        if (typeof val === 'string') {
+          return val + '​'; // 追加零宽空格
+        }
+      }
+      return origGetParameter.call(this, param);
+    };
+  }
+})();
+`
+
+// antiDetectChromeRuntimeScript 伪装 window.chrome.runtime，模拟真实 Chrome 环境。
+const antiDetectChromeRuntimeScript = `
+(function() {
+  if (!window.chrome) window.chrome = {};
+  if (!window.chrome.runtime) {
+    window.chrome.runtime = {
+      sendMessage: function() {},
+      connect: function() { return { onDisconnect: { addListener: function() {} }, postMessage: function() {}, onMessage: { addListener: function() {} } }; },
+      onConnect: { addListener: function() {} },
+      onMessage: { addListener: function() {} }
+    };
+  }
+})();
+`
+
+// antiDetectMediaDevicesScript 模拟媒体设备列表，避免被检测为无设备环境。
+const antiDetectMediaDevicesScript = `
+(function() {
+  if (navigator.mediaDevices) {
+    const origEnumerate = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
+    navigator.mediaDevices.enumerateDevices = function() {
+      return origEnumerate().then(devices => {
+        if (devices.length === 0) {
+          // 返回模拟设备列表
+          return [
+            { deviceId: 'abc123', kind: 'videoinput', label: 'Camera', groupId: 'group1' },
+            { deviceId: 'def456', kind: 'audioinput', label: 'Microphone', groupId: 'group2' },
+            { deviceId: 'ghi789', kind: 'audiooutput', label: 'Speakers', groupId: 'group3' }
+          ];
+        }
+        return devices;
+      });
+    };
+  }
+})();
+`
 
 // PageState enumerates the lifecycle of a registered tab.
 type PageState string
@@ -106,12 +198,31 @@ type PageEntry struct {
 	// browser context. While held, the caller is free to swap entry-local
 	// state (Ctx, etc.) without racing.
 	actionMu sync.Mutex
+
+	// blockResources 资源拦截映射：key 为 CDP 资源类型字符串 (如 "Image",
+	// "Stylesheet")，true 表示该类型请求应被 FailRequest。nil 表示不拦截。
+	blockResources map[string]bool
+
+	// jitterCancel 取消鼠标抖动 goroutine 的上下文。nil 表示未启用。
+	jitterCancel context.CancelFunc
 }
 
 // CreateCtxFunc is the (injectable) function that spins up a chromedp ctx for
 // a fresh page. Real builds wire this to NewExecAllocator / NewRemoteAllocator;
 // tests can inject a fake that returns a dummy context.
 type CreateCtxFunc func(parent context.Context, opts CreatePageOpts) (context.Context, context.CancelFunc, error)
+
+// NewPageParams holds all parameters for creating a new page.
+// Using a struct instead of separate arguments makes it easier to extend
+// without breaking the signature each time a new option is added.
+type NewPageParams struct {
+	URL            string
+	Headless       bool
+	WaitUntil      string
+	UserAgent      string   // per-request UA override; empty = use config default
+	BlockResources []string // per-request resource types to block; nil = use config default
+	HumanLike      bool     // enable human-like behavior simulation including mouse jitter
+}
 
 // CreatePageOpts feeds CreateCtxFunc.
 type CreatePageOpts struct {
@@ -129,6 +240,14 @@ type CreatePageOpts struct {
 	// --enable-automation=false and the navigator.webdriver shim. When false
 	// the original chromedp default flags stay in effect.
 	AntiDetect       bool
+	// UserAgent overrides the browser's User-Agent string via CDP
+	// emulation.SetUserAgentOverride when non-empty.
+	UserAgent        string
+	// BlockResources lists resource types to intercept and fail (e.g.
+	// "Image", "Stylesheet", "Font"). Empty slice means no blocking.
+	BlockResources   []string
+	// HumanLike enables human-like behavior simulation.
+	HumanLike        bool
 }
 
 // PageManager keeps the live registry of chromedp contexts.
@@ -173,8 +292,44 @@ func genID() string {
 	return "p_" + hex.EncodeToString(b[:])
 }
 
+// buildBlockResourceMap 将用户提供的资源类型列表转换为 CDP 协议期望的格式（PascalCase）
+// 并构建一个 map 用于快速查找
+func buildBlockResourceMap(resources []string) map[string]bool {
+	if len(resources) == 0 {
+		return nil
+	}
+	m := make(map[string]bool, len(resources))
+	// CDP 协议中 ResourceType 的标准格式映射
+	resourceTypeMap := map[string]string{
+		"document":       "Document",
+		"stylesheet":     "Stylesheet",
+		"image":          "Image",
+		"media":          "Media",
+		"font":           "Font",
+		"script":         "Script",
+		"texttrack":      "TextTrack",
+		"xhr":            "XHR",
+		"fetch":          "Fetch",
+		"eventsource":    "EventSource",
+		"websocket":      "WebSocket",
+		"manifest":       "Manifest",
+		"other":          "Other",
+		"ping":           "Ping",
+		"csp":            "CSPViolationReport",
+		"preflight":      "Preflight",
+		"signedexchange": "SignedExchange",
+	}
+	for _, r := range resources {
+		r = strings.ToLower(strings.TrimSpace(r))
+		if cdpType, ok := resourceTypeMap[r]; ok {
+			m[cdpType] = true
+		}
+	}
+	return m
+}
+
 // New mints a page, navigates it and returns its (id,title,final_url).
-func (pm *PageManager) New(url string, headless bool, waitUntil string) (string, string, string, error) {
+func (pm *PageManager) New(params NewPageParams) (string, string, string, error) {
 	pm.mu.Lock()
 	if len(pm.entries) >= pm.maxPages {
 		pm.mu.Unlock()
@@ -182,17 +337,32 @@ func (pm *PageManager) New(url string, headless bool, waitUntil string) (string,
 	}
 	pm.mu.Unlock()
 
+	// 确定 UserAgent：优先使用请求参数，其次使用全局配置
+	userAgent := params.UserAgent
+	if userAgent == "" {
+		userAgent = pm.cfg.DefaultUserAgent
+	}
+
+	// 确定 BlockResources：优先使用请求参数，其次使用全局配置
+	blockResources := params.BlockResources
+	if blockResources == nil {
+		blockResources = pm.cfg.BlockResources
+	}
+
 	opts := CreatePageOpts{
-		URL:            url,
-		Headless:       headless || pm.cfg.ChromeHeadless,
+		URL:            params.URL,
+		Headless:       params.Headless || pm.cfg.ChromeHeadless,
 		UserDataDir:    pm.cfg.ChromeUserDataDir,
 		RemoteDebugURL: pm.cfg.RemoteDebugURL,
 		UseRemote:      pm.cfg.AutoConnect && pm.cfg.RemoteDebugURL != "",
-		WaitUntil:      waitUntil,
+		WaitUntil:      params.WaitUntil,
 		PageTimeout:    time.Duration(pm.cfg.PageTimeoutSeconds) * time.Second,
 		Width:          pm.cfg.ChromeWidth,
 		Height:         pm.cfg.ChromeHeight,
 		AntiDetect:     pm.cfg.AntiDetect,
+		UserAgent:      userAgent,
+		BlockResources: blockResources,
+		HumanLike:      params.HumanLike || pm.cfg.HumanLike,
 	}
 
 	ctx, cancel, err := pm.createCtx(pm.rootCtx, opts)
@@ -201,18 +371,37 @@ func (pm *PageManager) New(url string, headless bool, waitUntil string) (string,
 	}
 
 	id := genID()
+	blockResMap := buildBlockResourceMap(opts.BlockResources)
+	if pm.logger != nil && len(blockResMap) > 0 {
+		pm.logger.Infof("built blockResources map for page %s: %v", id, blockResMap)
+	}
 	entry := &PageEntry{
-		ID:        id,
-		Ctx:       ctx,
-		Cancel:    cancel,
-		CreatedAt: time.Now().UTC(),
-		LastURL:   url,
-		State:     PageStateActive,
-		console:   newRing[ConsoleEvent](500),
-		network:   newRing[NetworkEvent](500),
+		ID:             id,
+		Ctx:            ctx,
+		Cancel:         cancel,
+		CreatedAt:      time.Now().UTC(),
+		LastURL:        params.URL,
+		State:          PageStateActive,
+		console:        newRing[ConsoleEvent](500),
+		network:        newRing[NetworkEvent](500),
+		blockResources: blockResMap,
 	}
 
 	pm.attachListeners(entry)
+
+	// 资源拦截：在设置监听器后启用 Fetch 域
+	if len(opts.BlockResources) > 0 {
+		if pm.logger != nil {
+			pm.logger.Infof("enabling resource blocking for page %s: %v", id, opts.BlockResources)
+		}
+		err := chromedp.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+			// 启用 Fetch 域拦截所有请求（不指定 patterns 表示拦截所有）
+			return fetch.Enable().Do(ctx)
+		}))
+		if err != nil && pm.logger != nil {
+			pm.logger.Errorf("failed to enable fetch domain for page %s: %v", id, err)
+		}
+	}
 
 	// Resolve the chromedp target id (used later to enumerate sibling tabs).
 	if tgt := chromedp.FromContext(ctx); tgt != nil && tgt.Target != nil {
@@ -223,12 +412,12 @@ func (pm *PageManager) New(url string, headless bool, waitUntil string) (string,
 	// browser) the chromedp.Run below will likely fail — surface that as a
 	// soft error: we still register the entry so tests can exercise Get/Close.
 	title := ""
-	finalURL := url
-	if url != "" {
+	finalURL := params.URL
+	if params.URL != "" {
 		runCtx, cancelRun := context.WithTimeout(ctx, opts.PageTimeout)
 		defer cancelRun()
 		err := chromedp.Run(runCtx,
-			chromedp.Navigate(url),
+			chromedp.Navigate(params.URL),
 			chromedp.Title(&title),
 			chromedp.Location(&finalURL),
 		)
@@ -242,6 +431,16 @@ func (pm *PageManager) New(url string, headless bool, waitUntil string) (string,
 	}
 	entry.Title = title
 	entry.LastURL = finalURL
+
+	// 启动人类行为模拟
+	if opts.HumanLike {
+		jitterCtx, jitterCancel := context.WithCancel(ctx)
+		entry.jitterCancel = jitterCancel
+		go entry.runMouseJitter(jitterCtx)
+		if pm.logger != nil {
+			pm.logger.Debugf("page %s started mouse jitter", id)
+		}
+	}
 
 	pm.mu.Lock()
 	pm.entries[id] = entry
@@ -276,6 +475,11 @@ func (pm *PageManager) Close(id string) error {
 	// 先从注册表移除，避免后续请求访问
 	delete(pm.entries, id)
 	pm.mu.Unlock()
+
+	// 取消鼠标抖动 goroutine（如果启用）
+	if e.jitterCancel != nil {
+		e.jitterCancel()
+	}
 
 	if e.Cancel != nil {
 		e.Cancel()
@@ -350,6 +554,9 @@ func (pm *PageManager) AnyActiveEntry() *PageEntry {
 func (pm *PageManager) Shutdown() {
 	pm.mu.Lock()
 	for id, e := range pm.entries {
+		if e.jitterCancel != nil {
+			e.jitterCancel()
+		}
 		if e.Cancel != nil {
 			e.Cancel()
 		}
@@ -417,6 +624,47 @@ func (pm *PageManager) attachListeners(e *PageEntry) {
 				MimeType:   v.Response.MimeType,
 			})
 			e.mu.Unlock()
+		case *fetch.EventRequestPaused:
+			// 资源拦截处理：如果启用了资源拦截，检查请求类型并决定是否拦截。
+			if len(e.blockResources) > 0 {
+				resourceType := string(v.ResourceType)
+				requestID := v.RequestID
+				url := v.Request.URL
+				if pm.logger != nil {
+					pm.logger.Infof("Fetch paused: url=%s type=%s block=%v", url, resourceType, e.blockResources[resourceType])
+				}
+				if e.blockResources[resourceType] {
+					err := chromedp.Run(e.Ctx,
+						chromedp.ActionFunc(func(ctx context.Context) error {
+							return fetch.FailRequest(requestID, network.ErrorReasonBlockedByClient).Do(ctx)
+						}),
+					)
+					if pm.logger != nil {
+						pm.logger.Infof("FailRequest returned: %v", err)
+					}
+					if err == nil {
+						e.mu.Lock()
+						e.network.push(NetworkEvent{
+							Timestamp: time.Now().UTC(),
+							RequestID: string(requestID),
+							Phase:     "blocked",
+							URL:       url,
+							Method:    "",
+							MimeType:  resourceType,
+						})
+						e.mu.Unlock()
+					}
+				} else {
+					err := chromedp.Run(e.Ctx,
+						chromedp.ActionFunc(func(ctx context.Context) error {
+							return fetch.ContinueRequest(requestID).Do(ctx)
+						}),
+					)
+					if pm.logger != nil {
+						pm.logger.Infof("ContinueRequest returned: %v", err)
+					}
+				}
+			}
 		case *target.EventTargetCreated:
 			if pm.logger != nil {
 				pm.logger.Debugf("target.Created type=%s url=%s", v.TargetInfo.Type, v.TargetInfo.URL)
@@ -507,10 +755,37 @@ func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Cont
 	// remain in effect.
 	if opts.AntiDetect {
 		_ = chromedp.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
-			_, err := page.AddScriptToEvaluateOnNewDocument(antiDetectWebdriverScript).Do(ctx)
-			return err
+			// webdriver 伪装
+			if _, err := page.AddScriptToEvaluateOnNewDocument(antiDetectWebdriverScript).Do(ctx); err != nil {
+				return err
+			}
+			// navigator 属性伪装
+			if _, err := page.AddScriptToEvaluateOnNewDocument(antiDetectNavigatorScript).Do(ctx); err != nil {
+				return err
+			}
+			// Canvas/WebGL 指纹噪点
+			if _, err := page.AddScriptToEvaluateOnNewDocument(antiDetectFingerprintScript).Do(ctx); err != nil {
+				return err
+			}
+			// chrome.runtime 伪装
+			if _, err := page.AddScriptToEvaluateOnNewDocument(antiDetectChromeRuntimeScript).Do(ctx); err != nil {
+				return err
+			}
+			// 媒体设备伪装
+			if _, err := page.AddScriptToEvaluateOnNewDocument(antiDetectMediaDevicesScript).Do(ctx); err != nil {
+				return err
+			}
+			return nil
 		}))
 	}
+
+	// UserAgent 覆盖
+	if opts.UserAgent != "" {
+		_ = chromedp.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+			return emulation.SetUserAgentOverride(opts.UserAgent).Do(ctx)
+		}))
+	}
+
 	return ctx, combined, nil
 }
 
@@ -634,4 +909,55 @@ func (pm *PageManager) SyncWithBrowser(anchor *PageEntry) []string {
 		}
 	}
 	return newIDs
+}
+
+// runMouseJitter 在后台 goroutine 中定期发送微小的鼠标移动事件，
+// 模拟人类存在的鼠标抖动行为。每 20-40 秒发送一次，移动幅度为 1-3 像素。
+// 该函数会阻塞直到 ctx 被取消。
+func (e *PageEntry) runMouseJitter(ctx context.Context) {
+	// 使用 crypto/rand 生成随机数，避免 math/rand 的重复种子问题。
+	randUint := func(max int) int {
+		if max <= 0 {
+			return 0
+		}
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(max)))
+		if err != nil {
+			return 0
+		}
+		return int(n.Int64())
+	}
+
+	// 初始"静止点"
+	baseX := float64(randUint(800) + 100)
+	baseY := float64(randUint(600) + 100)
+
+	for {
+		// 随机间隔 20-40 秒
+		interval := time.Duration(20+randUint(20)) * time.Second
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(interval):
+			// 尝试获取 actionMu，如果失败说明有动作在执行，跳过本次抖动
+			if !e.actionMu.TryLock() {
+				continue
+			}
+
+			// 在静止点附近随机偏移 1-3 像素
+			ox := float64(randUint(3)+1) * float64(randUint(2)*2-1) // ±(1..3)
+			oy := float64(randUint(3)+1) * float64(randUint(2)*2-1)
+			newX := baseX + ox
+			newY := baseY + oy
+			baseX = newX // 更新静止点为当前位置（模拟鼠标"停驻"）
+			baseY = newY
+
+			_ = chromedp.Run(ctx,
+				chromedp.ActionFunc(func(ctx context.Context) error {
+					return input.DispatchMouseEvent(input.MouseMoved, newX, newY).Do(ctx)
+				}),
+			)
+
+			e.actionMu.Unlock()
+		}
+	}
 }

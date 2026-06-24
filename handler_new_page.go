@@ -6,9 +6,12 @@ import (
 )
 
 type newPageReq struct {
-	URL       string `json:"url"`
-	Headless  bool   `json:"headless"`
-	WaitUntil string `json:"wait_until"`
+	URL            string   `json:"url"`
+	Headless       bool     `json:"headless"`
+	WaitUntil      string   `json:"wait_until"`
+	UserAgent      string   `json:"user_agent"`
+	BlockResources []string `json:"block_resources"`
+	HumanLike      bool     `json:"human_like"`
 }
 
 type newPageResp struct {
@@ -30,7 +33,14 @@ func NewPageHandler(s *HTTPServer) http.HandlerFunc {
 		}
 		annotate(r, "", "new_page")
 
-		id, title, final, err := s.pm.New(req.URL, req.Headless, req.WaitUntil)
+		id, title, final, err := s.pm.New(NewPageParams{
+			URL:            req.URL,
+			Headless:       req.Headless,
+			WaitUntil:      req.WaitUntil,
+			UserAgent:      req.UserAgent,
+			BlockResources: req.BlockResources,
+			HumanLike:      req.HumanLike,
+		})
 		if err != nil {
 			if errors.Is(err, ErrMaxPages) {
 				WriteErr(w, CodeActionFailed, "max_pages exceeded")

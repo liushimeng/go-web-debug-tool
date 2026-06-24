@@ -48,7 +48,7 @@ func TestCreatePageOptsAntiDetectRoundTrip(t *testing.T) {
 	pm := newTestPM(t)
 	defer pm.Shutdown()
 
-	id, _, _, err := pm.New("", false, "")
+	id, _, _, err := pm.New(NewPageParams{URL: ""})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -158,5 +158,62 @@ func TestDispatchInspectNewInfoRegistered(t *testing.T) {
 	// 指针；所以这里只验证 unknown info 仍按 1001 报错。
 	if _, err := DispatchInspect(e, "no_such_info", map[string]any{}); !errors.Is(err, ErrInvalidParam) {
 		t.Fatalf("unknown info should be ErrInvalidParam, got %v", err)
+	}
+}
+
+// TestDispatchActionHumanClickRequiresSelector validates human_click action
+// requires a selector parameter.
+func TestDispatchActionHumanClickRequiresSelector(t *testing.T) {
+	entry := &PageEntry{}
+	_, err := DispatchAction(entry, "human_click", map[string]any{})
+	if err == nil {
+		t.Fatal("expected error for missing selector, got nil")
+	}
+	if !errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("expected ErrInvalidParam, got %v", err)
+	}
+}
+
+// TestDispatchActionHumanInputRequiresSelector validates human_input action
+// requires selector and text parameters.
+func TestDispatchActionHumanInputRequiresSelector(t *testing.T) {
+	entry := &PageEntry{}
+	_, err := DispatchAction(entry, "human_input", map[string]any{})
+	if err == nil {
+		t.Fatal("expected error for missing selector, got nil")
+	}
+	if !errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("expected ErrInvalidParam, got %v", err)
+	}
+}
+
+// TestDispatchActionHumanInputRequiresText validates human_input action
+// requires text parameter.
+func TestDispatchActionHumanInputRequiresText(t *testing.T) {
+	entry := &PageEntry{}
+	_, err := DispatchAction(entry, "human_input", map[string]any{
+		"selector": "#test",
+	})
+	if err == nil {
+		t.Fatal("expected error for missing text, got nil")
+	}
+	if !errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("expected ErrInvalidParam, got %v", err)
+	}
+}
+
+// TestCubicBezier tests the bezier curve generation function.
+func TestCubicBezier(t *testing.T) {
+	points := cubicBezier(0, 0, 100, 50, 200, 50, 300, 0, 10)
+	if len(points) != 10 {
+		t.Fatalf("expected 10 points, got %d", len(points))
+	}
+	// First point should be at start
+	if points[0][0] != 0 || points[0][1] != 0 {
+		t.Errorf("first point should be (0,0), got (%f,%f)", points[0][0], points[0][1])
+	}
+	// Last point should be at end
+	if points[9][0] != 300 || points[9][1] != 0 {
+		t.Errorf("last point should be (300,0), got (%f,%f)", points[9][0], points[9][1])
 	}
 }

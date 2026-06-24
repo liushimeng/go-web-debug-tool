@@ -44,6 +44,8 @@ func DispatchActionWithCtx(ctx context.Context, e *PageEntry, action string, par
 	switch action {
 	case "click":
 		return actClick(e, params)
+	case "human_click":
+		return actHumanClick(e, params)
 	case "right_click":
 		return actRightClick(e, params)
 	case "double_click":
@@ -60,6 +62,8 @@ func DispatchActionWithCtx(ctx context.Context, e *PageEntry, action string, par
 		return actPressSequence(e, params)
 	case "input_text":
 		return actInputText(e, params)
+	case "human_input":
+		return actHumanInput(e, params)
 	case "clear_input":
 		return actClearInput(e, params)
 	case "upload_file":

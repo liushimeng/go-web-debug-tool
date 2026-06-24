@@ -26,7 +26,7 @@ func TestPageMintAndGet(t *testing.T) {
 	defer pm.Shutdown()
 
 	// URL is "" → page_manager skips the chromedp.Run navigate.
-	id, _, _, err := pm.New("", false, "")
+	id, _, _, err := pm.New(NewPageParams{URL: ""})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -50,8 +50,8 @@ func TestPageList(t *testing.T) {
 	pm := newTestPM(t)
 	defer pm.Shutdown()
 
-	id1, _, _, _ := pm.New("", false, "")
-	id2, _, _, _ := pm.New("", false, "")
+	id1, _, _, _ := pm.New(NewPageParams{URL: ""})
+	id2, _, _, _ := pm.New(NewPageParams{URL: ""})
 	pages := pm.List()
 	if len(pages) != 2 {
 		t.Fatalf("want 2 pages, got %d", len(pages))
@@ -71,7 +71,7 @@ func TestPageClose(t *testing.T) {
 	pm := newTestPM(t)
 	defer pm.Shutdown()
 
-	id, _, _, _ := pm.New("", false, "")
+	id, _, _, _ := pm.New(NewPageParams{URL: ""})
 	if err := pm.Close(id); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -88,11 +88,11 @@ func TestPageMaxPages(t *testing.T) {
 	defer pm.Shutdown()
 
 	for i := 0; i < 4; i++ {
-		if _, _, _, err := pm.New("", false, ""); err != nil {
+		if _, _, _, err := pm.New(NewPageParams{URL: ""}); err != nil {
 			t.Fatalf("mint %d: %v", i, err)
 		}
 	}
-	if _, _, _, err := pm.New("", false, ""); err == nil {
+	if _, _, _, err := pm.New(NewPageParams{URL: ""}); err == nil {
 		t.Error("expected ErrMaxPages on 5th mint")
 	}
 }

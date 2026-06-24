@@ -28,6 +28,7 @@ Content-Type: application/json
 | action | params 字段 | 含义 |
 |--------|-------------|------|
 | `click` | `selector` (string), `nth` (int, 可选, 默认 0) | 单击匹配的 DOM 元素 |
+| `human_click` | `selector` (string) | 模拟人类点击：沿贝塞尔曲线移动鼠标到元素中心，带有随机延迟和微小抖动，更难被反爬检测 |
 | `right_click` | `selector` | 右键点击 |
 | `double_click` | `selector` | 双击 |
 | `hover` | `selector` | 鼠标悬停（dispatch `mouseover` 事件） |
@@ -36,6 +37,7 @@ Content-Type: application/json
 | `key_press` | `key` (string, 例如 `"Enter"`, `"ArrowDown"`), `modifiers` (string[] 或 "ctrl,shift", 可选) | 按键，支持修饰键 (ctrl/shift/alt/meta) |
 | `press_sequence` | `keys` (string 空格分隔 / string[]) | 按顺序触发按键序列。支持 `"Control+A"`、`"Tab Tab Enter"`、`["Control+A","Delete"]` 等内联 modifier 写法 |
 | `input_text` | `selector`, `text`, `clear` (bool, 默认 `true`), `use_js` (`"auto"`/`"true"`/`"false"`, 或 bool, 默认 `"auto"`) | 在输入框输入文本，可选先清空。<br>`use_js` 控制赋值路径：`"auto"` 先走 `chromedp.SendKeys`；若因 ctx 超时（典型如 React/Vue 受控 input 的 stable-wait 死循环）失败，自动回落到原生 JS `value` setter + `input`/`change` 事件序列；`"true"` 强制走 JS；`"false"` 强制走 SendKeys 不回落。返回值会带 `"mode": "sendkeys"` 或 `"mode": "js"` 标识实际生效的路径。 |
+| `human_input` | `selector`, `text` | 模拟人类输入：逐字符输入，每字符间随机延迟 50-200ms，每 5-10 字符额外停顿 200-500ms，更难被反爬检测 |
 | `clear_input` | `selector` | 仅清空输入框，不输入 |
 | `upload_file` | `selector` (input[type=file]), `file_paths` (string[] 绝对路径) / `file_path` (string 旧版兼容) | 上传文件 |
 | `select_option` | `selector` + `value`/`values`/`text`/`index`/`indices` 之一 | 选中 `<select>` 里的 option，支持按 value/text/index，多选传 `values`/`indices` 数组 |
