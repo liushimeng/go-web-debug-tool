@@ -38,6 +38,15 @@ func LookPageHandler(s *HTTPServer) http.HandlerFunc {
 			WriteErr(w, CodePageNotFound, err.Error())
 			return
 		}
+		// 对齐 ControlPageHandler：对已断连或已关闭的页面提前拒绝，避免无效 CDP 调用。
+		if entry.State == PageStateDisconnected {
+			WriteErr(w, CodeCDPDisconnected, "page is disconnected")
+			return
+		}
+		if entry.State == PageStateClosed {
+			WriteErr(w, CodeCDPDisconnected, "page is closed")
+			return
+		}
 
 		data, err := DispatchInspect(entry, req.Info, req.Params)
 		if err != nil {

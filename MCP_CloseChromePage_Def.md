@@ -49,6 +49,7 @@ Content-Type: application/json
 3. 删除环形缓冲与索引项。即使目标 Tab 因为浏览器进程异常而无法回收，索引项也会被清理，确保 `max_pages` 不被泄漏。
 4. 若该 `page_id` 是当前浏览器的最后一个页面，**不会**自动退出 Chrome 进程；浏览器实例由 allocator 在服务关停时统一回收。
 5. 关闭过程中的 CDP 异常 (例如远端已断开) 视为「目标即将被释放」，不返回 `2001`，而是正常返回 `closed: true`。
+6. **自动感知**：如果用户直接在 Chrome 中手动关闭了标签页（或 JS 自动关闭），服务端会通过 CDP 事件自动感知并清理对应的 `PageEntry`，无需 Agent 额外调用本接口。再次 `/ListChromePages` 时该 page_id 已经消失。
 
 ## 6. 错误码示例
 

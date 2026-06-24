@@ -126,6 +126,19 @@ const (
 	PageStateClosed       PageState = "closed"
 )
 
+// closeReason 记录页面被关闭的原因，用于日志区分和问题排查。
+type closeReason string
+
+const (
+	// closeReasonAPI: 通过 POST /CloseChromePage 接口主动关闭。
+	closeReasonAPI closeReason = "api"
+	// closeReasonCloseTab: 通过 ControlChromePage 的 close_tab action 关闭。
+	closeReasonCloseTab closeReason = "close_tab"
+	// closeReasonTargetDestroyed: CDP target.TargetDestroyed 事件触发
+	//（用户手动关闭标签页 / JS 调用 window.close() / 页面崩溃）。
+	closeReasonTargetDestroyed closeReason = "target_destroyed"
+)
+
 // ConsoleEvent captures a runtime.consoleAPICalled payload.
 type ConsoleEvent struct {
 	Timestamp time.Time `json:"timestamp"`
@@ -464,7 +477,7 @@ func (pm *PageManager) Get(id string) (*PageEntry, error) {
 	return e, nil
 }
 
-// Close cancels & removes a page from the registry.
+// Close cancels & removes a page from the registry (API-triggered).
 func (pm *PageManager) Close(id string) error {
 	pm.mu.Lock()
 	e, ok := pm.entries[id]
@@ -472,32 +485,54 @@ func (pm *PageManager) Close(id string) error {
 		pm.mu.Unlock()
 		return ErrPageNotFound
 	}
-	// 先从注册表移除，避免后续请求访问
 	delete(pm.entries, id)
 	pm.mu.Unlock()
 
-	// 取消鼠标抖动 goroutine（如果启用）
+	pm.cleanupEntry(e, closeReasonAPI)
+	return nil
+}
+
+// cleanupEntry 释放 PageEntry 持有的所有资源（context、jitter goroutine 等）。
+// 调用方负责并发安全（已从 pm.entries 移除或持有写锁）。
+func (pm *PageManager) cleanupEntry(e *PageEntry, reason closeReason) {
+	// 停止鼠标抖动 goroutine（如果启用）
 	if e.jitterCancel != nil {
 		e.jitterCancel()
 	}
 
+	// 取消 CDP context，释放 chromedp 资源
 	if e.Cancel != nil {
 		e.Cancel()
 	}
 	e.State = PageStateClosed
 
-	// 如果使用了自定义 UserDataDir，等待 Chrome 进程退出并清理锁文件
+	if pm.logger != nil {
+		pm.logger.Infof("page %s closed (reason=%s, url=%s)", e.ID, reason, e.LastURL)
+	}
+
+	// 如果使用了自定义 UserDataDir，清理可能的残留锁文件
 	if pm.cfg != nil && pm.cfg.ChromeUserDataDir != "" {
-		// 给 Chrome 一点时间优雅退出
 		time.Sleep(500 * time.Millisecond)
-		// 清理可能的残留锁文件
 		singletonLock := filepath.Join(pm.cfg.ChromeUserDataDir, "SingletonLock")
 		if _, err := os.Stat(singletonLock); err == nil {
 			_ = os.Remove(singletonLock)
 		}
 	}
+}
 
-	return nil
+// handlePageClosed 安全地从注册表中移除 entry 并释放资源。
+// 对同一个 entry 多次调用是安全的（幂等）：第二次调用时 entry 已不在 map 中，直接返回。
+func (pm *PageManager) handlePageClosed(e *PageEntry, reason closeReason) {
+	pm.mu.Lock()
+	if _, ok := pm.entries[e.ID]; !ok {
+		// 已被其他路径清理，幂等返回
+		pm.mu.Unlock()
+		return
+	}
+	delete(pm.entries, e.ID)
+	pm.mu.Unlock()
+
+	pm.cleanupEntry(e, reason)
 }
 
 // PageInfo is the summary used by ListChromePages.
@@ -510,7 +545,25 @@ type PageInfo struct {
 }
 
 // List returns a snapshot of registered pages.
+// 在返回前检查每个 entry 的 context 是否仍然存活；若已失效则自动清理，
+// 作为 CDP 事件监听之外的防御层，防止极端情况下事件丢失导致的僵尸 entry。
 func (pm *PageManager) List() []PageInfo {
+	pm.mu.RLock()
+
+	// 先收集需要清理的 entry（不修改 map 的同时收集）
+	var deadEntries []*PageEntry
+	for _, e := range pm.entries {
+		if e.Ctx != nil && e.Ctx.Err() != nil {
+			deadEntries = append(deadEntries, e)
+		}
+	}
+	pm.mu.RUnlock()
+
+	// 清理已失效的 entry
+	for _, e := range deadEntries {
+		pm.handlePageClosed(e, closeReasonTargetDestroyed)
+	}
+
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
 	out := make([]PageInfo, 0, len(pm.entries))
@@ -668,6 +721,12 @@ func (pm *PageManager) attachListeners(e *PageEntry) {
 		case *target.EventTargetCreated:
 			if pm.logger != nil {
 				pm.logger.Debugf("target.Created type=%s url=%s", v.TargetInfo.Type, v.TargetInfo.URL)
+			}
+		case *target.EventTargetDestroyed:
+			// 当目标页面被销毁时（用户手动关闭 / JS window.close() / 崩溃），
+			// 自动从注册表中移除对应的 PageEntry 并释放资源。
+			if e.TargetID != "" && v.TargetID == e.TargetID {
+				pm.handlePageClosed(e, closeReasonTargetDestroyed)
 			}
 		}
 	})

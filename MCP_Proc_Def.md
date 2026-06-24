@@ -154,6 +154,22 @@
 
 > 主 Agent **不应**对 `2001/2003` 无限重试；建议 3 次重连失败后将错误上抛给用户。
 
+### 8.1 页面关闭自动感知
+
+服务端通过 CDP `target.TargetDestroyed` 事件实时监听标签页的关闭（包括用户手动点击 X 关闭、
+JS 调用 `window.close()`、标签页崩溃等情况），关闭时自动清理对应的 `PageEntry` 数据对象。
+
+- **自动清理时机**：CDP 事件触发时**即时**清理；调用 `/ListChromePages` 时也会做存活性校验，清理
+  context 已失效的 page_id（防御层，应对极端情况下 CDP 事件丢失）。
+- **Agent 侧影响**：手动关闭 Chrome 标签页后，再调用 `/ListChromePages` 将不再看到该 page_id。
+  若 Agent 仍持有该 page_id 并调用接口，将收到 `2000` (page_id not found)。
+- **close_tab action**：调用 `ControlChromePage` 的 `close_tab` 后，服务端会立即清理该 entry，
+  无需再手动调用 `/CloseChromePage`。
+- **日志区分**：服务日志中会记录关闭原因 (`reason=` 字段)：
+  - `api` — 通过 `/CloseChromePage` 接口关闭
+  - `close_tab` — 通过 `ControlChromePage` 的 `close_tab` action 关闭
+  - `target_destroyed` — 外部事件触发（手动/自动/崩溃）
+
 ---
 
 ## 9. 日志与可观测性

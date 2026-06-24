@@ -83,6 +83,14 @@ func ControlPageHandler(s *HTTPServer) http.HandlerFunc {
 			}
 		}
 
+		// close_tab 成功后主动清理 entry，避免等待 CDP 事件异步触发。
+		// handlePageClosed 是幂等的，即使 targetDestroyed 事件稍后也触发清理也无副作用。
+		if req.Action == "close_tab" {
+			_ = s.pm.Close(req.PageID)
+			WriteOK(w, controlResp{Result: result})
+			return
+		}
+
 		// Keep this entry's title/url fresh after navigation-style actions.
 		switch req.Action {
 		case "navigate", "back", "forward", "reload", "click", "new_tab":
