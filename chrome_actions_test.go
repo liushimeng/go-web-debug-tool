@@ -60,3 +60,103 @@ func TestCreatePageOptsAntiDetectRoundTrip(t *testing.T) {
 	// break the public flow. The unit test on antiDetectWebdriverScript
 	// covers the injected constant.
 }
+
+// TestParseModifierByName 覆盖 modifierByName 名字标准化分支
+func TestParseModifierByName(t *testing.T) {
+	cases := map[string]bool{
+		"ctrl":     true,
+		"Control":  true,
+		"SHIFT":    true,
+		"alt":      true,
+		"Option":   true,
+		"meta":     true,
+		"CMD":      true,
+		"command":  true,
+		"hyper":    false, // 未支持的 modifier
+		"":         false,
+	}
+	for in, expectKnown := range cases {
+		_, ok := modifierByName(in)
+		if ok != expectKnown {
+			t.Errorf("modifierByName(%q): got ok=%v want %v", in, ok, expectKnown)
+		}
+	}
+}
+
+// TestParseModifiersFromList ensures list/CSV inputs are normalized
+func TestParseModifiersFromList(t *testing.T) {
+	mods := parseModifiers([]any{"ctrl", "shift"})
+	if len(mods) != 2 {
+		t.Fatalf("expected 2 modifiers, got %d", len(mods))
+	}
+	mods = parseModifiers("ctrl,alt")
+	if len(mods) != 2 {
+		t.Fatalf("expected 2 modifiers from CSV, got %d", len(mods))
+	}
+	mods = parseModifiers(nil)
+	if mods != nil {
+		t.Fatalf("nil input should return nil")
+	}
+}
+
+// TestDispatchActionPressSequenceRequiresKeys ensures param validation
+func TestDispatchActionPressSequenceRequiresKeys(t *testing.T) {
+	entry := &PageEntry{}
+	if _, err := DispatchAction(entry, "press_sequence", map[string]any{}); !errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("expected ErrInvalidParam for missing keys, got %v", err)
+	}
+	if _, err := DispatchAction(entry, "press_sequence", map[string]any{"keys": []string{}}); !errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("expected ErrInvalidParam for empty keys, got %v", err)
+	}
+}
+
+// TestDispatchActionSetViewportRequiresDims ensures width/height must be positive
+func TestDispatchActionSetViewportRequiresDims(t *testing.T) {
+	entry := &PageEntry{}
+	if _, err := DispatchAction(entry, "set_viewport", map[string]any{}); !errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("expected ErrInvalidParam for missing dims, got %v", err)
+	}
+	if _, err := DispatchAction(entry, "set_viewport", map[string]any{"width": 0, "height": 0}); !errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("expected ErrInvalidParam for zero dims, got %v", err)
+	}
+}
+
+// TestDispatchActionSelectOptionRequiresValue ensures value/text/index needed
+func TestDispatchActionSelectOptionRequiresValue(t *testing.T) {
+	entry := &PageEntry{}
+	if _, err := DispatchAction(entry, "select_option", map[string]any{"selector": "#x"}); !errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("expected ErrInvalidParam when no value/text/index given, got %v", err)
+	}
+}
+
+// TestDispatchActionDragRequiresFromTo ensures both selectors required
+func TestDispatchActionDragRequiresFromTo(t *testing.T) {
+	entry := &PageEntry{}
+	if _, err := DispatchAction(entry, "drag", map[string]any{"from": "#a"}); !errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("expected ErrInvalidParam when 'to' missing, got %v", err)
+	}
+}
+
+// TestDispatchActionUploadFileAcceptsFilePathsArray covers the new file_paths[] array form
+func TestDispatchActionUploadFileAcceptsFilePathsArray(t *testing.T) {
+	entry := &PageEntry{}
+	// 由于 fake ctx 上 SetUploadFiles 会失败，我们只验证到 runCDP 之前
+	// 的解析路径：file_paths=[] 且无 file_path → ErrInvalidParam
+	if _, err := DispatchAction(entry, "upload_file", map[string]any{
+		"selector":   "#x",
+		"file_paths": []string{},
+	}); !errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("expected ErrInvalidParam for empty file_paths, got %v", err)
+	}
+}
+
+// TestDispatchInspectNewInfoRegistered ensures new info kinds route correctly
+func TestDispatchInspectNewInfoRegistered(t *testing.T) {
+	// 用一个没有任何 ctx 的 entry 调 view/frame_tree，应直接走到 stub。
+	e := &PageEntry{}
+	// viewport/frame_tree 内部对 e.Ctx 有调用，nil ctx 在 runCDP 之前会先空
+	// 指针；所以这里只验证 unknown info 仍按 1001 报错。
+	if _, err := DispatchInspect(e, "no_such_info", map[string]any{}); !errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("unknown info should be ErrInvalidParam, got %v", err)
+	}
+}

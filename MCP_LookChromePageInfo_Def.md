@@ -28,18 +28,20 @@ Content-Type: application/json
 
 | info | params 字段 | 返回 `data.data` 概述 |
 |------|-------------|------------------------|
-| `console` | `level` (string[], 可选: `"log"/"info"/"warn"/"error"`), `limit` (int, 默认 100, 上限 500), `since` (RFC3339, 可选) | 控制台日志数组 |
-| `network` | `method` (string[], 可选), `status_min`/`status_max` (int, 可选), `url_contains` (string, 可选), `limit` (默认 100, 上限 500) | 网络请求/响应数组 |
-| `elements` | `selector` (string, 必填), `attrs` (string[], 可选) | 匹配元素的属性 / 文本 / 边界框 |
-| `dom` | `selector` (可选, 默认 `html`), `max_depth` (int, 默认 5) | 子树 outerHTML 与简化 JSON tree |
-| `localstorage` | `keys` (string[], 可选) | `{ key: value }` |
-| `sessionstorage` | `keys` (string[], 可选) | `{ key: value }` |
-| `cookies` | `name` (string, 可选), `domain` (string, 可选) | Cookie 数组 |
-| `performance` | `action` (string, 必填: `"start"`/`"stop"`), `categories` (string[], 可选) | 见下 4.1 |
+| `console` | `level` (string[] 或逗号串, 可选: `"log"/"info"/"warn"/"error"/"debug"/...`), `limit` (int, 默认 100, 上限 500), `since` (RFC3339, 可选), `contains` (string, 可选) | 控制台日志数组 |
+| `network` | `method` (string[] 或逗号串, 可选, 大小写不敏感), `status_min`/`status_max` (int, 可选), `url_contains` (string, 可选), `limit` (默认 100, 上限 500), `since` (RFC3339, 可选) | 网络请求/响应数组（仅响应事件） |
+| `elements` | `selector` (string, 必填), `attrs` (string[], 可选), `nth` (int, 可选, 默认 0), `include_text`/`include_outer_html`/`include_rect` (bool, 可选, 默认 true) | 匹配元素的属性 / 文本 / 边界框 / outerHTML |
+| `dom` | `selector` (可选, 默认 `html`), `max_depth` (int, 默认 -1=无限) | 子树 outerHTML 与简化 JSON tree |
+| `localstorage` | `keys` (string[] 可选), `prefix` (string 可选), `contains` (string 可选) | `{ key: value }` |
+| `sessionstorage` | `keys` (string[] 可选), `prefix` (string 可选), `contains` (string 可选) | `{ key: value }` |
+| `cookies` | `name` (string, 可选), `domain` (string, 可选) | Cookie 数组 (含 same_site) |
+| `performance` | `action` (string, 必填: `"start"`/`"stop"`/`"snapshot"`), `categories` (string[], 可选) | 见下 4.1 |
 | `lighthouse` | `categories` (string[], 默认全部), `form_factor` (`"mobile"`/`"desktop"`, 默认 `"desktop"`) | 见下 4.2 |
-| `screenshot` | `full_page` (bool, 默认 `false`), `format` (`"png"`/`"jpeg"`), `quality` (int) | `{ image_base64, format, width, height }` |
-| `metrics` | — | 浏览器即时指标 (`Timestamp`, `JSHeapUsedSize`, `LayoutCount` 等) |
-| `page_meta` | — | `{ url, title, ready_state, viewport, user_agent, created_at }` |
+| `screenshot` | `full_page` (bool, 默认 `true`), `selector` (string, 可选, 节点截图), `format` (`"png"`/`"jpeg"`, 默认 `"png"`), `quality` (int 1-100, 仅 jpeg) | `{ image_base64, format, byte_size, full_page, selector }` |
+| `metrics` | — | 浏览器即时指标 (`navigation`, `paint`) |
+| `page_meta` | — | `{ page_id, url, title, ready_state, viewport, user_agent, languages, created_at }` |
+| `viewport` | — | `{ width, height, devicePixelRatio, scrollX, scrollY, scrollWidth, scrollHeight }` |
+| `frame_tree` | — | 当前 page 的 frame 树（含子 iframe） |
 
 ### 4.1 `performance` — Performance Trace
 
@@ -251,13 +253,63 @@ Content-Type: application/json
   "data": {
     "info": "page_meta",
     "data": {
+      "page_id": "p_8f2a3c91",
       "url": "https://example.com/",
       "title": "Example Domain",
       "ready_state": "complete",
-      "viewport": { "width": 1280, "height": 800 },
+      "viewport": { "width": 1280, "height": 800, "devicePixelRatio": 2, "scrollX": 0, "scrollY": 0 },
       "user_agent": "Mozilla/5.0 ...",
+      "languages": ["zh-CN", "zh", "en"],
       "created_at": "2026-06-24T09:14:55Z"
     }
   }
 }
+```
+
+### 8.7 元素详情（含文本/边界框/属性）
+
+```json
+{
+  "page_id": "p_8f2a3c91",
+  "info": "elements",
+  "params": { "selector": "#login-button", "attrs": ["id", "class", "data-testid"] }
+}
+```
+
+响应（节选）：
+
+```json
+{
+  "code": 0,
+  "message": "ok",
+  "data": {
+    "info": "elements",
+    "data": {
+      "ok": true,
+      "tag": "button",
+      "count": 1,
+      "index": 0,
+      "attrs": { "id": "login-button", "class": "btn primary", "data-testid": "submit" },
+      "text": "登录",
+      "outer_html": "<button id=\"login-button\" ...>登录</button>",
+      "rect": { "x": 100, "y": 200, "width": 120, "height": 36, "visible": true }
+    }
+  }
+}
+```
+
+### 8.8 Network 过滤（GET + 4xx/5xx + 关键字）
+
+```json
+{
+  "page_id": "p_8f2a3c91",
+  "info": "network",
+  "params": { "method": "GET", "status_min": 400, "url_contains": "/api/", "limit": 50 }
+}
+```
+
+### 8.9 frame 树
+
+```json
+{ "page_id": "p_8f2a3c91", "info": "frame_tree" }
 ```

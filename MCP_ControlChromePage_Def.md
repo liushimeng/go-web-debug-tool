@@ -30,20 +30,30 @@ Content-Type: application/json
 | `click` | `selector` (string), `nth` (int, 可选, 默认 0) | 单击匹配的 DOM 元素 |
 | `right_click` | `selector` | 右键点击 |
 | `double_click` | `selector` | 双击 |
-| `hover` | `selector` | 鼠标悬停 |
-| `scroll` | `selector` (可选), `x` (int), `y` (int) | 若给定 `selector` 则滚动到该元素，否则按 `(x,y)` 像素滚动 |
-| `key_press` | `key` (string, 例如 `"Enter"`, `"ArrowDown"`), `modifiers` (string[], 可选) | 按键 |
+| `hover` | `selector` | 鼠标悬停（dispatch `mouseover` 事件） |
+| `scroll` | `selector` (可选) / `delta_x` + `delta_y` (number), `use_wheel` (bool, 可选) | 三种模式：① 给 `selector` 时把元素滚到视口可见；② `use_wheel=true` 时触发真实 `WheelEvent`；③ 缺省调用 `window.scrollBy` |
+| `scroll_to` | `selector`, `block` (string, 可选: `"start"`/`"center"`/`"end"`/`"nearest"`, 默认 `"center"`) | 把元素滚动到视口可见，等价 `el.scrollIntoView` |
+| `key_press` | `key` (string, 例如 `"Enter"`, `"ArrowDown"`), `modifiers` (string[] 或 "ctrl,shift", 可选) | 按键，支持修饰键 (ctrl/shift/alt/meta) |
+| `press_sequence` | `keys` (string 空格分隔 / string[]) | 按顺序触发按键序列。支持 `"Control+A"`、`"Tab Tab Enter"`、`["Control+A","Delete"]` 等内联 modifier 写法 |
 | `input_text` | `selector`, `text`, `clear` (bool, 默认 `true`) | 在输入框输入文本，可选先清空 |
-| `upload_file` | `selector` (input[type=file]), `file_paths` (string[], 绝对路径) | 上传文件 |
+| `clear_input` | `selector` | 仅清空输入框，不输入 |
+| `upload_file` | `selector` (input[type=file]), `file_paths` (string[] 绝对路径) / `file_path` (string 旧版兼容) | 上传文件 |
+| `select_option` | `selector` + `value`/`values`/`text`/`index`/`indices` 之一 | 选中 `<select>` 里的 option，支持按 value/text/index，多选传 `values`/`indices` 数组 |
+| `drag` | `from` (source selector), `to` (target selector), `data` (可选 `{mime: payload}`), `drop_effect` (可选: `"copy"`/`"move"`/`"link"`, 默认 `"move"`) | 触发 HTML5 拖拽事件序列 (dragstart→dragenter→dragover→drop→dragend) |
 | `new_tab` | `url` (string), `wait_until` (可选) | 在当前浏览器内打开新标签，返回 `spawned_page_id` |
+| `close_tab` | — | 主动关闭当前标签页（CDP 层级），调用方应在收到响应后从索引中移除该 page_id |
 | `navigate` | `url` (string), `wait_until` (可选) | 在当前页面跳转 URL |
 | `back` | — | 后退一步 |
 | `forward` | — | 前进一步 |
 | `reload` | `ignore_cache` (bool, 默认 `false`) | 重载页面 |
-| `wait` | `selector` (可选), `timeout_ms` (int, 默认 `page_timeout_seconds * 1000`), `state` (可选: `"visible"` / `"hidden"` / `"attached"`) | 等待元素或超时；无 `selector` 时等 `timeout_ms` |
+| `wait` | `selector` (可选), `timeout_ms` (int, 默认 `page_timeout_seconds * 1000`), `state` (可选: `"visible"` / `"hidden"` / `"attached"`), `duration_ms` (可选, 无 `selector` 时) | 等待元素或超时；无 `selector` 时等 `duration_ms` 毫秒 |
 | `eval_js` | `expression` (string, 优先), `script` (string, 兼容旧版), `await_promise` (bool, 默认 `false`) | 在页面上下文执行 JS，返回结果序列化为 JSON。`expression` 与 `script` 等价，同时支持以兼容旧调用。 |
 | `add_script` | `script` (string) | 通过 `Page.addScriptToEvaluateOnNewDocument` 在每个新文档创建前注入脚本（一次注入，对所有后续导航生效），返回 `{"script_id": "..."}`。常用于反检测场景：覆盖 `navigator.webdriver`、`navigator.languages`、`window.chrome.runtime` 等；与 `eval_js` 的区别是 `eval_js` 只对当前帧执行一次，`add_script` 跨导航持续生效。 |
 | `set_cookie` | `name`, `value`, `domain` (可选), `path` (可选), `expires` (可选, RFC3339) | 设置 Cookie |
+| `delete_cookie` | `name`, `domain` (可选, 留空则取当前 host) | 删除 Cookie |
+| `set_storage` | `kind` (`"local"`/`"session"`, 默认 `"local"`) + `items` (object{key:value}) 或 `key`+`value` | 写入/批量写入 localStorage / sessionStorage |
+| `clear_storage` | `kind` (`"local"`/`"session"`, 默认 `"local"`), `keys` (string[] 可选, 不传则清空全部) | 清空 localStorage / sessionStorage（全部或指定 key） |
+| `set_viewport` | `width` (int), `height` (int), `device_scale_factor` (number, 默认 1), `mobile` (bool) | 调整浏览器视口大小（CSS 像素），同时影响后续截图分辨率 |
 | `screenshot` | `full_page` (bool, 默认 `false`), `format` (`"png"`/`"jpeg"`, 默认 `"png"`), `quality` (int 1-100, 仅 jpeg) | 立即截图 (与 `/LookChromePageInfo info=screenshot` 等价，提供给习惯 control 入口的 Agent) |
 
 > 任何动作若需要选择器，遵循标准 CSS Selector 语法。`nth` 默认为 0 (即第一个匹配元素)。
@@ -259,3 +269,61 @@ Content-Type: application/json
 `add_script` 通过 `Page.addScriptToEvaluateOnNewDocument` 在每个新文档创建前自动执行，对该页后续所有跳转生效。
 新页面默认已由服务端预装 `navigator.webdriver` shim（见 `MCP_Proc_Def.md` 第 6 节），仅在
 adopt 已有标签、或需要补装其它 hook 时调用此 action。
+
+### 8.8 拖拽
+
+```json
+{
+  "page_id": "p_8f2a3c91",
+  "action": "drag",
+  "params": {
+    "from": "#card-1",
+    "to": "#trash-zone",
+    "drop_effect": "move",
+    "data": { "text/plain": "card-1" }
+  }
+}
+```
+
+### 8.9 选中 select
+
+```json
+{
+  "page_id": "p_8f2a3c91",
+  "action": "select_option",
+  "params": { "selector": "#city", "value": "Shanghai" }
+}
+```
+
+### 8.10 写入/批量写入 localStorage
+
+```json
+{
+  "page_id": "p_8f2a3c91",
+  "action": "set_storage",
+  "params": {
+    "kind": "local",
+    "items": { "token": "abc123", "uid": "42" }
+  }
+}
+```
+
+### 8.11 调整视口
+
+```json
+{
+  "page_id": "p_8f2a3c91",
+  "action": "set_viewport",
+  "params": { "width": 1280, "height": 800, "device_scale_factor": 2 }
+}
+```
+
+### 8.12 按键序列
+
+```json
+{
+  "page_id": "p_8f2a3c91",
+  "action": "press_sequence",
+  "params": { "keys": ["Control+A", "Delete"] }
+}
+```

@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
@@ -21,19 +23,19 @@ func DispatchInspect(e *PageEntry, info string, params map[string]any) (any, err
 	}
 	switch info {
 	case "console":
-		return e.ConsoleSnapshot(), nil
+		return inspectConsole(e, params)
 	case "network":
-		return e.NetworkSnapshot(), nil
+		return inspectNetwork(e, params)
 	case "elements":
 		return inspectElements(e, params)
 	case "dom":
-		return inspectDOM(e)
+		return inspectDOM(e, params)
 	case "localstorage":
-		return inspectStorage(e, "local")
+		return inspectStorage(e, "local", params)
 	case "sessionstorage":
-		return inspectStorage(e, "session")
+		return inspectStorage(e, "session", params)
 	case "cookies":
-		return inspectCookies(e)
+		return inspectCookies(e, params)
 	case "performance":
 		return inspectPerformance(e, params)
 	case "lighthouse":
@@ -48,31 +50,132 @@ func DispatchInspect(e *PageEntry, info string, params map[string]any) (any, err
 		return inspectMetrics(e)
 	case "page_meta":
 		return inspectPageMeta(e)
+	case "frame_tree":
+		return inspectFrameTree(e)
+	case "viewport":
+		return inspectViewport(e)
 	}
 	return nil, fmt.Errorf("%w: unknown info kind %q", ErrInvalidParam, info)
 }
 
+// inspectElements 现在除了 outerHTML 之外，还能返回属性列表、可见文本、边界框。
+//
+// params:
+//   selector: 必填
+//   attrs: 可选 []string，要抽取的属性名子集
+//   nth: 可选 int，匹配多个时取第几个（默认 0）
+//   include_rect/text/outer_html: 可选 bool，控制返回字段（默认全 true）
 func inspectElements(e *PageEntry, p map[string]any) (any, error) {
-	sel, hasSel := pStr(p, "selector")
-	if !hasSel || sel == "" {
-		// outerHTML of the whole document
-		var html string
-		if err := runCDP(e.Ctx, chromedp.OuterHTML("html", &html, chromedp.ByQuery)); err != nil {
-			return nil, wrapAction(err)
-		}
-		return map[string]any{"selector": "html", "outer_html": html}, nil
+	sel, err := pStrReq(p, "selector")
+	if err != nil {
+		return nil, err
 	}
-	var html string
-	if err := runCDP(e.Ctx, chromedp.OuterHTML(sel, &html, chromedp.ByQuery)); err != nil {
+	attrsAny, _ := p["attrs"]
+	nth := 0
+	if v, ok := pNum(p, "nth"); ok {
+		nth = int(v)
+	}
+	wantRect := boolParam(p, "include_rect", true)
+	wantText := boolParam(p, "include_text", true)
+	wantHTML := boolParam(p, "include_outer_html", true)
+
+	// 构造一个返回单元素详细信息的 JS 函数
+	attrList := []string{}
+	if attrsAny != nil {
+		switch v := attrsAny.(type) {
+		case []any:
+			for _, x := range v {
+				if s, ok := x.(string); ok {
+					attrList = append(attrList, s)
+				}
+			}
+		case []string:
+			attrList = append(attrList, v...)
+		case string:
+			if v != "" {
+				attrList = append(attrList, v)
+			}
+		}
+	}
+	attrsJSON, _ := json.Marshal(attrList)
+
+	js := fmt.Sprintf(`(()=>{const list=document.querySelectorAll(%q);if(!list.length)return {ok:false,reason:'no match',count:0};const el=list[%d]||list[0];if(!el)return {ok:false,reason:'index out of range',count:list.length};
+const rect=el.getBoundingClientRect();
+const attrs={};const want=%s;for(const a of el.attributes){if(!want.length||want.includes(a.name)){attrs[a.name]=a.value;}}
+const result={ok:true,tag:el.tagName.toLowerCase(),count:list.length,index:%d,attrs:attrs};
+%s
+%s
+return result;})()`,
+		sel, nth, string(attrsJSON), nth,
+		boolJS(wantHTML, "result.outer_html=el.outerHTML;"),
+		boolJS(wantRect, "result.rect={x:Math.round(rect.x),y:Math.round(rect.y),width:Math.round(rect.width),height:Math.round(rect.height)};result.visible=!!(rect.width>0&&rect.height>0);"),
+	)
+	if wantText {
+		// 单独塞，避免和上面两条互相干扰
+		js = fmt.Sprintf(`(()=>{const list=document.querySelectorAll(%q);if(!list.length)return {ok:false,reason:'no match',count:0};const el=list[%d]||list[0];if(!el)return {ok:false,reason:'index out of range',count:list.length};
+const rect=el.getBoundingClientRect();
+const attrs={};const want=%s;for(const a of el.attributes){if(!want.length||want.includes(a.name)){attrs[a.name]=a.value;}}
+const result={ok:true,tag:el.tagName.toLowerCase(),count:list.length,index:%d,attrs:attrs,text:el.innerText||''};
+%s
+%s
+return result;})()`,
+			sel, nth, string(attrsJSON), nth,
+			boolJS(wantHTML, "result.outer_html=el.outerHTML;"),
+			boolJS(wantRect, "result.rect={x:Math.round(rect.x),y:Math.round(rect.y),width:Math.round(rect.width),height:Math.round(rect.height)};result.visible=!!(rect.width>0&&rect.height>0);"),
+		)
+	}
+	var out map[string]any
+	if err := runCDP(e.Ctx, chromedp.Evaluate(js, &out)); err != nil {
 		return nil, wrapAction(err)
 	}
-	return map[string]any{"selector": sel, "outer_html": html}, nil
+	if ok, _ := out["ok"].(bool); !ok {
+		reason, _ := out["reason"].(string)
+		count, _ := out["count"].(float64)
+		return nil, fmt.Errorf("%w: %s (matches=%v)", ErrActionFailed, reason, count)
+	}
+	return out, nil
 }
 
-func inspectDOM(e *PageEntry) (any, error) {
+// boolParam 读取 bool 参数，带默认值
+func boolParam(p map[string]any, key string, def bool) bool {
+	if v, ok := p[key]; ok {
+		if b, ok := v.(bool); ok {
+			return b
+		}
+	}
+	return def
+}
+
+// boolJS 把 cond 转成一段 JS 代码（空字符串或单行表达式）
+func boolJS(cond bool, snippet string) string {
+	if cond {
+		return snippet
+	}
+	return ""
+}
+
+func inspectDOM(e *PageEntry, p map[string]any) (any, error) {
+	depth := int64(-1)
+	if v, ok := pNum(p, "max_depth"); ok && v >= 0 {
+		depth = int64(v)
+	}
+	sel := "html"
+	if s, ok := pStr(p, "selector"); ok && s != "" {
+		sel = s
+	}
+
+	// 如果指定了 selector，直接拿 outerHTML（避免巨型 DOM 树）
+	if sel != "html" {
+		var html string
+		if err := runCDP(e.Ctx, chromedp.OuterHTML(sel, &html, chromedp.ByQuery)); err != nil {
+			return nil, wrapAction(err)
+		}
+		return map[string]any{"selector": sel, "outer_html": html}, nil
+	}
+
 	var root *cdp.Node
 	err := runCDP(e.Ctx, chromedp.ActionFunc(func(ctx context.Context) error {
-		n, err := dom.GetDocument().WithDepth(-1).Do(ctx)
+		n, err := dom.GetDocument().WithDepth(depth).Do(ctx)
 		if err != nil {
 			return err
 		}
@@ -82,7 +185,7 @@ func inspectDOM(e *PageEntry) (any, error) {
 	if err != nil {
 		return nil, wrapAction(err)
 	}
-	return map[string]any{"document": flattenNode(root)}, nil
+	return map[string]any{"selector": "html", "document": flattenNode(root), "max_depth": depth}, nil
 }
 
 // flattenNode converts a cdp.Node tree into a JSON-safe map (avoids cycles).
@@ -108,20 +211,75 @@ func flattenNode(n *cdp.Node) map[string]any {
 	return out
 }
 
-func inspectStorage(e *PageEntry, kind string) (any, error) {
+// inspectStorage 支持按 key 过滤。
+// params:
+//   keys: 可选 string[]，只返回匹配前缀/精确命中的 key
+//   prefix: 可选 string，只返回以前缀开头的 key
+//   contains: 可选 string，只返回子串匹配的 key
+func inspectStorage(e *PageEntry, kind string, p map[string]any) (any, error) {
 	store := "localStorage"
 	if kind == "session" {
 		store = "sessionStorage"
 	}
-	js := fmt.Sprintf(`(()=>{const out={};for(let i=0;i<%s.length;i++){const k=%s.key(i);out[k]=%s.getItem(k);}return out;})()`, store, store, store)
+	js := fmt.Sprintf(`(()=>{const out={};const s=%s;for(let i=0;i<s.length;i++){const k=s.key(i);out[k]=s.getItem(k);}return out;})()`, store)
 	var data map[string]string
 	if err := runCDP(e.Ctx, chromedp.Evaluate(js, &data)); err != nil {
 		return nil, wrapAction(err)
 	}
-	return data, nil
+	return filterMap(data, p), nil
 }
 
-func inspectCookies(e *PageEntry) (any, error) {
+// filterMap 按 keys/prefix/contains 过滤字符串 map
+func filterMap(in map[string]string, p map[string]any) map[string]string {
+	if len(p) == 0 {
+		return in
+	}
+	var keys []string
+	if raw, ok := p["keys"]; ok && raw != nil {
+		switch v := raw.(type) {
+		case []any:
+			for _, x := range v {
+				if s, ok := x.(string); ok {
+					keys = append(keys, s)
+				}
+			}
+		case []string:
+			keys = append(keys, v...)
+		case string:
+			if v != "" {
+				keys = append(keys, v)
+			}
+		}
+	}
+	prefix, _ := pStr(p, "prefix")
+	contains, _ := pStr(p, "contains")
+
+	out := map[string]string{}
+	for k, v := range in {
+		if len(keys) > 0 && !stringSliceContains(keys, k) {
+			continue
+		}
+		if prefix != "" && !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		if contains != "" && !strings.Contains(k, contains) {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func stringSliceContains(haystack []string, needle string) bool {
+	for _, h := range haystack {
+		if h == needle {
+			return true
+		}
+	}
+	return false
+}
+
+func inspectCookies(e *PageEntry, p map[string]any) (any, error) {
 	var cookies []*network.Cookie
 	err := runCDP(e.Ctx, chromedp.ActionFunc(func(ctx context.Context) error {
 		c, err := network.GetCookies().Do(ctx)
@@ -134,8 +292,16 @@ func inspectCookies(e *PageEntry) (any, error) {
 	if err != nil {
 		return nil, wrapAction(err)
 	}
+	nameFilter, _ := pStr(p, "name")
+	domainFilter, _ := pStr(p, "domain")
 	out := make([]map[string]any, 0, len(cookies))
 	for _, c := range cookies {
+		if nameFilter != "" && c.Name != nameFilter {
+			continue
+		}
+		if domainFilter != "" && !strings.Contains(c.Domain, domainFilter) {
+			continue
+		}
 		out = append(out, map[string]any{
 			"name":      c.Name,
 			"value":     c.Value,
@@ -144,39 +310,69 @@ func inspectCookies(e *PageEntry) (any, error) {
 			"expires":   c.Expires,
 			"http_only": c.HTTPOnly,
 			"secure":    c.Secure,
+			"same_site": c.SameSite.String(),
 		})
 	}
 	return out, nil
 }
 
+// inspectScreenshot 支持 png / jpeg、quality、format、full_page、selector、clip。
 func inspectScreenshot(e *PageEntry, p map[string]any) (any, error) {
-	var buf []byte
-	full := true
-	if v, ok := p["full_page"]; ok {
-		if b, ok2 := v.(bool); ok2 {
-			full = b
-		}
+	format := "png"
+	if v, ok := pStr(p, "format"); ok && v != "" {
+		format = strings.ToLower(v)
 	}
+	quality := 90
+	if v, ok := pNum(p, "quality"); ok && v > 0 && v <= 100 {
+		quality = int(v)
+	}
+	full := boolParam(p, "full_page", true)
 	sel, hasSel := pStr(p, "selector")
 
-	var task chromedp.Action
-	if hasSel && sel != "" {
-		task = chromedp.Screenshot(sel, &buf, chromedp.NodeVisible, chromedp.ByQuery)
-	} else if full {
-		task = chromedp.FullScreenshot(&buf, 90)
-	} else {
-		task = chromedp.CaptureScreenshot(&buf)
+	var buf []byte
+	var err error
+	switch {
+	case hasSel && sel != "":
+		err = runCDP(e.Ctx, chromedp.Screenshot(sel, &buf, chromedp.NodeVisible, chromedp.ByQuery))
+	case full:
+		if format == "jpeg" {
+			err = runCDP(e.Ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+				var innerErr error
+				buf, innerErr = page.CaptureScreenshot().
+					WithFormat("jpeg").
+					WithQuality(int64(quality)).
+					WithCaptureBeyondViewport(true).
+					Do(ctx)
+				return innerErr
+			}))
+		} else {
+			err = runCDP(e.Ctx, chromedp.FullScreenshot(&buf, quality))
+		}
+	default:
+		if format == "jpeg" {
+			err = runCDP(e.Ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+				var innerErr error
+				buf, innerErr = page.CaptureScreenshot().
+					WithFormat("jpeg").
+					WithQuality(int64(quality)).
+					Do(ctx)
+				return innerErr
+			}))
+		} else {
+			err = runCDP(e.Ctx, chromedp.CaptureScreenshot(&buf))
+		}
 	}
-	if err := runCDP(e.Ctx, task); err != nil {
+	if err != nil {
 		return nil, wrapAction(err)
 	}
-	return map[string]any{
-		"format":     "png",
-		"base64":     base64.StdEncoding.EncodeToString(buf),
-		"byte_size":  len(buf),
-		"full_page":  full,
-		"selector":   sel,
-	}, nil
+	out := map[string]any{
+		"format":    format,
+		"image_base64": base64.StdEncoding.EncodeToString(buf),
+		"byte_size": len(buf),
+		"full_page": full,
+		"selector":  sel,
+	}
+	return out, nil
 }
 
 func inspectMetrics(e *PageEntry) (any, error) {
@@ -195,19 +391,272 @@ func inspectMetrics(e *PageEntry) (any, error) {
 func inspectPageMeta(e *PageEntry) (any, error) {
 	var title, url string
 	var viewport map[string]any
+	var readyState string
+	var ua string
+	var langs []any
 	err := runCDP(e.Ctx,
 		chromedp.Title(&title),
 		chromedp.Location(&url),
-		chromedp.Evaluate(`({width:window.innerWidth,height:window.innerHeight,devicePixelRatio:window.devicePixelRatio})`, &viewport),
+		chromedp.Evaluate(`({width:window.innerWidth,height:window.innerHeight,devicePixelRatio:window.devicePixelRatio,scrollX:window.scrollX,scrollY:window.scrollY,readyState:document.readyState,userAgent:navigator.userAgent,languages:navigator.languages||[navigator.language]})`, &viewport),
 	)
 	if err != nil {
 		return nil, wrapAction(err)
 	}
+	readyState, _ = viewport["readyState"].(string)
+	ua, _ = viewport["userAgent"].(string)
+	if l, ok := viewport["languages"].([]any); ok {
+		langs = l
+	}
 	return map[string]any{
-		"title":    title,
-		"url":      url,
-		"viewport": viewport,
+		"page_id":    e.ID,
+		"title":      title,
+		"url":        url,
+		"ready_state": readyState,
+		"viewport":   viewport,
+		"user_agent": ua,
+		"languages":  langs,
+		"created_at": e.CreatedAt.Format(time.RFC3339),
 	}, nil
+}
+
+// inspectViewport 只返回视口信息，便捷接口
+func inspectViewport(e *PageEntry) (any, error) {
+	var viewport map[string]any
+	err := runCDP(e.Ctx, chromedp.Evaluate(
+		`({width:window.innerWidth,height:window.innerHeight,devicePixelRatio:window.devicePixelRatio,scrollX:window.scrollX,scrollY:window.scrollY,scrollWidth:document.documentElement.scrollWidth,scrollHeight:document.documentElement.scrollHeight})`,
+		&viewport))
+	if err != nil {
+		return nil, wrapAction(err)
+	}
+	return viewport, nil
+}
+
+// inspectFrameTree 返回当前页面的 frame 树结构，便于 Agent 跨 iframe 操作
+func inspectFrameTree(e *PageEntry) (any, error) {
+	var tree *page.FrameTree
+	err := runCDP(e.Ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		var innerErr error
+		tree, innerErr = page.GetFrameTree().Do(ctx)
+		return innerErr
+	}))
+	if err != nil {
+		return nil, wrapAction(err)
+	}
+	return map[string]any{
+		"frame_tree": flattenFrameTree(tree),
+	}, nil
+}
+
+func flattenFrameTree(t *page.FrameTree) map[string]any {
+	if t == nil {
+		return nil
+	}
+	out := map[string]any{
+		"frame": flattenFrame(t.Frame),
+	}
+	if t.ChildFrames != nil {
+		kids := make([]map[string]any, 0, len(t.ChildFrames))
+		for _, c := range t.ChildFrames {
+			kids = append(kids, flattenFrameTree(c))
+		}
+		out["children"] = kids
+	}
+	return out
+}
+
+func flattenFrame(f *cdp.Frame) map[string]any {
+	if f == nil {
+		return nil
+	}
+	out := map[string]any{
+		"id":                             string(f.ID),
+		"loader_id":                      string(f.LoaderID),
+		"name":                           f.Name,
+		"url":                            f.URL,
+		"url_fragment":                   f.URLFragment,
+		"domain_and_registry":            f.DomainAndRegistry,
+		"security_origin":                f.SecurityOrigin,
+		"mime_type":                      f.MimeType,
+		"unreachable_url":                f.UnreachableURL,
+		"secure_context_type":            string(f.SecureContextType),
+		"cross_origin_isolated_context_type": string(f.CrossOriginIsolatedContextType),
+		"state":                          fmt.Sprintf("%d", f.State),
+	}
+	if f.ParentID != "" {
+		out["parent_id"] = string(f.ParentID)
+	}
+	return out
+}
+
+// inspectConsole 对 e.console 环形缓冲做 level / since / limit / contains 过滤
+func inspectConsole(e *PageEntry, p map[string]any) (any, error) {
+	events := e.ConsoleSnapshot()
+	return filterAndLimitEvents(events, p, func(ev ConsoleEvent) map[string]any {
+		return map[string]any{
+			"timestamp": ev.Timestamp.Format(time.RFC3339Nano),
+			"type":      ev.Type,
+			"text":      ev.Text,
+		}
+	}), nil
+}
+
+// inspectNetwork 对 e.network 环形缓冲做 method / status / url_contains / since / limit 过滤
+func inspectNetwork(e *PageEntry, p map[string]any) (any, error) {
+	events := e.NetworkSnapshot()
+	methods := stringSetFromParam(p["method"])
+	statusMin, hasMin := pNum(p, "status_min")
+	statusMax, hasMax := pNum(p, "status_max")
+	urlContains, _ := pStr(p, "url_contains")
+	filtered := make([]NetworkEvent, 0, len(events))
+	for _, ev := range events {
+		if ev.Phase != "response" {
+			continue // 只暴露响应事件，请求事件可以由 url 配对
+		}
+		if len(methods) > 0 {
+			if _, ok := methods[strings.ToUpper(ev.Method)]; !ok {
+				continue
+			}
+		}
+		if urlContains != "" && !strings.Contains(ev.URL, urlContains) {
+			continue
+		}
+		if hasMin && ev.Status < int64(statusMin) {
+			continue
+		}
+		if hasMax && ev.Status > int64(statusMax) {
+			continue
+		}
+		filtered = append(filtered, ev)
+	}
+	return filterAndLimitEvents(filtered, p, func(ev NetworkEvent) map[string]any {
+		return map[string]any{
+			"timestamp":   ev.Timestamp.Format(time.RFC3339Nano),
+			"request_id":  ev.RequestID,
+			"method":      ev.Method,
+			"url":         ev.URL,
+			"status":      ev.Status,
+			"status_text": ev.StatusText,
+			"mime_type":   ev.MimeType,
+		}
+	}), nil
+}
+
+func stringSetFromParam(v any) map[string]struct{} {
+	out := map[string]struct{}{}
+	if v == nil {
+		return out
+	}
+	switch x := v.(type) {
+	case string:
+		for _, s := range strings.Split(x, ",") {
+			s = strings.TrimSpace(strings.ToUpper(s))
+			if s != "" {
+				out[s] = struct{}{}
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if s, ok := item.(string); ok {
+				out[strings.ToUpper(strings.TrimSpace(s))] = struct{}{}
+			}
+		}
+	case []string:
+		for _, s := range x {
+			out[strings.ToUpper(strings.TrimSpace(s))] = struct{}{}
+		}
+	}
+	return out
+}
+
+// filterAndLimitEvents 通用过滤 + 限流 + 时间窗
+func filterAndLimitEvents[T any](events []T, p map[string]any, toMap func(T) map[string]any) []map[string]any {
+	levels := lowerSetFromParam(p["level"])
+	contains, _ := pStr(p, "contains")
+	limit := 100
+	if v, ok := pNum(p, "limit"); ok && v > 0 {
+		limit = int(v)
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	since, hasSince := parseSince(p["since"])
+
+	out := make([]map[string]any, 0, len(events))
+	for _, ev := range events {
+		m := toMap(ev)
+		if len(levels) > 0 {
+			if t, ok := m["type"].(string); ok {
+				if _, hit := levels[strings.ToLower(t)]; !hit {
+					continue
+				}
+			}
+		}
+		if contains != "" {
+			text, _ := m["text"].(string)
+			url, _ := m["url"].(string)
+			if !strings.Contains(text, contains) && !strings.Contains(url, contains) {
+				continue
+			}
+		}
+		if hasSince {
+			ts, _ := m["timestamp"].(string)
+			if t, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+				if t.Before(since) {
+					continue
+				}
+			}
+		}
+		out = append(out, m)
+	}
+	// 倒序后取 limit
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out
+}
+
+func lowerSetFromParam(v any) map[string]struct{} {
+	out := map[string]struct{}{}
+	if v == nil {
+		return out
+	}
+	switch x := v.(type) {
+	case string:
+		for _, s := range strings.Split(x, ",") {
+			s = strings.TrimSpace(strings.ToLower(s))
+			if s != "" {
+				out[s] = struct{}{}
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if s, ok := item.(string); ok {
+				out[strings.ToLower(strings.TrimSpace(s))] = struct{}{}
+			}
+		}
+	case []string:
+		for _, s := range x {
+			out[strings.ToLower(strings.TrimSpace(s))] = struct{}{}
+		}
+	}
+	return out
+}
+
+func parseSince(v any) (time.Time, bool) {
+	if v == nil {
+		return time.Time{}, false
+	}
+	s, ok := v.(string)
+	if !ok || s == "" {
+		return time.Time{}, false
+	}
+	// 尝试 RFC3339 / RFC3339Nano
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // inspectPerformance accepts params.action == "start" | "stop". start kicks off

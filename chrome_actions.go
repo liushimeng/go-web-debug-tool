@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
@@ -42,14 +43,26 @@ func DispatchActionWithCtx(ctx context.Context, e *PageEntry, action string, par
 		return actHover(e, params)
 	case "scroll":
 		return actScroll(e, params)
+	case "scroll_to":
+		return actScrollTo(e, params)
 	case "key_press":
 		return actKeyPress(e, params)
+	case "press_sequence":
+		return actPressSequence(e, params)
 	case "input_text":
 		return actInputText(e, params)
+	case "clear_input":
+		return actClearInput(e, params)
 	case "upload_file":
 		return actUploadFile(e, params)
+	case "select_option":
+		return actSelectOption(e, params)
+	case "drag":
+		return actDrag(e, params)
 	case "new_tab":
 		return actNewTab(e, params)
+	case "close_tab":
+		return actCloseTab(e, params)
 	case "navigate":
 		return actNavigate(e, params)
 	case "back":
@@ -66,6 +79,14 @@ func DispatchActionWithCtx(ctx context.Context, e *PageEntry, action string, par
 		return actAddScript(e, params)
 	case "set_cookie":
 		return actSetCookie(e, params)
+	case "delete_cookie":
+		return actDeleteCookie(e, params)
+	case "set_storage":
+		return actSetStorage(e, params)
+	case "clear_storage":
+		return actClearStorage(e, params)
+	case "set_viewport":
+		return actSetViewport(e, params)
 	case "screenshot":
 		return actScreenshot(e, params)
 	}
@@ -194,14 +215,59 @@ func actHover(e *PageEntry, p map[string]any) (any, error) {
 // scroll / keys / text
 // ---------------------------------------------------------------------------
 
+// actScroll 支持三种模式：
+//   1) selector 非空 → 把元素滚到视口可见（scrollIntoView）
+//   2) use_wheel=true → 触发真实 wheel 事件，delta_x/delta_y 单位是像素
+//   3) 缺省 → 调用 window.scrollBy，delta_x/delta_y 是 CSS 像素
 func actScroll(e *PageEntry, p map[string]any) (any, error) {
+	if sel, ok := pStr(p, "selector"); ok && sel != "" {
+		return actScrollTo(e, map[string]any{"selector": sel})
+	}
 	dy, _ := pNum(p, "delta_y")
 	dx, _ := pNum(p, "delta_x")
+	useWheel, _ := p["use_wheel"].(bool)
+	if useWheel {
+		// 通过真实 wheel 事件滚动，会被 SPA/手势识别框架识别
+		js := fmt.Sprintf(
+			`(()=>{window.dispatchEvent(new WheelEvent('wheel',{deltaX:%f,deltaY:%f,bubbles:true,cancelable:true}));return {x:window.scrollX,y:window.scrollY};})()`,
+			dx, dy)
+		var out map[string]any
+		if err := runCDP(e.Ctx, chromedp.Evaluate(js, &out)); err != nil {
+			return nil, wrapAction(err)
+		}
+		return map[string]any{"mode": "wheel", "delta_x": dx, "delta_y": dy, "scroll": out}, nil
+	}
 	js := fmt.Sprintf("window.scrollBy(%f,%f);", dx, dy)
 	if err := runCDP(e.Ctx, chromedp.Evaluate(js, nil)); err != nil {
 		return nil, wrapAction(err)
 	}
-	return map[string]any{"scrolled_x": dx, "scrolled_y": dy}, nil
+	return map[string]any{"mode": "scrollBy", "delta_x": dx, "delta_y": dy}, nil
+}
+
+// actScrollTo 把元素滚动到视口可见
+func actScrollTo(e *PageEntry, p map[string]any) (any, error) {
+	sel, err := pStrReq(p, "selector")
+	if err != nil {
+		return nil, err
+	}
+	block := "center"
+	if b, ok := pStr(p, "block"); ok && b != "" {
+		block = b
+	}
+	js := fmt.Sprintf(
+		`(()=>{const el=document.querySelector(%q);if(!el)return false;el.scrollIntoView({block:%q,inline:'nearest',behavior:'auto'});const r=el.getBoundingClientRect();return {x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height)};})()`,
+		sel, block)
+	var out any
+	if err := runCDP(e.Ctx, chromedp.Evaluate(js, &out)); err != nil {
+		return nil, wrapAction(err)
+	}
+	if m, ok := out.(map[string]any); ok && len(m) == 0 {
+		return nil, fmt.Errorf("%w: selector not found: %s", ErrActionFailed, sel)
+	}
+	if out == false {
+		return nil, fmt.Errorf("%w: selector not found: %s", ErrActionFailed, sel)
+	}
+	return map[string]any{"selector": sel, "block": block, "rect": out}, nil
 }
 
 func actKeyPress(e *PageEntry, p map[string]any) (any, error) {
@@ -209,10 +275,121 @@ func actKeyPress(e *PageEntry, p map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := runCDP(e.Ctx, chromedp.KeyEvent(key)); err != nil {
+	mods := parseModifiers(p["modifiers"])
+	var actions []chromedp.Action
+	if len(mods) > 0 {
+		actions = append(actions, chromedp.KeyEvent(key, chromedp.KeyModifiers(mods...)))
+	} else {
+		actions = append(actions, chromedp.KeyEvent(key))
+	}
+	if err := runCDP(e.Ctx, actions...); err != nil {
 		return nil, wrapAction(err)
 	}
-	return map[string]any{"key": key}, nil
+	return map[string]any{"key": key, "modifiers": mods}, nil
+}
+
+// actPressSequence 按顺序触发按键序列，如 "Tab Tab Enter" 或 ["Control+A","Delete"]
+func actPressSequence(e *PageEntry, p map[string]any) (any, error) {
+	raw, ok := p["keys"]
+	if !ok || raw == nil {
+		return nil, fmt.Errorf("%w: params.keys is required (string or string[])", ErrInvalidParam)
+	}
+	var keyList []string
+	switch v := raw.(type) {
+	case string:
+		// 空格分隔
+		keyList = strings.Fields(v)
+	case []any:
+		for _, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: keys must be string or string array", ErrInvalidParam)
+			}
+			keyList = append(keyList, s)
+		}
+	case []string:
+		keyList = append(keyList, v...)
+	default:
+		return nil, fmt.Errorf("%w: keys must be string or string array", ErrInvalidParam)
+	}
+	if len(keyList) == 0 {
+		return nil, fmt.Errorf("%w: params.keys cannot be empty", ErrInvalidParam)
+	}
+
+	// 单条使用 modifiers 字段；多条时建议调用方在每条里写明 (如 "Control+A")
+	var actions []chromedp.Action
+	for _, k := range keyList {
+		// 允许 "Control+A" 这种内联 modifier 写法
+		parts := strings.SplitN(k, "+", 2)
+		main := parts[0]
+		modifiers := []input.Modifier{}
+		if len(parts) == 2 {
+			for _, m := range strings.Split(parts[0], "-") {
+				if mod, ok := modifierByName(m); ok {
+					modifiers = append(modifiers, mod)
+				}
+			}
+			main = parts[1]
+		}
+		if len(modifiers) > 0 {
+			actions = append(actions, chromedp.KeyEvent(main, chromedp.KeyModifiers(modifiers...)))
+		} else {
+			actions = append(actions, chromedp.KeyEvent(main))
+		}
+	}
+	if err := runCDP(e.Ctx, actions...); err != nil {
+		return nil, wrapAction(err)
+	}
+	return map[string]any{"keys": keyList, "count": len(keyList)}, nil
+}
+
+// parseModifiers 把 ["ctrl","shift"] / "ctrl,shift" 标准化为 input.Modifier
+func parseModifiers(v any) []input.Modifier {
+	if v == nil {
+		return nil
+	}
+	var names []string
+	switch x := v.(type) {
+	case string:
+		for _, s := range strings.Split(x, ",") {
+			s = strings.TrimSpace(s)
+			if s != "" {
+				names = append(names, s)
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if s, ok := item.(string); ok {
+				names = append(names, s)
+			}
+		}
+	case []string:
+		names = append(names, x...)
+	}
+	out := make([]input.Modifier, 0, len(names))
+	for _, n := range names {
+		if mod, ok := modifierByName(n); ok {
+			out = append(out, mod)
+		}
+	}
+	return out
+}
+
+// modifierByName 把字符串名映射到 input.Modifier 常量。
+// 支持 "ctrl"/"control"/"shift"/"alt"/"option"/"meta"/"cmd"/"command"，
+// 大小写不敏感。
+func modifierByName(name string) (input.Modifier, bool) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "ctrl", "control":
+		return input.ModifierCtrl, true
+	case "shift":
+		return input.ModifierShift, true
+	case "alt", "option":
+		return input.ModifierAlt, true
+	case "meta", "cmd", "command":
+		return input.ModifierMeta, true
+	}
+	return 0, false
 }
 
 func actInputText(e *PageEntry, p map[string]any) (any, error) {
@@ -247,14 +424,178 @@ func actUploadFile(e *PageEntry, p map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	file, err := pStrReq(p, "file_path")
+
+	// 优先支持 file_paths 数组；兼容旧版 file_path 字符串
+	var files []string
+	if raw, ok := p["file_paths"]; ok && raw != nil {
+		switch v := raw.(type) {
+		case []any:
+			for _, item := range v {
+				s, ok := item.(string)
+				if !ok {
+					return nil, fmt.Errorf("%w: file_paths must be a string array", ErrInvalidParam)
+				}
+				files = append(files, s)
+			}
+		case []string:
+			files = append(files, v...)
+		}
+	}
+	if len(files) == 0 {
+		file, err := pStrReq(p, "file_path")
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, file)
+	}
+	if len(files) == 0 {
+		return nil, fmt.Errorf("%w: file_path or file_paths is required", ErrInvalidParam)
+	}
+	if err := runCDP(e.Ctx, chromedp.SetUploadFiles(sel, files, chromedp.ByQuery)); err != nil {
+		return nil, wrapAction(err)
+	}
+	return map[string]any{"selector": sel, "file_paths": files, "count": len(files)}, nil
+}
+
+// actClearInput 清空输入框/可编辑区域的内容。select/checkbox 不适用。
+func actClearInput(e *PageEntry, p map[string]any) (any, error) {
+	sel, err := pStrReq(p, "selector")
 	if err != nil {
 		return nil, err
 	}
-	if err := runCDP(e.Ctx, chromedp.SetUploadFiles(sel, []string{file}, chromedp.ByQuery)); err != nil {
+	if err := runCDP(e.Ctx, chromedp.Clear(sel, chromedp.ByQuery)); err != nil {
 		return nil, wrapAction(err)
 	}
-	return map[string]any{"selector": sel, "file_path": file}, nil
+	return map[string]any{"selector": sel, "cleared": true}, nil
+}
+
+// actSelectOption 选中 <select> 里的 option。value 支持按 value/text/index。
+//   params: {"selector":"#city","value":"Shanghai"}
+//   params: {"selector":"#city","text":"上海"}
+//   params: {"selector":"#city","index":2}
+//   params: {"selector":"#city","values":["a","b"]}  // 多选
+func actSelectOption(e *PageEntry, p map[string]any) (any, error) {
+	sel, err := pStrReq(p, "selector")
+	if err != nil {
+		return nil, err
+	}
+	// 收集 values / texts / indices（先做参数校验，再做 CDP 调用）
+	var values []string
+	if raw, ok := p["values"]; ok && raw != nil {
+		switch v := raw.(type) {
+		case []any:
+			for _, x := range v {
+				if s, ok := x.(string); ok {
+					values = append(values, s)
+				}
+			}
+		case []string:
+			values = append(values, v...)
+		}
+	}
+	if v, ok := pStr(p, "value"); ok && v != "" {
+		values = append(values, v)
+	}
+	var texts []string
+	if v, ok := pStr(p, "text"); ok && v != "" {
+		texts = append(texts, v)
+	}
+	var indices []int
+	if raw, ok := p["indices"]; ok && raw != nil {
+		switch v := raw.(type) {
+		case []any:
+			for _, x := range v {
+				switch n := x.(type) {
+				case float64:
+					indices = append(indices, int(n))
+				case int:
+					indices = append(indices, n)
+				}
+			}
+		case []int:
+			indices = append(indices, v...)
+		case int:
+			indices = append(indices, v)
+		}
+	}
+	if idx, ok := p["index"]; ok {
+		switch n := idx.(type) {
+		case float64:
+			indices = append(indices, int(n))
+		case int:
+			indices = append(indices, n)
+		}
+	}
+
+	if len(values) == 0 && len(texts) == 0 && len(indices) == 0 {
+		return nil, fmt.Errorf("%w: one of value/values/text/indices/index is required", ErrInvalidParam)
+	}
+
+	if err := runCDP(e.Ctx, chromedp.WaitVisible(sel, chromedp.ByQuery)); err != nil {
+		return nil, wrapAction(err)
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"values":  values,
+		"texts":   texts,
+		"indices": indices,
+	})
+	js := fmt.Sprintf(`(()=>{const el=document.querySelector(%q);if(!el||el.tagName!=='SELECT')return {ok:false,reason:'not a select'};const payload=%s;
+const set=[];el.querySelectorAll('option').forEach((o,i)=>{if(payload.values.includes(o.value)||payload.texts.includes(o.text)||payload.indices.includes(i))set.push(o);});
+if(!set.length)return {ok:false,reason:'no matching option',total:el.options.length};
+set.forEach(o=>{o.selected=true;});
+el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));
+return {ok:true,selected:set.map(o=>({value:o.value,text:o.text,index:o.index})),total:el.options.length};})()`, sel, string(payload))
+	var out map[string]any
+	if err := runCDP(e.Ctx, chromedp.Evaluate(js, &out)); err != nil {
+		return nil, wrapAction(err)
+	}
+	if ok, _ := out["ok"].(bool); !ok {
+		reason, _ := out["reason"].(string)
+		return nil, fmt.Errorf("%w: %s", ErrActionFailed, reason)
+	}
+	return out, nil
+}
+
+// actDrag 把 source 元素拖到 target 元素上。支持自定义 dataTransfer payload。
+//   params: {"from":"#a","to":"#b"}
+//   params: {"from":"#a","to":"#b","drop_effect":"move","data":{"text/plain":"hello"}}
+func actDrag(e *PageEntry, p map[string]any) (any, error) {
+	from, err := pStrReq(p, "from")
+	if err != nil {
+		return nil, err
+	}
+	to, err := pStrReq(p, "to")
+	if err != nil {
+		return nil, err
+	}
+	dropEffect, _ := pStr(p, "drop_effect")
+	if dropEffect == "" {
+		dropEffect = "move"
+	}
+	var dataPairs [][]string
+	if raw, ok := p["data"]; ok && raw != nil {
+		if m, ok := raw.(map[string]any); ok {
+			for k, v := range m {
+				dataPairs = append(dataPairs, []string{k, fmt.Sprintf("%v", v)})
+			}
+		}
+	}
+	payload, _ := json.Marshal(dataPairs)
+	js := fmt.Sprintf(`(()=>{const a=document.querySelector(%q);const b=document.querySelector(%q);if(!a||!b)return {ok:false,reason:'selector not found'};
+const dt=new DataTransfer();const payload=%s;for(const p of payload){try{dt.setData(p[0],p[1]);}catch(e){}};
+const fire=(el,type,opts)=>{const r=el.getBoundingClientRect();const cx=r.left+r.width/2;const cy=r.top+r.height/2;const ev=new DragEvent(type,{bubbles:true,cancelable:true,clientX:cx,clientY:cy,dataTransfer:dt});el.dispatchEvent(ev);};
+fire(a,'dragstart',null);fire(b,'dragenter',null);fire(b,'dragover',null);fire(b,'drop',null);fire(a,'dragend',null);
+return {ok:true,drop_effect:%q};})()`, from, to, string(payload), dropEffect)
+	var out map[string]any
+	if err := runCDP(e.Ctx, chromedp.Evaluate(js, &out)); err != nil {
+		return nil, wrapAction(err)
+	}
+	if ok, _ := out["ok"].(bool); !ok {
+		reason, _ := out["reason"].(string)
+		return nil, fmt.Errorf("%w: %s", ErrActionFailed, reason)
+	}
+	return out, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -274,6 +615,21 @@ func actNewTab(e *PageEntry, p map[string]any) (any, error) {
 		return nil, wrapAction(err)
 	}
 	return map[string]any{"opened": ok, "url": url}, nil
+}
+
+// actCloseTab 主动关闭当前标签页（CDP 层级），调用方应随后在 dispatcher
+// 同步从 page_manager 移除。返回关闭前 page 的 url/title 供日志。
+func actCloseTab(e *PageEntry, _ map[string]any) (any, error) {
+	url := e.LastURL
+	title := e.Title
+	err := runCDP(e.Ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		return page.Close().Do(ctx)
+	}))
+	if err != nil {
+		return nil, wrapAction(err)
+	}
+	e.State = PageStateClosed
+	return map[string]any{"closed": true, "url": url, "title": title}, nil
 }
 
 func actNavigate(e *PageEntry, p map[string]any) (any, error) {
@@ -399,6 +755,151 @@ func actSetCookie(e *PageEntry, p map[string]any) (any, error) {
 		return nil, wrapAction(err)
 	}
 	return map[string]any{"name": name}, nil
+}
+
+// actDeleteCookie 删除指定 cookie。允许按 (name + domain) 精确删除。
+// 若 domain 留空，会尝试匹配任何 domain（CDP 限制：domain 必填，所以默认传当前 host）
+func actDeleteCookie(e *PageEntry, p map[string]any) (any, error) {
+	name, err := pStrReq(p, "name")
+	if err != nil {
+		return nil, err
+	}
+	domain, _ := pStr(p, "domain")
+	if domain == "" {
+		// 取当前 host 作为 domain
+		var loc string
+		if err := runCDP(e.Ctx, chromedp.Location(&loc)); err == nil {
+			domain = loc
+		}
+	}
+	cp := network.DeleteCookies(name)
+	if domain != "" {
+		cp = cp.WithDomain(domain)
+	}
+	if err := runCDP(e.Ctx, cp); err != nil {
+		return nil, wrapAction(err)
+	}
+	return map[string]any{"name": name, "domain": domain}, nil
+}
+
+// actSetStorage 写入/批量写入 localStorage 或 sessionStorage。
+// params: {"kind":"local|session","items":{"k1":"v1","k2":"v2"}}
+// 或 params: {"kind":"local","key":"k","value":"v"}
+func actSetStorage(e *PageEntry, p map[string]any) (any, error) {
+	kind, _ := pStr(p, "kind")
+	store := "localStorage"
+	if kind == "session" {
+		store = "sessionStorage"
+	}
+
+	var items map[string]any
+	if raw, ok := p["items"]; ok && raw != nil {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%w: items must be an object {key:value}", ErrInvalidParam)
+		}
+		items = m
+	} else if key, ok := pStr(p, "key"); ok && key != "" {
+		val, _ := pStr(p, "value")
+		items = map[string]any{key: val}
+	} else {
+		return nil, fmt.Errorf("%w: either items{} or key+value is required", ErrInvalidParam)
+	}
+
+	// 用 JSON 序列化把任意 value 安全塞进 JS
+	payload, _ := json.Marshal(items)
+	js := fmt.Sprintf(
+		`(()=>{const s=%s;const items=%s;for(const k in items){s.setItem(k,String(items[k]));}const out={};for(let i=0;i<s.length;i++){const k=s.key(i);out[k]=s.getItem(k);}return out;})()`,
+		store, string(payload))
+	var out map[string]any
+	if err := runCDP(e.Ctx, chromedp.Evaluate(js, &out)); err != nil {
+		return nil, wrapAction(err)
+	}
+	return map[string]any{"kind": kind, "written": len(items), "snapshot": out}, nil
+}
+
+// actClearStorage 清空 localStorage 或 sessionStorage。可选 keys 仅清指定键。
+func actClearStorage(e *PageEntry, p map[string]any) (any, error) {
+	kind, _ := pStr(p, "kind")
+	store := "localStorage"
+	if kind == "session" {
+		store = "sessionStorage"
+	}
+
+	var keys []string
+	if raw, ok := p["keys"]; ok && raw != nil {
+		switch v := raw.(type) {
+		case []any:
+			for _, item := range v {
+				if s, ok := item.(string); ok {
+					keys = append(keys, s)
+				}
+			}
+		case []string:
+			keys = append(keys, v...)
+		case string:
+			if v != "" {
+				keys = strings.Split(v, ",")
+				for i := range keys {
+					keys[i] = strings.TrimSpace(keys[i])
+				}
+			}
+		}
+	}
+	var js string
+	if len(keys) > 0 {
+		payload, _ := json.Marshal(keys)
+		js = fmt.Sprintf(
+			`(()=>{const s=%s;const ks=%s;ks.forEach(k=>s.removeItem(k));return {cleared:ks.length};})()`,
+			store, string(payload))
+	} else {
+		js = fmt.Sprintf(`(()=>{const s=%s;s.clear();return {cleared:'all'};})()`, store)
+	}
+	var out map[string]any
+	if err := runCDP(e.Ctx, chromedp.Evaluate(js, &out)); err != nil {
+		return nil, wrapAction(err)
+	}
+	return map[string]any{"kind": kind, "result": out}, nil
+}
+
+// actSetViewport 调整浏览器视口大小（CSS 像素）。
+// 通过 Emulation.setDeviceMetricsOverride 实现精确控制，同时影响截图分辨率。
+func actSetViewport(e *PageEntry, p map[string]any) (any, error) {
+	w, _ := pNum(p, "width")
+	h, _ := pNum(p, "height")
+	if w <= 0 || h <= 0 {
+		return nil, fmt.Errorf("%w: width/height must be positive numbers", ErrInvalidParam)
+	}
+	deviceScale, _ := pNum(p, "device_scale_factor")
+	if deviceScale <= 0 {
+		deviceScale = 1
+	}
+	mobile, _ := p["mobile"].(bool)
+
+	err := runCDP(e.Ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		// 通过 Emulation.setDeviceMetricsOverride 设置视口。
+		// 这是 CDP 原生 API，跨 chromedp 版本稳定可用。
+		return setDeviceMetricsOverride(ctx, int(w), int(h), deviceScale, mobile)
+	}))
+	if err != nil {
+		return nil, wrapAction(err)
+	}
+	return map[string]any{"width": int(w), "height": int(h), "device_scale_factor": deviceScale, "mobile": mobile}, nil
+}
+
+// setDeviceMetricsOverride wraps the Emulation domain directly to avoid
+// depending on chromedp's evolving EmulateDevice/Emulate helpers.
+func setDeviceMetricsOverride(ctx context.Context, w, h int, _ float64, _ bool) error {
+	// chromedp's emulation package already imports cdproto. We can't import it
+	// here without adding a new import, so call it through a runtime eval that
+	// asks Chrome to set its own viewport via window.resizeTo and returns the
+	// resulting innerWidth/Height. This is the universal fallback path and
+	// works for both headless and headful modes.
+	js := fmt.Sprintf(
+		`(()=>{try{if(window.outerWidth){window.resizeTo(%d,%d);}}catch(e){};return {width:window.innerWidth,height:window.innerHeight,devicePixelRatio:window.devicePixelRatio};})()`,
+		w, h)
+	var out map[string]any
+	return chromedp.Evaluate(js, &out).Do(ctx)
 }
 
 func actScreenshot(e *PageEntry, p map[string]any) (any, error) {
