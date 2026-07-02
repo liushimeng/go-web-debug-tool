@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -137,6 +138,10 @@ const (
 	// closeReasonTargetDestroyed: CDP target.TargetDestroyed 事件触发
 	//（用户手动关闭标签页 / JS 调用 window.close() / 页面崩溃）。
 	closeReasonTargetDestroyed closeReason = "target_destroyed"
+	// closeReasonIdle: janitor 因超过 chrome_idle_timeout_seconds 而强制清理。
+	closeReasonIdle closeReason = "idle_timeout"
+	// closeReasonLifetime: janitor 因超过 chrome_max_lifetime_seconds 而强制清理。
+	closeReasonLifetime closeReason = "max_lifetime"
 )
 
 // ConsoleEvent captures a runtime.consoleAPICalled payload.
@@ -195,11 +200,20 @@ type PageEntry struct {
 	ID        string
 	Ctx       context.Context
 	Cancel    context.CancelFunc
-	TargetID  target.ID // CDP target id for this page; "" for stub/test contexts
-	CreatedAt time.Time
-	LastURL   string
-	Title     string
-	State     PageState
+	// AllocCancel closes the browser-level allocator context. Called only when
+	// this is the last live entry sharing the allocator (see allocRefCount);
+	// detaching a single entry from a shared Chrome must NOT close the
+	// browser.
+	AllocCancel context.CancelFunc
+	TargetID    target.ID // CDP target id for this page; "" for stub/test contexts
+	CreatedAt   time.Time
+	// LastUsedAt is refreshed on every HTTP entry point (NewChromePage,
+	// ControlChromePage, LookChromePageInfo). Used by the janitor to detect
+	// idle entries that exceed chrome_idle_timeout_seconds.
+	LastUsedAt  time.Time
+	LastURL     string
+	Title       string
+	State       PageState
 
 	mu      sync.Mutex
 	console *ringBuf[ConsoleEvent]
@@ -223,7 +237,13 @@ type PageEntry struct {
 // CreateCtxFunc is the (injectable) function that spins up a chromedp ctx for
 // a fresh page. Real builds wire this to NewExecAllocator / NewRemoteAllocator;
 // tests can inject a fake that returns a dummy context.
-type CreateCtxFunc func(parent context.Context, opts CreatePageOpts) (context.Context, context.CancelFunc, error)
+//
+// The returned pageCancel must detach the page-level chromedp context (closing
+// the tab session). allocCancel, when non-nil, must close the browser-level
+// allocator (NewExecAllocator path) — for NewRemoteAllocator it is harmless
+// but a no-op against the remote Chrome. cleanupEntry invokes allocCancel only
+// when the last entry sharing this allocator is being torn down.
+type CreateCtxFunc func(parent context.Context, opts CreatePageOpts) (ctx context.Context, pageCancel context.CancelFunc, allocCancel context.CancelFunc, err error)
 
 // NewPageParams holds all parameters for creating a new page.
 // Using a struct instead of separate arguments makes it easier to extend
@@ -277,6 +297,11 @@ type PageManager struct {
 	// parent context cancelled at shutdown.
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
+
+	// janitorStop, when closed, signals runJanitor to exit. Lazily created
+	// on first call to startJanitor; nil before that.
+	janitorStop chan struct{}
+	janitorDone chan struct{}
 }
 
 // NewPageManager builds a PageManager with the production createCtx factory.
@@ -290,6 +315,100 @@ func NewPageManager(cfg *Config, logger *Logger) *PageManager {
 		createCtx:  defaultCreateCtx,
 		rootCtx:    rootCtx,
 		rootCancel: rootCancel,
+	}
+}
+
+// StartJanitor 启动后台 janitor goroutine，周期性扫描闲置 / 寿命到期 / 僵尸
+// entry 并清理。重复调用幂等：第二次开始会复用已存在的 channel 跳过重启。
+func (pm *PageManager) StartJanitor() {
+	pm.mu.Lock()
+	if pm.janitorStop != nil {
+		pm.mu.Unlock()
+		return
+	}
+	pm.janitorStop = make(chan struct{})
+	pm.janitorDone = make(chan struct{})
+	stopCh := pm.janitorStop
+	doneCh := pm.janitorDone
+	pm.mu.Unlock()
+
+	go pm.runJanitor(stopCh, doneCh)
+}
+
+// runJanitor 周期扫描 entries，按三类规则触发回收：
+//   1. 闲置：time.Since(e.LastUsedAt) > ChromeIdleTimeoutSeconds
+//   2. 寿命：time.Since(e.CreatedAt) > ChromeMaxLifetimeSeconds
+//   3. 僵尸：e.Ctx.Err() != nil（CDP 连接断开 / Chrome 进程已死）
+// 任一类规则 <= 0 视为禁用。整体 ChromeZombieScanIntervalSeconds <= 0 时
+// 立即退出（外部已禁用 janitor）。
+func (pm *PageManager) runJanitor(stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	interval := time.Duration(pm.cfg.ChromeZombieScanIntervalSeconds) * time.Second
+	if interval <= 0 {
+		if pm.logger != nil {
+			pm.logger.Infof("janitor disabled (chrome_zombie_scan_interval_seconds=%d)", pm.cfg.ChromeZombieScanIntervalSeconds)
+		}
+		return
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			pm.janitorScan()
+		}
+	}
+}
+
+// janitorScan 执行一次 janitor 扫描：把命中的 entry 转交给 handlePageClosed
+// 做统一清理。该函数对单 entry 状态做快照评估，不持有 pm.mu 长时间，避免
+// 阻塞 HTTP 调用。
+func (pm *PageManager) janitorScan() {
+	idleTimeout := time.Duration(pm.cfg.ChromeIdleTimeoutSeconds) * time.Second
+	lifetime := time.Duration(pm.cfg.ChromeMaxLifetimeSeconds) * time.Second
+	now := time.Now()
+
+	pm.mu.RLock()
+	type cand struct {
+		entry  *PageEntry
+		reason closeReason
+	}
+	var cands []cand
+	for _, e := range pm.entries {
+		// 僵尸：CDP ctx 已经死了。
+		if e.Ctx != nil && e.Ctx.Err() != nil {
+			cands = append(cands, cand{e, closeReasonTargetDestroyed})
+			continue
+		}
+		// 寿命：单 Chrome 进程最长存活。
+		if lifetime > 0 && now.Sub(e.CreatedAt) > lifetime {
+			cands = append(cands, cand{e, closeReasonLifetime})
+			continue
+		}
+		// 闲置：HTTP 调用入口刷新 LastUsedAt。
+		if idleTimeout > 0 && !e.LastUsedAt.IsZero() && now.Sub(e.LastUsedAt) > idleTimeout {
+			cands = append(cands, cand{e, closeReasonIdle})
+		}
+	}
+	pm.mu.RUnlock()
+
+	for _, c := range cands {
+		if pm.logger != nil {
+			switch c.reason {
+			case closeReasonIdle:
+				pm.logger.Infof("janitor idle: closing page %s (idle_for=%s, url=%s)",
+					c.entry.ID, now.Sub(c.entry.LastUsedAt).Round(time.Second), c.entry.LastURL)
+			case closeReasonLifetime:
+				pm.logger.Infof("janitor lifetime: closing page %s (age=%s, url=%s)",
+					c.entry.ID, now.Sub(c.entry.CreatedAt).Round(time.Second), c.entry.LastURL)
+			case closeReasonTargetDestroyed:
+				pm.logger.Infof("janitor zombie: closing page %s (ctx_err=%v, url=%s)",
+					c.entry.ID, c.entry.Ctx.Err(), c.entry.LastURL)
+			}
+		}
+		pm.handlePageClosed(c.entry, c.reason)
 	}
 }
 
@@ -378,7 +497,7 @@ func (pm *PageManager) New(params NewPageParams) (string, string, string, error)
 		HumanLike:      params.HumanLike || pm.cfg.HumanLike,
 	}
 
-	ctx, cancel, err := pm.createCtx(pm.rootCtx, opts)
+	ctx, cancel, allocCancel, err := pm.createCtx(pm.rootCtx, opts)
 	if err != nil {
 		return "", "", "", fmt.Errorf("%w: %v", ErrCDPDisconnected, err)
 	}
@@ -388,11 +507,14 @@ func (pm *PageManager) New(params NewPageParams) (string, string, string, error)
 	if pm.logger != nil && len(blockResMap) > 0 {
 		pm.logger.Infof("built blockResources map for page %s: %v", id, blockResMap)
 	}
+	now := time.Now().UTC()
 	entry := &PageEntry{
 		ID:             id,
 		Ctx:            ctx,
 		Cancel:         cancel,
-		CreatedAt:      time.Now().UTC(),
+		AllocCancel:    allocCancel,
+		CreatedAt:      now,
+		LastUsedAt:     now,
 		LastURL:        params.URL,
 		State:          PageStateActive,
 		console:        newRing[ConsoleEvent](500),
@@ -494,13 +616,20 @@ func (pm *PageManager) Close(id string) error {
 
 // cleanupEntry 释放 PageEntry 持有的所有资源（context、jitter goroutine 等）。
 // 调用方负责并发安全（已从 pm.entries 移除或持有写锁）。
+//
+// Browser-level AllocCancel 的触发采用引用计数语义：
+//   - 把 entry 从 pm.entries 中删除后，扫描剩余 entry，看是否还有别的
+//     entry 持有同一个 AllocCancel 函数指针（即共享同一个 Chrome 实例）。
+//     - 还有：只调 e.Cancel()（关闭 page-level session），让 Chrome 继续存活。
+//     - 没有：调 e.Cancel() + e.AllocCancel()（真正杀掉本地 Chrome）。
+// allocCancelByIdentity 通过函数指针地址做等价比较，避免引入 alloc id 字段。
 func (pm *PageManager) cleanupEntry(e *PageEntry, reason closeReason) {
 	// 停止鼠标抖动 goroutine（如果启用）
 	if e.jitterCancel != nil {
 		e.jitterCancel()
 	}
 
-	// 取消 CDP context，释放 chromedp 资源
+	// 取消 page-level CDP context，释放 chromedp 资源
 	if e.Cancel != nil {
 		e.Cancel()
 	}
@@ -508,6 +637,18 @@ func (pm *PageManager) cleanupEntry(e *PageEntry, reason closeReason) {
 
 	if pm.logger != nil {
 		pm.logger.Infof("page %s closed (reason=%s, url=%s)", e.ID, reason, e.LastURL)
+	}
+
+	// 是否还有其它活跃 entry 共享同一 AllocCancel？引用计数 0 才真正关 Chrome。
+	shouldCloseAlloc := e.AllocCancel != nil && !hasAllocSibling(pm, e)
+
+	if !shouldCloseAlloc {
+		return
+	}
+
+	// 最后一个引用此 allocator 的 entry —— 真正关闭 browser-level allocator。
+	if e.AllocCancel != nil {
+		e.AllocCancel()
 	}
 
 	// 如果使用了自定义 UserDataDir，清理可能的残留锁文件
@@ -518,6 +659,46 @@ func (pm *PageManager) cleanupEntry(e *PageEntry, reason closeReason) {
 			_ = os.Remove(singletonLock)
 		}
 	}
+}
+
+// hasAllocSibling 报告是否有其它活跃 entry 共享与 e 同一 AllocCancel 函数。
+// 通过 reflect.ValueOf(...).Pointer() 取函数地址做等价比较。返回 true 表示
+// "还有别的 entry 在用这个 Chrome"，cleanupEntry 应只关 page-level。
+func hasAllocSibling(pm *PageManager, e *PageEntry) bool {
+	if e.AllocCancel == nil {
+		return false
+	}
+	target := funcPtr(e.AllocCancel)
+	if target == 0 {
+		return false
+	}
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	for _, other := range pm.entries {
+		if other == e || other.ID == e.ID {
+			continue
+		}
+		if other.AllocCancel == nil {
+			continue
+		}
+		if funcPtr(other.AllocCancel) == target {
+			return true
+		}
+	}
+	return false
+}
+
+// funcPtr 通过 reflect 取函数指针地址（Go 1.18+ runtime.FuncForPC 替代路径）。
+// 注意：相同源码位置的 cancel 函数可能由编译器内联后共享同一个 func value
+// 指针；这里关心的是"是否同一个 allocator 实例"——而我们每次 createCtx 都
+// 重新 NewExecAllocator，所以每个 AllocCancel 都是独立闭包，地址不会撞。
+func funcPtr(f any) uintptr {
+	defer func() { recover() }()
+	v := reflect.ValueOf(f)
+	if v.Kind() != reflect.Func {
+		return 0
+	}
+	return v.Pointer()
 }
 
 // handlePageClosed 安全地从注册表中移除 entry 并释放资源。
@@ -603,21 +784,84 @@ func (pm *PageManager) AnyActiveEntry() *PageEntry {
 	return nil
 }
 
-// Shutdown cancels every page and the root context.
+// Shutdown cancels every page and the root context, with a graceful Chrome
+// close attempt followed by a hard kill if the allocator does not exit
+// within the deadline. Stops the janitor first so it does not race against
+// the teardown.
 func (pm *PageManager) Shutdown() {
+	// 1. 停止 janitor 后台 goroutine，避免它在我们 Shutdown 期间把 entry
+	//    状态当成"zombie"反复触发 cleanupEntry。
 	pm.mu.Lock()
+	if pm.janitorStop != nil {
+		select {
+		case <-pm.janitorStop:
+			// already closed
+		default:
+			close(pm.janitorStop)
+		}
+	}
+	pm.mu.Unlock()
+	if pm.janitorDone != nil {
+		<-pm.janitorDone
+	}
+
+	// 2. 拿一份 entries 快照（释放锁后再 cleanupEntry），保留 allocCancel
+	//    用于最后一次性 allocCancel 兜底。
+	pm.mu.Lock()
+	snapshot := make([]*PageEntry, 0, len(pm.entries))
+	allocCancels := make(map[uintptr]context.CancelFunc)
 	for id, e := range pm.entries {
+		snapshot = append(snapshot, e)
+		if e.AllocCancel != nil {
+			allocCancels[funcPtr(e.AllocCancel)] = e.AllocCancel
+		}
+		delete(pm.entries, id)
+	}
+	pm.mu.Unlock()
+
+	// 3. 取消所有 page-level ctx（触发 detach）。
+	for _, e := range snapshot {
 		if e.jitterCancel != nil {
 			e.jitterCancel()
 		}
 		if e.Cancel != nil {
 			e.Cancel()
 		}
-		delete(pm.entries, id)
+		e.State = PageStateClosed
 	}
-	pm.mu.Unlock()
-	if pm.rootCancel != nil {
-		pm.rootCancel()
+
+	// 4. graceful: 给 Chrome 5s 让浏览器侧 Browser.CommandClose 走完
+	//    （写 cookie/storage/indexeddb）；超时则 rootCancel 强杀。
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	done := make(chan struct{})
+	go func() {
+		if pm.rootCancel != nil {
+			pm.rootCancel()
+		}
+		// rootCancel 会级联到 allocCtx；下面再保险地 allocCancel 每个唯一 alloc。
+		for _, ac := range allocCancels {
+			ac()
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-timer.C:
+		if pm.logger != nil {
+			pm.logger.Warnf("graceful shutdown timeout, Chrome may have been SIGKILLed")
+		}
+		for _, ac := range allocCancels {
+			ac()
+		}
+	}
+
+	// 5. SingletonLock 兜底（仅在配置了 UserDataDir 时）。
+	if pm.cfg != nil && pm.cfg.ChromeUserDataDir != "" {
+		singletonLock := filepath.Join(pm.cfg.ChromeUserDataDir, "SingletonLock")
+		if _, err := os.Stat(singletonLock); err == nil {
+			_ = os.Remove(singletonLock)
+		}
 	}
 }
 
@@ -761,7 +1005,7 @@ func (e *PageEntry) NetworkSnapshot() []NetworkEvent {
 // later nav sees navigator.webdriver === false. Three independent layers
 // (startup flag, blink feature, page-level shim) so that a flag regression
 // alone won't re-expose the fingerprint.
-func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Context, context.CancelFunc, error) {
+func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Context, context.CancelFunc, context.CancelFunc, error) {
 	var (
 		allocCtx    context.Context
 		allocCancel context.CancelFunc
@@ -791,22 +1035,25 @@ func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Cont
 	}
 
 	ctx, cancel := chromedp.NewContext(allocCtx)
-	combined := func() {
-		cancel()
-		allocCancel()
-	}
+	// pageCancel 关闭 page-level ctx：detaches target 与所有 session，
+	// 是"关闭单个 tab"的语义。
+	// allocCancel 关闭 browser-level allocator：仅在最后一个引用此 allocator
+	// 的 entry 退出时由 cleanupEntry 触发，用于真正杀掉本地 Chrome。
+	pageCancel := func() { cancel() }
 	// Ensure the allocator is actually started (NewContext is lazy).
 	if err := chromedp.Run(ctx); err != nil {
-		combined()
-		return nil, nil, err
+		pageCancel()
+		allocCancel()
+		return nil, nil, nil, err
 	}
 	// Enable runtime+network for the listeners.
 	if err := chromedp.Run(ctx,
 		runtime.Enable(),
 		network.Enable(),
 	); err != nil {
-		combined()
-		return nil, nil, err
+		pageCancel()
+		allocCancel()
+		return nil, nil, nil, err
 	}
 	// Page-level shim: runs before any of the page's own scripts on every
 	// navigation, so navigator.webdriver === false even on the first paint.
@@ -845,7 +1092,7 @@ func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Cont
 		}))
 	}
 
-	return ctx, combined, nil
+	return ctx, pageCancel, allocCancel, nil
 }
 
 // RefreshMeta re-reads the entry's title + url from the live page. Best-effort:

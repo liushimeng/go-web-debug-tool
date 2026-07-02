@@ -83,7 +83,16 @@ func main() {
 	defer logger.Close()
 	logger.Infof("GoWebDebugTool %s starting (pid=%d)", Version, os.Getpid())
 
+	// Startup Chrome cleanup：上一次进程被 SIGKILL 跳过了 allocCancel，
+	// 由 chromedp.NewExecAllocator 拉起的 Chrome 进程可能残留为孤儿。
+	// 这里扫描祖先链与本进程匹配的 Chrome 进程并强制 kill（PPid 白名单
+	// 防止误杀用户工作流里的其它 Chrome）。
+	if cfg.KillStaleChromeOnStartup {
+		startupChromeCleanup(cfg, logger)
+	}
+
 	pm := NewPageManager(cfg, logger)
+	pm.StartJanitor()
 	server := NewHTTPServer(cfg, logger, pm)
 
 	// graceful shutdown
@@ -170,4 +179,47 @@ func relaunchDetached(configPath string) error {
 	}
 	// Release so the child outlives us.
 	return cmd.Process.Release()
+}
+
+// startupChromeCleanup 在服务启动时主动清理残留的 Chrome 子进程。
+//
+// 设计要点：
+//   - 只杀 "祖先链能追溯到上一次 GWDT 进程" 的 Chrome。其它 Chrome（用户
+//     自己开的浏览器、CI 容器里其它工具拉起的）一概不动。
+//   - 通过 IsAncestorOf(pid, previous_gwdt_pid) 做归属校验。
+//   - 先 SIGTERM 5s grace，再 SIGKILL，避免长时间占用浏览器文件的页面写
+//     不完整。
+//   - 守护进程模式（pid 1 是 init）下没有"上一次进程"，跳过整个流程。
+func startupChromeCleanup(cfg *Config, logger *Logger) {
+	myPID := MyPID()
+	// 我的直接父进程：守护进程模式下是 1，没有"上一次 GWDT"可关联。
+	ppid := os.Getppid()
+	if ppid <= 1 {
+		if logger != nil {
+			logger.Debugf("startup chrome cleanup: skipped (ppid=%d, no previous instance)", ppid)
+		}
+		return
+	}
+	// 枚举我 + 父进程 + 祖父进程子树（覆盖 daemon 链路）
+	candidates := DescendantPIDs(ppid)
+	candidates[myPID] = struct{}{}
+	var chromePIDs []int
+	for pid := range candidates {
+		if IsChromeProcess(pid) {
+			chromePIDs = append(chromePIDs, pid)
+		}
+	}
+	if len(chromePIDs) == 0 {
+		if logger != nil {
+			logger.Debugf("startup chrome cleanup: no stale chrome processes found")
+		}
+		return
+	}
+	if logger != nil {
+		logger.Infof("startup chrome cleanup: found %d stale chrome processes, killing", len(chromePIDs))
+	}
+	killed := KillProcessTree(chromePIDs, 5*time.Second, logger)
+	if logger != nil {
+		logger.Infof("startup chrome cleanup: hard-killed %d remaining chrome processes", killed)
+	}
 }

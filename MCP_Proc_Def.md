@@ -209,6 +209,45 @@ JS 调用 `window.close()`、标签页崩溃等情况），关闭时自动清理
 | `chrome_height` | int | `1080` | 浏览器窗口高度 |
 | `anti_detect` | bool | `true` | 反自动化检测开关。开启时新建 Chrome 会注入 `--enable-automation=false` + `--disable-blink-features=AutomationControlled`，并预装 `navigator.webdriver` 的 `Page.addScriptToEvaluateOnNewDocument` shim，对 WAF 的 webdriver 检测返回 `false`。需要原始 chromedp 行为时改为 `false`。 |
 | `max_pages` | int | `32` | 同时受管的最大页面数 |
+| `chrome_idle_timeout_seconds` | int | `300` | 单个 entry 闲置超过 N 秒（无 HTTP 调用）自动清理并 kill Chrome；`<= 0` 禁用 |
+| `chrome_max_lifetime_seconds` | int | `3600` | 单 Chrome 进程最长存活秒数（自 allocator 创建起计）；`<= 0` 禁用 |
+| `chrome_zombie_scan_interval_seconds` | int | `30` | 后台 janitor 扫描周期（同时驱动闲置 / 寿命 / 僵尸三类回收）；`<= 0` 禁用 janitor |
+| `kill_stale_chrome_on_startup` | bool | `true` | 启动时主动扫描并清理祖先链能追溯到本服务的残留 Chrome 子进程；防止 SIGKILL 后 Chrome 孤儿 |
+
+### 10.1 Chrome 进程生命周期兜底清理
+
+为防止 Chrome 子进程泄漏到外部（Agent 异常退出 / 服务被 SIGKILL / Agent 失联），
+服务内置 3 层兜底，按"轻→重"顺序生效：
+
+1. **janitor 后台扫描**（`chrome_zombie_scan_interval_seconds` 周期触发）：
+   - **闲置回收**：`time.Since(entry.LastUsedAt) > chrome_idle_timeout_seconds`
+     时强制清理（HTTP 调用入口会刷新 `LastUsedAt`，防止正常调用被误判为闲置）
+   - **寿命回收**：`time.Since(entry.CreatedAt) > chrome_max_lifetime_seconds`
+     时强制清理（防止单 Chrome 进程累积长任务/内存泄漏）
+   - **僵尸回收**：`entry.Ctx.Err() != nil`（CDP 连接断开 / Chrome 已死）时清理
+
+2. **close_tab 后同步清理**：`ControlChromePage close_tab` 成功后立即
+   `pm.Close(req.PageID)`，不依赖 `target.TargetDestroyed` 异步事件。
+
+3. **启动时孤儿 Chrome 清理**（`kill_stale_chrome_on_startup=true`）：
+   - 通过 `/proc/<pid>/task/<tid>/children` 枚举本进程 + 祖先链上的子进程
+   - 用 `/proc/<pid>/comm` 判定是否为 Chrome
+   - 先 SIGTERM 5s grace，再 SIGKILL
+   - 只杀"祖先链能追溯到上一次 GWDT 进程"的 Chrome，避免误杀用户工作流里的浏览器
+
+补充保证：
+
+- **action 超时兜底**：单 action 同时受 `page_timeout_seconds`（软超时，cancel
+  `actionCtx`）和 `page_timeout_seconds * 2`（硬超时，cancel `entry.Ctx` 让
+  chromedp 整个 page session 退出）两层保护。
+- **Allocator 引用计数**：多 page 共享 Chrome 时，第一个 page 关闭不会立即
+  kill Chrome，仅在最后一个引用同一 allocator 的 entry 退出时才触发
+  allocCancel，符合浏览器多标签语义。
+- **graceful shutdown**：服务收到 SIGINT/SIGTERM 时按 `entry.Cancel → rootCancel
+  → allocCancel` 顺序优雅关闭，最多等 5s；超时后兜底 SIGKILL。
+- **rebuild_restart_app.sh 兜底**：脚本在 `-u` 步骤后追加 `pgrep -P <OLD_PID>
+  -x chrome` 扫描，把上一次进程残留的 Chrome 子进程 SIGKILL 掉，作为
+  Service 启动前最后一道防线。
 
 ### 6.4 反自动化检测说明 (anti_detect)
 

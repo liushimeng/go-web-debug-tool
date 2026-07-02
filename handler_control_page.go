@@ -44,13 +44,30 @@ func ControlPageHandler(s *HTTPServer) http.HandlerFunc {
 			WriteErr(w, CodeCDPDisconnected, "page is disconnected")
 			return
 		}
+		// 入口处刷新 LastUsedAt：防止 janitor 把"刚刚被客户端调用"的 page
+		// 当成闲置。Lock 后修改避免与 janitor 并发扫描时的 read race。
+		entry.mu.Lock()
+		entry.LastUsedAt = time.Now()
+		entry.mu.Unlock()
 
 		// Snapshot page ids before the action so we can detect spawned tabs.
 		before := s.pm.IDs()
 
-		// 使用带超时的 context 执行 action，避免无限挂起
+		// 使用带超时的 context 执行 action，避免无限挂起。
+		// 硬超时 = 配置的 page_timeout_seconds；额外加 PageTimeoutSeconds*2 的
+		// 兜底 timer：万一 chromedp.Run 内部没有响应 ctx cancel（极少见，
+		// 但 eval_js / wait 等大循环 action 可能因 JS 阻塞导致），我们强制
+		// cancel entry.Ctx 让 chromedp 整个 page session 退出。下一次同 page
+		// 调用会得到 ErrCDPDisconnected，由前端决定是否重建 page。
 		actionCtx, actionCancel := context.WithTimeout(entry.Ctx, time.Duration(s.cfg.PageTimeoutSeconds)*time.Second)
 		defer actionCancel()
+
+		hardKill := time.AfterFunc(time.Duration(s.cfg.PageTimeoutSeconds*2)*time.Second, func() {
+			if entry.Cancel != nil {
+				entry.Cancel()
+			}
+		})
+		defer hardKill.Stop()
 
 		result, err := DispatchActionWithCtx(actionCtx, entry, req.Action, req.Params)
 		if err != nil {

@@ -29,6 +29,21 @@ if [[ -f "${PID_FILE}" ]]; then
       echo "▶ SIGTERM did not stop PID ${OLD_PID}; sending SIGKILL"
       kill -KILL "${OLD_PID}" 2>/dev/null || true
     fi
+    # 上一次进程被 SIGKILL 跳过 allocCancel：扫残留 Chrome 子进程兜底。
+    # 只杀 "父进程是 OLD_PID" 的 Chrome，避免误杀用户工作流里的浏览器。
+    sleep 1
+    STRAY_CHROME="$(pgrep -P "${OLD_PID}" -f -x chrome 2>/dev/null || true)"
+    if [[ -n "${STRAY_CHROME}" ]]; then
+      echo "▶ killing stray Chrome children of PID ${OLD_PID}: ${STRAY_CHROME}"
+      # shellcheck disable=SC2086
+      kill -KILL ${STRAY_CHROME} 2>/dev/null || true
+    fi
+    STRAY_CHROMIUM="$(pgrep -P "${OLD_PID}" -f -x chromium 2>/dev/null || true)"
+    if [[ -n "${STRAY_CHROMIUM}" ]]; then
+      echo "▶ killing stray Chromium children of PID ${OLD_PID}: ${STRAY_CHROMIUM}"
+      # shellcheck disable=SC2086
+      kill -KILL ${STRAY_CHROMIUM} 2>/dev/null || true
+    fi
   fi
   rm -f "${PID_FILE}"
 fi

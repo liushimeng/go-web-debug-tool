@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"net/http"
+	"time"
 )
 
 type lookReq struct {
@@ -47,6 +48,10 @@ func LookPageHandler(s *HTTPServer) http.HandlerFunc {
 			WriteErr(w, CodeCDPDisconnected, "page is closed")
 			return
 		}
+		// 入口处刷新 LastUsedAt：见 ControlPageHandler 注释。
+		entry.mu.Lock()
+		entry.LastUsedAt = time.Now()
+		entry.mu.Unlock()
 
 		data, err := DispatchInspect(entry, req.Info, req.Params)
 		if err != nil {

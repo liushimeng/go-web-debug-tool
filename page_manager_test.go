@@ -3,13 +3,29 @@ package main
 import (
 	"context"
 	"testing"
+	"time"
 )
 
 // fakeCreateCtx returns a benign context.Background-derived ctx with no real
 // browser. The page_manager will try to navigate; we use empty URL to skip.
-func fakeCreateCtx(parent context.Context, opts CreatePageOpts) (context.Context, context.CancelFunc, error) {
-	ctx, cancel := context.WithCancel(parent)
-	return ctx, cancel, nil
+// Both pageCancel and allocCancel are wired so cleanupEntry's
+// hasAllocSibling path is exercised; tests that need to verify alloc-level
+// teardown should make the allocCancel unique per page (use newCancel below).
+func fakeCreateCtx(parent context.Context, opts CreatePageOpts) (context.Context, context.CancelFunc, context.CancelFunc, error) {
+	ctx, pageCancel := context.WithCancel(parent)
+	allocCtx, allocCancel := context.WithCancel(parent)
+	_ = allocCtx // distinct allocator per page → hasAllocSibling returns false → allocCancel always fires on cleanup
+	return ctx, pageCancel, allocCancel, nil
+}
+
+// sharedFakeCreateCtx returns a single shared allocator for every page it
+// creates — used to verify that hasAllocSibling logic keeps Chrome alive
+// while at least one entry remains.
+func sharedFakeCreateCtx(sharedAlloc context.Context, sharedAllocCancel context.CancelFunc) CreateCtxFunc {
+	return func(parent context.Context, opts CreatePageOpts) (context.Context, context.CancelFunc, context.CancelFunc, error) {
+		ctx, pageCancel := context.WithCancel(sharedAlloc)
+		return ctx, pageCancel, sharedAllocCancel, nil
+	}
 }
 
 func newTestPM(t *testing.T) *PageManager {
@@ -249,5 +265,177 @@ func TestCleanupEntryCancelsJitter(t *testing.T) {
 	// 验证状态
 	if e.State != PageStateClosed {
 		t.Errorf("expected state closed, got %q", e.State)
+	}
+}
+
+// newTestPMWithConfig returns a PageManager with explicit overrides so we can
+// shrink janitor intervals without sleeping for minutes in unit tests.
+func newTestPMWithConfig(t *testing.T, mutate func(*Config)) *PageManager {
+	t.Helper()
+	cfg := DefaultConfig()
+	cfg.MaxPages = 4
+	cfg.ChromeIdleTimeoutSeconds = 1
+	cfg.ChromeMaxLifetimeSeconds = 1
+	cfg.ChromeZombieScanIntervalSeconds = 1
+	if mutate != nil {
+		mutate(cfg)
+	}
+	pm := NewPageManager(cfg, nil)
+	pm.SetCreateCtx(fakeCreateCtx)
+	return pm
+}
+
+// TestJanitorIdleTimeout 验证闲置 entry 在 chrome_idle_timeout_seconds 后被自动清理。
+func TestJanitorIdleTimeout(t *testing.T) {
+	pm := newTestPMWithConfig(t, nil)
+	defer pm.Shutdown()
+	pm.StartJanitor()
+
+	id, _, _, err := pm.New(NewPageParams{URL: ""})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	// 闲置 1.2s 后 janitor 应回收
+	time.Sleep(1300 * time.Millisecond)
+
+	if _, err := pm.Get(id); err == nil {
+		t.Error("expected idle entry to be cleaned by janitor")
+	}
+}
+
+// TestJanitorMaxLifetime 验证 entry 超过 chrome_max_lifetime_seconds 后被强制回收。
+func TestJanitorMaxLifetime(t *testing.T) {
+	pm := newTestPMWithConfig(t, nil)
+	defer pm.Shutdown()
+	pm.StartJanitor()
+
+	id, _, _, err := pm.New(NewPageParams{URL: ""})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	// 把 LastUsedAt 推到当前，模拟"高频调用但进程寿命超限"
+	e, _ := pm.Get(id)
+	e.LastUsedAt = time.Now()
+
+	time.Sleep(1300 * time.Millisecond)
+
+	if _, err := pm.Get(id); err == nil {
+		t.Error("expected lifetime-expired entry to be cleaned by janitor")
+	}
+}
+
+// TestJanitorZombieScan 验证 janitor 主动清理 Ctx 已死的 entry。
+func TestJanitorZombieScan(t *testing.T) {
+	pm := newTestPMWithConfig(t, nil)
+	defer pm.Shutdown()
+	pm.StartJanitor()
+
+	id, _, _, err := pm.New(NewPageParams{URL: ""})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e, _ := pm.Get(id)
+	// 模拟 CDP 已断
+	e.Cancel()
+	// 把 LastUsedAt 推到当前避免被 idle 路径先收走
+	e.LastUsedAt = time.Now()
+
+	time.Sleep(1300 * time.Millisecond)
+
+	if _, err := pm.Get(id); err == nil {
+		t.Error("expected zombie entry to be cleaned by janitor")
+	}
+}
+
+// TestJanitorDisabled 验证 janitor 整体禁用时不清理任何 entry。
+func TestJanitorDisabled(t *testing.T) {
+	pm := newTestPMWithConfig(t, func(c *Config) {
+		c.ChromeZombieScanIntervalSeconds = 0
+		c.ChromeIdleTimeoutSeconds = 0
+		c.ChromeMaxLifetimeSeconds = 0
+	})
+	defer pm.Shutdown()
+	pm.StartJanitor()
+
+	id, _, _, err := pm.New(NewPageParams{URL: ""})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	time.Sleep(800 * time.Millisecond)
+	if _, err := pm.Get(id); err != nil {
+		t.Errorf("janitor disabled but entry was cleaned: %v", err)
+	}
+}
+
+// TestAllocRefCountLastLeaver 验证引用计数：同 allocator 共享的多个 entry，
+// 第一个关闭不应触发 allocCancel；最后一个关闭才触发 allocCancel。
+func TestAllocRefCountLastLeaver(t *testing.T) {
+	sharedAlloc, sharedCancel := context.WithCancel(context.Background())
+	pm := NewPageManager(DefaultConfig(), nil)
+	pm.SetCreateCtx(sharedFakeCreateCtx(sharedAlloc, sharedCancel))
+	defer pm.Shutdown()
+
+	id1, _, _, err := pm.New(NewPageParams{URL: ""})
+	if err != nil {
+		t.Fatalf("New id1: %v", err)
+	}
+	id2, _, _, err := pm.New(NewPageParams{URL: ""})
+	if err != nil {
+		t.Fatalf("New id2: %v", err)
+	}
+
+	// 关第一个：sharedCancel 不应被触发
+	if err := pm.Close(id1); err != nil {
+		t.Fatalf("Close id1: %v", err)
+	}
+	if sharedAlloc.Err() != nil {
+		t.Errorf("shared allocator cancelled prematurely after first Close")
+	}
+
+	// 关第二个：此时 sharedCancel 才会触发
+	if err := pm.Close(id2); err != nil {
+		t.Fatalf("Close id2: %v", err)
+	}
+	if sharedAlloc.Err() == nil {
+		t.Error("shared allocator should be cancelled after last Close")
+	}
+}
+
+// TestAllocRefCountDistinct 验证不共享 allocator 时，每次 cleanup 都触发 allocCancel。
+func TestAllocRefCountDistinct(t *testing.T) {
+	pm := newTestPM(t)
+	defer pm.Shutdown()
+
+	id, _, _, err := pm.New(NewPageParams{URL: ""})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e, _ := pm.Get(id)
+	allocCtx, allocCancel := context.WithCancel(context.Background())
+	e.AllocCancel = allocCancel
+
+	if err := pm.Close(id); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if allocCtx.Err() == nil {
+		t.Error("allocCancel should fire when no other entry shares the allocator")
+	}
+}
+
+// TestStartJanitorIdempotent 验证 StartJanitor 重复调用幂等。
+func TestStartJanitorIdempotent(t *testing.T) {
+	pm := newTestPMWithConfig(t, nil)
+	defer pm.Shutdown()
+	pm.StartJanitor()
+	pm.StartJanitor() // 第二次应直接返回，不应 panic 或启动两个 goroutine
+
+	pm.mu.RLock()
+	stops := 0
+	if pm.janitorStop != nil {
+		stops = 1
+	}
+	pm.mu.RUnlock()
+	if stops != 1 {
+		t.Errorf("expected single janitorStop channel, got %d", stops)
 	}
 }

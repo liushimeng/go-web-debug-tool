@@ -40,6 +40,21 @@ type Config struct {
 	// HumanLike 启用人类行为模拟，包括后台鼠标抖动。
 	// 默认 false。启用后每个页面会启动一个后台 goroutine 定期发送微小的鼠标移动事件。
 	HumanLike          bool     `json:"human_like"`
+	// ChromeIdleTimeoutSeconds 闲置超时：单个 entry 在 N 秒内无任何
+	// HTTP 调用（NewChromePage / ControlChromePage / LookChromePageInfo）
+	// 时被服务端 janitor 自动回收并 kill Chrome。<=0 表示禁用（永不因闲置关闭）。
+	// 默认 300 秒。
+	ChromeIdleTimeoutSeconds int `json:"chrome_idle_timeout_seconds"`
+	// ChromeMaxLifetimeSeconds 单 Chrome 进程最长存活秒数（自 allocator
+	// 创建起计）。到期后被 janitor 强制清理。<=0 禁用。默认 3600 秒（1h）。
+	ChromeMaxLifetimeSeconds int `json:"chrome_max_lifetime_seconds"`
+	// ChromeZombieScanIntervalSeconds 后台 janitor 扫描周期（秒）：
+	// 同时驱动闲置 / 寿命 / 僵尸三类回收。<=0 禁用 janitor。默认 30 秒。
+	ChromeZombieScanIntervalSeconds int `json:"chrome_zombie_scan_interval_seconds"`
+	// KillStaleChromeOnStartup 启动时主动扫描并清理残留的 Chrome 子进程。
+	// 配合外部脚本（rebuild_restart_app.sh）的 pkill 兜底使用，用于上一次
+	// 服务进程被 SIGKILL 跳过 cleanup 后残留 Chrome 的兜底场景。默认 true。
+	KillStaleChromeOnStartup bool `json:"kill_stale_chrome_on_startup"`
 }
 
 // DefaultConfig returns a *Config with the spec's default values.
@@ -64,6 +79,10 @@ func DefaultConfig() *Config {
 		BlockResources:     nil, // 默认不拦截任何资源
 		DefaultUserAgent:   "",  // 默认使用 Chrome 原生 UA
 		HumanLike:          false, // 默认不启用人类行为模拟
+		ChromeIdleTimeoutSeconds:    300,  // 5 分钟无活动自动关闭
+		ChromeMaxLifetimeSeconds:   3600, // 单 Chrome 进程最多 1 小时
+		ChromeZombieScanIntervalSeconds: 30, // 30 秒扫描一次
+		KillStaleChromeOnStartup:   true, // 启动时清理残留 Chrome
 	}
 }
 
@@ -147,6 +166,15 @@ func (c *Config) Validate() error {
 	}
 	if c.ListenHost == "" {
 		c.ListenHost = "localhost"
+	}
+	if c.ChromeIdleTimeoutSeconds < 0 {
+		return fmt.Errorf("chrome_idle_timeout_seconds must be >= 0 (got %d)", c.ChromeIdleTimeoutSeconds)
+	}
+	if c.ChromeMaxLifetimeSeconds < 0 {
+		return fmt.Errorf("chrome_max_lifetime_seconds must be >= 0 (got %d)", c.ChromeMaxLifetimeSeconds)
+	}
+	if c.ChromeZombieScanIntervalSeconds < 0 {
+		return fmt.Errorf("chrome_zombie_scan_interval_seconds must be >= 0 (got %d)", c.ChromeZombieScanIntervalSeconds)
 	}
 	return nil
 }
