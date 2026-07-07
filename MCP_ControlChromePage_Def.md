@@ -49,7 +49,7 @@ Content-Type: application/json
 | `forward` | — | 前进一步 |
 | `reload` | `ignore_cache` (bool, 默认 `false`) | 重载页面 |
 | `wait` | `selector` (可选), `timeout_ms` (int, 默认 `page_timeout_seconds * 1000`), `state` (可选: `"visible"` / `"hidden"` / `"attached"`), `duration_ms` (可选, 无 `selector` 时) | 等待元素或超时；无 `selector` 时等 `duration_ms` 毫秒 |
-| `eval_js` | `expression` (string, 优先), `script` (string, 兼容旧版), `await_promise` (bool, 默认 `false`) | 在页面上下文执行 JS，返回结果序列化为 JSON。`expression` 与 `script` 等价，同时支持以兼容旧调用。 |
+| `eval_js` | `expression` (string, 优先), `script` (string, 兼容旧版), `await_promise` (bool, 默认 `false`) | 在页面上下文执行 JS，返回结果序列化为 JSON。<br>1. `expression` 与 `script` 等价，支持以兼容旧调用。<br>2. `await_promise=true` 时使用 CDP `Runtime.evaluate` 的 `awaitPromise=true`，并按 `remoteObject.Type` 严格分支（string/number/boolean/object/...）。当使用 `script` 字段且 `await_promise=true` 时，自动包装为 `(async()=>{ ... })()` 以支持 top-level await。<br>3. 返回值结构与 CDP 协议对齐；原始 object 会 `json.Unmarshal(remoteObject.Value)` 还原为嵌套 map/array。 |
 | `add_script` | `script` (string) | 通过 `Page.addScriptToEvaluateOnNewDocument` 在每个新文档创建前注入脚本（一次注入，对所有后续导航生效），返回 `{"script_id": "..."}`。常用于反检测场景：覆盖 `navigator.webdriver`、`navigator.languages`、`window.chrome.runtime` 等；与 `eval_js` 的区别是 `eval_js` 只对当前帧执行一次，`add_script` 跨导航持续生效。 |
 | `set_cookie` | `name`, `value`, `domain` (可选), `path` (可选), `expires` (可选, RFC3339) | 设置 Cookie |
 | `delete_cookie` | `name`, `domain` (可选, 留空则取当前 host) | 删除 Cookie |
@@ -57,6 +57,7 @@ Content-Type: application/json
 | `clear_storage` | `kind` (`"local"`/`"session"`, 默认 `"local"`), `keys` (string[] 可选, 不传则清空全部) | 清空 localStorage / sessionStorage（全部或指定 key） |
 | `set_viewport` | `width` (int), `height` (int), `device_scale_factor` (number, 默认 1), `mobile` (bool) | 调整浏览器视口大小（CSS 像素），同时影响后续截图分辨率 |
 | `screenshot` | `full_page` (bool, 默认 `false`), `format` (`"png"`/`"jpeg"`, 默认 `"png"`), `quality` (int 1-100, 仅 jpeg) | 立即截图 (与 `/LookChromePageInfo info=screenshot` 等价，提供给习惯 control 入口的 Agent) |
+| `heartbeat` | — | 轻量心跳：只读 `document.title`，无副作用；同时刷新 `entry.LastUsedAt` 防止 janitor 按 `chrome_idle_timeout_seconds` 闲置回收。狼人杀/斗地主等长对局等待场景，每 4 分钟调用一次即可保活 5 分钟闲置阈值的 page。 |
 
 > 任何动作若需要选择器，遵循标准 CSS Selector 语法。`nth` 默认为 0 (即第一个匹配元素)。
 
