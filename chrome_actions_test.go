@@ -1,8 +1,12 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"testing"
+
+	"github.com/chromedp/cdproto/runtime"
 )
 
 // TestDispatchActionAddScriptRegistered asserts the dispatcher routes the
@@ -215,5 +219,107 @@ func TestCubicBezier(t *testing.T) {
 	// Last point should be at end
 	if points[9][0] != 300 || points[9][1] != 0 {
 		t.Errorf("last point should be (300,0), got (%f,%f)", points[9][0], points[9][1])
+	}
+}
+
+// TestConvertRemoteObjectString covers the BUG-EVAL-PROMISE regression:
+// when a Promise resolves to a string, Value is a JSON-quoted string like
+// `"hello"`. The original implementation unmarshaled the value into a
+// generic `any` via reflection and ended up returning `{}`. The fix
+// branches on remoteObject.Type and unmarshals Value into a `string`.
+func TestConvertRemoteObjectString(t *testing.T) {
+	val, _ := json.Marshal("hello")
+	ro := &runtime.RemoteObject{Type: runtime.TypeString, Value: val}
+	got := convertRemoteObject(ro)
+	s, ok := got.(string)
+	if !ok {
+		t.Fatalf("expected string, got %T (%v)", got, got)
+	}
+	if s != "hello" {
+		t.Fatalf("expected %q, got %q", "hello", s)
+	}
+}
+
+// TestConvertRemoteObjectNumber covers the number branch.
+func TestConvertRemoteObjectNumber(t *testing.T) {
+	val, _ := json.Marshal(42)
+	ro := &runtime.RemoteObject{Type: runtime.TypeNumber, Value: val}
+	got := convertRemoteObject(ro)
+	f, ok := got.(float64)
+	if !ok {
+		t.Fatalf("expected float64, got %T (%v)", got, got)
+	}
+	if f != 42 {
+		t.Fatalf("expected 42, got %v", f)
+	}
+}
+
+// TestConvertRemoteObjectBoolean covers the boolean branch.
+func TestConvertRemoteObjectBoolean(t *testing.T) {
+	val, _ := json.Marshal(true)
+	ro := &runtime.RemoteObject{Type: runtime.TypeBoolean, Value: val}
+	got := convertRemoteObject(ro)
+	b, ok := got.(bool)
+	if !ok {
+		t.Fatalf("expected bool, got %T (%v)", got, got)
+	}
+	if !b {
+		t.Fatalf("expected true, got %v", b)
+	}
+}
+
+// TestConvertRemoteObjectUndefined covers the undefined branch.
+func TestConvertRemoteObjectUndefined(t *testing.T) {
+	ro := &runtime.RemoteObject{Type: runtime.TypeUndefined}
+	got := convertRemoteObject(ro)
+	if got != nil {
+		t.Fatalf("expected nil for undefined, got %T (%v)", got, got)
+	}
+}
+
+// TestConvertRemoteObjectNull covers the null subtype branch.
+func TestConvertRemoteObjectNull(t *testing.T) {
+	val := []byte("null")
+	ro := &runtime.RemoteObject{Type: runtime.TypeObject, Subtype: runtime.SubtypeNull, Value: val}
+	got := convertRemoteObject(ro)
+	if got != nil {
+		t.Fatalf("expected nil for object/null, got %T (%v)", got, got)
+	}
+}
+
+// TestConvertRemoteObjectObjectArray covers object/array round-trip:
+// {"a":1,"b":[2,3]} should yield a nested map[string]any{}.
+func TestConvertRemoteObjectObjectArray(t *testing.T) {
+	val, _ := json.Marshal(map[string]any{"a": float64(1), "b": []any{float64(2), float64(3)}})
+	ro := &runtime.RemoteObject{Type: runtime.TypeObject, Value: val}
+	got := convertRemoteObject(ro)
+	m, ok := got.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map[string]any, got %T (%v)", got, got)
+	}
+	if m["a"] != float64(1) {
+		t.Errorf("a: got %v", m["a"])
+	}
+	arr, ok := m["b"].([]any)
+	if !ok || len(arr) != 2 {
+		t.Fatalf("b: expected 2-element []any, got %T (%v)", m["b"], m["b"])
+	}
+}
+
+// TestDispatchActionHeartbeatRegistered ensures heartbeat routes to
+// actHeartbeat (which requires a real chromedp context to call chromedp.Title,
+// so we expect ErrActionFailed — not ErrInvalidParam).
+func TestDispatchActionHeartbeatRegistered(t *testing.T) {
+	e := &PageEntry{}
+	// Pass a non-nil canceled ctx so chromedp.Run returns an error
+	// (not a panic) when there's no real browser.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := DispatchActionWithCtx(ctx, e, "heartbeat", nil)
+	if err == nil {
+		t.Fatal("expected error without real chromedp ctx, got nil")
+	}
+	if errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("heartbeat should NOT trip ErrInvalidParam; got %v", err)
 	}
 }

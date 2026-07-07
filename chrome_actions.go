@@ -12,6 +12,7 @@ import (
 	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/page"
+	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
 )
 
@@ -102,6 +103,8 @@ func DispatchActionWithCtx(ctx context.Context, e *PageEntry, action string, par
 		return actSetViewport(e, params)
 	case "screenshot":
 		return actScreenshot(e, params)
+	case "heartbeat":
+		return actHeartbeat(e, params)
 	}
 	return nil, fmt.Errorf("%w: unknown action %q", ErrInvalidParam, action)
 }
@@ -422,7 +425,9 @@ func actInputText(e *PageEntry, p map[string]any) (any, error) {
 
 	// use_js 字段：
 	//   "auto"  (默认) 先尝试 chromedp.SendKeys；若因 ctx 超时失败则
-	//             自动回落到 JS 路径（React/Vue 受控输入兼容）
+	//             自动回落到 JS 路径（React/Vue 受控输入兼容）。
+	//             当检测到 React DevTools hook 时（受控 input 命中概率高），
+	//             直接跳过 SendKeys 走 JS 路径，避免 stable-wait 死循环。
 	//   "true"  强制走 JS 路径，跳过 SendKeys
 	//   "false" 强制走 SendKeys，不回落（保留旧行为以便调试）
 	// use_js 也接受 bool（true → "true"；false → "false"）。
@@ -446,14 +451,33 @@ func actInputText(e *PageEntry, p map[string]any) (any, error) {
 		return inputTextViaJS(e, sel, text, clearField)
 	}
 
-	// 默认 SendKeys 路径；失败后再 fallback 到 JS（auto）
+	// auto 模式：先检测是否是 React/Vue 受控 input 框架；如果是，直接走 JS 路径。
+	// 历史 BUG-INPUT-TEXT-REACT：SendKeys 在 React 受控 input 上每输入一个字符
+	// 触发 onChange→re-render→stable-wait 死循环，直到整个 page_timeout_seconds
+	// (默认 30s) 才超时，把整个 action 拖到 2002/timeout。检测到 React 时直接
+	// 跳过 SendKeys，避免这种阻塞。
+	if useJS == "auto" {
+		isReact, derr := detectReactFramework(e)
+		if derr == nil && isReact {
+			return inputTextViaJS(e, sel, text, clearField)
+		}
+	}
+
+	// 默认 SendKeys 路径；用较短子 ctx（5s）执行，避免 React 死循环拖到整个
+	// page_timeout_seconds。失败后 auto 模式回落 JS；其它错误保持原错误透出。
 	var tasks []chromedp.Action
 	if clearField {
 		tasks = append(tasks, chromedp.Clear(sel, chromedp.ByQuery))
 	}
 	tasks = append(tasks, chromedp.SendKeys(sel, text, chromedp.ByQuery))
 
-	err = runCDP(e.Ctx, tasks...)
+	if useJS == "auto" {
+		sendCtx, cancel := context.WithTimeout(e.Ctx, 5*time.Second)
+		err = runCDP(sendCtx, tasks...)
+		cancel()
+	} else {
+		err = runCDP(e.Ctx, tasks...)
+	}
 	if err == nil {
 		return map[string]any{"selector": sel, "text": text, "clear": clearField, "mode": "sendkeys"}, nil
 	}
@@ -469,6 +493,27 @@ func actInputText(e *PageEntry, p map[string]any) (any, error) {
 			ErrActionFailed, err, jsErr)
 	}
 	return nil, wrapAction(err)
+}
+
+// detectReactFramework 检测当前页面是否加载了 React/Vue 框架。
+//
+// 历史 BUG-INPUT-TEXT-REACT 兜底：React/Vue 受控 input 在 chromedp.SendKeys 时
+// 会进入 stable-wait 死循环（每输入一字符都触发 onChange→re-render→
+// WaitVisible 不稳定）。在调用 SendKeys 之前先做一次 JS 检测，可以避免
+// 绝大多数 React 表单 30s 超时。
+//
+// 检测策略：
+//   - React 18+：window.__REACT_DEVTOOLS_GLOBAL_HOOK__
+//   - Vue 3：window.__VUE__
+//
+// 任意一个命中即视为受控 input 风险高，自动走 JS setter 路径。
+func detectReactFramework(e *PageEntry) (bool, error) {
+	var flag bool
+	js := `(()=>{try{return !!(window.__REACT_DEVTOOLS_GLOBAL_HOOK__||window.__VUE__||window.React||window.Vue);}catch(e){return false;}})()`
+	if err := runCDP(e.Ctx, chromedp.Evaluate(js, &flag)); err != nil {
+		return false, err
+	}
+	return flag, nil
 }
 
 // inputTextViaJS 通过原生 JS 给元素赋值，并触发 React 友好的 input/change 事件。
@@ -770,20 +815,133 @@ func actWait(e *PageEntry, p map[string]any) (any, error) {
 	return nil, fmt.Errorf("%w: wait requires selector or duration_ms", ErrInvalidParam)
 }
 
+// actEvalJS 在页面上下文执行 JS 表达式并返回序列化的结果。
+//
+// 设计要点（与历史 BUG 对齐）：
+//   - 同时支持 params.expression（优先）和 params.script（兼容旧调用）。
+//   - params.await_promise=true 时使用 CDP Runtime.evaluate 的 awaitPromise=true，
+//     直接等待 Promise resolve；返回结果严格按 remoteObject.Type 分支处理：
+//       * string → 返回 Value 字符串（不再误序列化为 {}，修复 Round 1-14 报告 BUG-EVAL-PROMISE）
+//       * number/boolean → 转为 float64/bool
+//       * undefined → nil
+//       * object 且 subtype=="null" → nil
+//       * 其它 object → json.Unmarshal(remoteObject.Value) 还原为 Go 类型
+//   - params.script 是按"多语句脚本"语义接收的；当 await_promise=true 且用了
+//     script 字段时，自动包装为 `(async()=>{ ... })()` 以支持 top-level await
+//     （修复 Round 14 报告 BUG-EVAL-TOP-LEVEL-AWAIT）。
+//   - await_promise=false 时直接走 chromedp.Evaluate 的反射路径，保持历史行为。
 func actEvalJS(e *PageEntry, p map[string]any) (any, error) {
-	// 兼容文档中的 expression 字段和旧版 script 字段
-	script, err := pStrReq(p, "expression")
+	expression, err := pStrReq(p, "expression")
 	if err != nil {
-		script, err = pStrReq(p, "script")
+		expression, err = pStrReq(p, "script")
 		if err != nil {
 			return nil, err
 		}
 	}
-	var result any
-	if err := runCDP(e.Ctx, chromedp.Evaluate(script, &result)); err != nil {
-		return nil, wrapAction(err)
+	awaitPromise := false
+	if v, ok := p["await_promise"]; ok {
+		if b, ok := v.(bool); ok {
+			awaitPromise = b
+		}
 	}
-	return result, nil
+
+	if !awaitPromise {
+		var result any
+		if err := runCDP(e.Ctx, chromedp.Evaluate(expression, &result)); err != nil {
+			return nil, wrapAction(err)
+		}
+		return result, nil
+	}
+
+	// await_promise=true：走 CDP Runtime.evaluate 自行处理 RemoteObject。
+	// script 字段若包含 top-level await，必须包成 async IIFE。
+	_, usedScript := p["script"]
+	if usedScript {
+		expression = "(async()=>{\n" + expression + "\n})()"
+	}
+
+	var (
+		remote   *runtime.RemoteObject
+		exc      *runtime.ExceptionDetails
+		evalErr  error
+		expArg   = runtime.Evaluate(expression).WithAwaitPromise(true).WithReturnByValue(true)
+	)
+	evalErr = runCDP(e.Ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		var inner error
+		remote, exc, inner = expArg.Do(ctx)
+		return inner
+	}))
+	if evalErr != nil {
+		return nil, wrapAction(evalErr)
+	}
+	if exc != nil {
+		return nil, fmt.Errorf("%w: %s", ErrActionFailed, exc.Exception.Description)
+	}
+	if remote == nil {
+		return nil, fmt.Errorf("%w: empty remote object", ErrActionFailed)
+	}
+	return convertRemoteObject(remote), nil
+}
+
+// convertRemoteObject 把 CDP Runtime.RemoteObject 转成 Go 端可 JSON 序列化的值。
+//
+// 历史 BUG-EVAL-PROMISE 根因：原实现用 chromedp.Evaluate 反射任意对象时，
+// 对 string 类型的 Promise resolve 值错误地走 default 分支，把 Value 的 JSON
+// 字符串（如 "\"hello\""）当作空对象处理 → 始终返回 {}。修复：显式按 Type
+// 分支，string/number/boolean 直接返回原始值；object 走 Value 反序列化。
+func convertRemoteObject(ro *runtime.RemoteObject) any {
+	if ro == nil {
+		return nil
+	}
+	switch ro.Type {
+	case runtime.TypeUndefined:
+		return nil
+	case runtime.TypeString:
+		// Value 字段是带引号的 JSON 字符串（如 `"hello"`），用 Unmarshal 还原
+		// 比 strip 引号更安全（能正确处理转义）。
+		var s string
+		if err := json.Unmarshal(ro.Value, &s); err == nil {
+			return s
+		}
+		// 兜底：把 Value 当作裸字符串返回
+		return string(ro.Value)
+	case runtime.TypeNumber:
+		var f float64
+		if err := json.Unmarshal(ro.Value, &f); err == nil {
+			return f
+		}
+		return float64(0)
+	case runtime.TypeBoolean:
+		var b bool
+		if err := json.Unmarshal(ro.Value, &b); err == nil {
+			return b
+		}
+		return false
+	case runtime.TypeObject:
+		if ro.Subtype == runtime.SubtypeNull {
+			return nil
+		}
+		// 空 Value（多半是 unserializable）时用 Description 兜底
+		if len(ro.Value) == 0 {
+			if ro.Description != "" {
+				return ro.Description
+			}
+			return nil
+		}
+		var out any
+		if err := json.Unmarshal(ro.Value, &out); err == nil {
+			return out
+		}
+		// 兜底：原样返回字符串，避免丢信息
+		return string(ro.Value)
+	case runtime.TypeSymbol, runtime.TypeBigint, runtime.TypeFunction:
+		// 不可 JSON 序列化的值：返回 description
+		if ro.Description != "" {
+			return ro.Description
+		}
+		return nil
+	}
+	return nil
 }
 
 // actAddScript installs a script via Page.addScriptToEvaluateOnNewDocument,
@@ -997,6 +1155,28 @@ func actScreenshot(e *PageEntry, p map[string]any) (any, error) {
 	return data, nil
 }
 
+// actHeartbeat 轻量级心跳 action：在不触发副作用的前提下"触碰"页面，并把
+// entry.LastUsedAt 通过 ControlPageHandler 入口处已有的刷新路径保持新鲜。
+// 用于：
+//   - 狼人杀/斗地主等全 AI 对局期间，page 在 5 分钟内没有任何操作，
+//     janitor 会按 chrome_idle_timeout_seconds=300 回收。把 heartbeat
+//     调到 4 分钟一次即可保活。
+//   - Agent 想探测一个 page_id 是否还活着（不会触发 chrome 行为）。
+//
+// 实现：执行一次只读 JS（document.title），不修改任何页面状态；同时依赖
+// ControlPageHandler 的 LastUsedAt 刷新让 janitor 跳过该 entry。
+func actHeartbeat(e *PageEntry, _ map[string]any) (any, error) {
+	var title string
+	if err := runCDP(e.Ctx, chromedp.Title(&title)); err != nil {
+		return nil, wrapAction(err)
+	}
+	return map[string]any{
+		"alive": true,
+		"title": title,
+		"url":   e.LastURL,
+	}, nil
+}
+
 // wrapAction tags a chromedp error with our action error sentinel so the
 // HTTP handler can map it to a code 2002 / 2001.
 //
@@ -1019,7 +1199,3 @@ func wrapAction(err error) error {
 	}
 	return fmt.Errorf("%w: %v", ErrActionFailed, err)
 }
-
-// Unused but kept to silence "imported and not used" if the action helpers
-// drop their last user.
-var _ = page.Reload

@@ -170,15 +170,16 @@ func (r *statusRecorder) Write(b []byte) (int, error) {
 func (s *HTTPServer) logMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		pageID := r.Header.Get("X-Page-Id")
-		action := r.Header.Get("X-Action-Or-Info")
 
-		// 记录请求开始日志，帮助诊断挂起请求
-		s.logger.Infof("=> %s %s page_id=%q action=%q", r.Method, r.URL.Path, pageID, action)
+		// 接收请求：先记录一条"进入"日志（此时 handler 还未解析 body，
+		// page_id/action 留空），帮助诊断挂起请求。
+		s.logger.Infof("=> %s %s page_id=%q action=%q", r.Method, r.URL.Path, "", "")
 
 		rec := &statusRecorder{ResponseWriter: w}
 		next.ServeHTTP(rec, r)
 
+		// 完成日志：此时 handler 已通过 annotate(r, pageID, action) 把字段写进
+		// header（见 handler_*_pg.go 各入口），可以读到真实 page_id/action。
 		latency := time.Since(start).Milliseconds()
 		code := 0
 		if rec.captured != nil {
@@ -188,7 +189,7 @@ func (s *HTTPServer) logMiddleware(next http.Handler) http.Handler {
 			}
 		}
 		s.logger.Infof("<= %s %s page_id=%q action=%q latency_ms=%d code=%d",
-			r.Method, r.URL.Path, pageID, action, latency, code)
+			r.Method, r.URL.Path, r.Header.Get("X-Page-Id"), r.Header.Get("X-Action-Or-Info"), latency, code)
 	})
 }
 
