@@ -424,14 +424,19 @@ func actInputText(e *PageEntry, p map[string]any) (any, error) {
 	}
 
 	// use_js 字段：
-	//   "auto"  (默认) 先尝试 chromedp.SendKeys；若因 ctx 超时失败则
-	//             自动回落到 JS 路径（React/Vue 受控输入兼容）。
-	//             当检测到 React DevTools hook 时（受控 input 命中概率高），
-	//             直接跳过 SendKeys 走 JS 路径，避免 stable-wait 死循环。
-	//   "true"  强制走 JS 路径，跳过 SendKeys
+	//   "true"  (默认) 强制走 JS 路径，跳过 SendKeys。
+	//             BUG-T-001 (Round 39): 旧默认"auto"先 SendKeys 后回落到
+	//             JS，在 React 受控 input 上第一次触发 onChange→re-render
+	//             时,SPA 会 unmount 掉原 <input>,后续 selector lookup 失败;
+	//             不仅 fail,而且打日志时丢失原始错误。直接走 JS 设置
+	//             React 的原生 setter (见 inputTextViaJS) 一次性注入整个
+	//             值,完全绕过受控组件同步链路,且比"先尝试再回落"快 ~5s。
+	//   "auto"  先尝试 chromedp.SendKeys；若因 ctx 超时失败则自动回落到
+	//             JS 路径(React/Vue 受控输入兼容)。当检测到 React DevTools
+	//             hook 时直接跳过 SendKeys 走 JS 路径。
 	//   "false" 强制走 SendKeys，不回落（保留旧行为以便调试）
 	// use_js 也接受 bool（true → "true"；false → "false"）。
-	useJS := "auto"
+	useJS := "true"
 	if v, ok := p["use_js"]; ok {
 		if b, ok2 := v.(bool); ok2 {
 			if b {
