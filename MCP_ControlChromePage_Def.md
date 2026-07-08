@@ -194,6 +194,8 @@ Content-Type: application/json
 
 ### 8.4 执行 JS
 
+> 对于 SPA 内 hook 注入（如 WebSocket 拦截），推荐用 `eval_js` 在每次 `navigate`/`reload` 后重新注入——见 §8.7「注意事项」。
+
 请求：
 
 ```json
@@ -272,6 +274,34 @@ Content-Type: application/json
 `add_script` 通过 `Page.addScriptToEvaluateOnNewDocument` 在每个新文档创建前自动执行，对该页后续所有跳转生效。
 新页面默认已由服务端预装 `navigator.webdriver` shim（见 `MCP_Proc_Def.md` 第 6 节），仅在
 adopt 已有标签、或需要补装其它 hook 时调用此 action。
+
+> **注意事项 / Caveats：SPA 内 hook WebSocket 失效**
+>
+> `add_script` 的注入时机是 `Page.addScriptToEvaluateOnNewDocument`——在文档创建前、任何页面脚本执行之前。
+> 直接包装 `window.WebSocket` 构造函数的 hook 看起来直观，但在单页应用（React/Vue 等）中有两个常见失效点：
+>
+> 1. **只包装构造函数会漏掉 listener 阶段**：SPA 往往在 React 挂载完成之后才创建 WebSocket 实例。
+>    仅覆写 `window.WebSocket = function(...)` 只能捕获通过 `new WebSocket(...)` 创建的对象，
+>    无法截获后续通过 `addEventListener('message', ...)` 注册的监听。完整的 hook 必须同时
+>    包装 `WebSocket.prototype.addEventListener` 与构造函数。
+> 2. **`add_script` 只在 new-document 时触发**：`Page.addScriptToEvaluateOnNewDocument` 仅在
+>    文档重新加载 / 整页跳转时注入，**不会**在 SPA 的 `history.pushState` / `replaceState` 导航时触发。
+>    一旦 SPA 在应用内进行客户端路由跳转（例如从 `/lobby` 切到 `/room/:id`），注入的 hook 会丢失，
+>    `window.__ws` 等全局标记会重新变为 `undefined`，后续新建的 WebSocket 实例完全不被观测。
+>
+> **推荐模式 / Recommended pattern：**
+>
+> - 用 `eval_js` **在每次 `navigate` / `reload` 之后**重新注入 hook（最稳妥），
+> - 或者组合使用：`add_script` 负责首次加载注入 + 每次 navigate 后再跑一次 `eval_js` 补装。
+>
+> 无论用哪种方式，hook 脚本都应同时包装构造函数 **与** `addEventListener`：
+>
+> ```js
+> window.__ws = [];
+> const OrigWS = window.WebSocket;
+> window.WebSocket = function(...args) { const s = new OrigWS(...args); window.__ws.push(s); return s; };
+> window.WebSocket.prototype = OrigWS.prototype;
+> ```
 
 ### 8.8 拖拽
 
