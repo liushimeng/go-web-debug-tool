@@ -36,7 +36,7 @@ Content-Type: application/json
 | `scroll_to` | `selector`, `block` (string, 可选: `"start"`/`"center"`/`"end"`/`"nearest"`, 默认 `"center"`) | 把元素滚动到视口可见，等价 `el.scrollIntoView` |
 | `key_press` | `key` (string, 例如 `"Enter"`, `"ArrowDown"`), `modifiers` (string[] 或 "ctrl,shift", 可选) | 按键，支持修饰键 (ctrl/shift/alt/meta) |
 | `press_sequence` | `keys` (string 空格分隔 / string[]) | 按顺序触发按键序列。支持 `"Control+A"`、`"Tab Tab Enter"`、`["Control+A","Delete"]` 等内联 modifier 写法 |
-| `input_text` | `selector`, `text`, `clear` (bool, 默认 `true`), `use_js` (`"auto"`/`"true"`/`"false"`, 或 bool, 默认 `"auto"`) | 在输入框输入文本，可选先清空。<br>`use_js` 控制赋值路径：`"auto"` 先走 `chromedp.SendKeys`；若因 ctx 超时（典型如 React/Vue 受控 input 的 stable-wait 死循环）失败，自动回落到原生 JS `value` setter + `input`/`change` 事件序列；`"true"` 强制走 JS；`"false"` 强制走 SendKeys 不回落。返回值会带 `"mode": "sendkeys"` 或 `"mode": "js"` 标识实际生效的路径。 |
+| `input_text` | `selector`, `text`, `clear` (bool, 默认 `true`), `use_js` (`"auto"`/`"true"`/`"false"`, 或 bool, 默认 `"true"`), `wait_ms` (int, 默认 0, 最大 10000) | 在输入框输入文本，可选先清空。<br>`use_js` 控制赋值路径：`"auto"` 先走 `chromedp.SendKeys`；若因 ctx 超时（典型如 React/Vue 受控 input 的 stable-wait 死循环）失败，自动回落到原生 JS `value` setter + `input`/`change` 事件序列；`"true"` 强制走 JS；`"false"` 强制走 SendKeys 不回落。返回值会带 `"mode": "sendkeys"` 或 `"mode": "js"` 标识实际生效的路径。`wait_ms` 在赋值前用 JS 轮询等待 selector 出现，**JS 路径还会递归穿透 ShadowRoot + 同源 iframe**（修复 BUG-INPUT-CAPTCHA-WAIT / Round 39 报告 T2：验证码输入框常被异步注入或嵌在 iframe 内）。最大 10s，超时只记日志不阻断，caller 可自行 retry。 |
 | `human_input` | `selector`, `text` | 模拟人类输入：逐字符输入，每字符间随机延迟 50-200ms，每 5-10 字符额外停顿 200-500ms，更难被反爬检测 |
 | `clear_input` | `selector` | 仅清空输入框，不输入 |
 | `upload_file` | `selector` (input[type=file]), `file_paths` (string[] 绝对路径) / `file_path` (string 旧版兼容) | 上传文件 |
@@ -49,7 +49,7 @@ Content-Type: application/json
 | `forward` | — | 前进一步 |
 | `reload` | `ignore_cache` (bool, 默认 `false`) | 重载页面 |
 | `wait` | `selector` (可选), `timeout_ms` (int, 默认 `page_timeout_seconds * 1000`), `state` (可选: `"visible"` / `"hidden"` / `"attached"`), `duration_ms` (可选, 无 `selector` 时) | 等待元素或超时；无 `selector` 时等 `duration_ms` 毫秒 |
-| `eval_js` | `expression` (string, 优先), `script` (string, 兼容旧版), `await_promise` (bool, 默认 `false`) | 在页面上下文执行 JS，返回结果序列化为 JSON。<br>1. `expression` 与 `script` 等价，支持以兼容旧调用。<br>2. `await_promise=true` 时使用 CDP `Runtime.evaluate` 的 `awaitPromise=true`，并按 `remoteObject.Type` 严格分支（string/number/boolean/object/...）。当使用 `script` 字段且 `await_promise=true` 时，自动包装为 `(async()=>{ ... })()` 以支持 top-level await。<br>3. 返回值结构与 CDP 协议对齐；原始 object 会 `json.Unmarshal(remoteObject.Value)` 还原为嵌套 map/array。 |
+| `eval_js` | `expression` (string, 优先), `expression_b64` (string, base64, 长表达式/含特殊字符时用), `script` (string, 兼容旧版), `script_b64` (string, base64, 兼容旧版的 b64 入口), `await_promise` (bool, 默认 `false`) | 在页面上下文执行 JS，返回结果序列化为 JSON。<br>1. 优先级：`expression` > `expression_b64` > `script` > `script_b64`，四种互斥，同时只会取一个。<br>2. `expression` 与 `script` 等价，支持以兼容旧调用；`expression_b64` / `script_b64` 是服务端 base64 解码后的等价路径，**长 payload / 含反斜杠/引号/换行/控制字符时强烈建议走 b64**，完全绕开 JSON body 转义歧义（修复 BUG-EVAL-JSON-ESCAPE / Round 39 报告 T1）。`b64` 字段同时支持标准 base64 和 `RawStdEncoding`（无 padding）。<br>3. `await_promise=true` 时使用 CDP `Runtime.evaluate` 的 `awaitPromise=true`，并按 `remoteObject.Type` 严格分支（string/number/boolean/object/...）。当使用 `script` / `script_b64` 字段且 `await_promise=true` 时，自动包装为 `(async()=>{ ... })()` 以支持 top-level await。<br>4. 返回值结构与 CDP 协议对齐；原始 object 会 `json.Unmarshal(remoteObject.Value)` 还原为嵌套 map/array。 |
 | `add_script` | `script` (string) | 通过 `Page.addScriptToEvaluateOnNewDocument` 在每个新文档创建前注入脚本（一次注入，对所有后续导航生效），返回 `{"script_id": "..."}`。常用于反检测场景：覆盖 `navigator.webdriver`、`navigator.languages`、`window.chrome.runtime` 等；与 `eval_js` 的区别是 `eval_js` 只对当前帧执行一次，`add_script` 跨导航持续生效。 |
 | `set_cookie` | `name`, `value`, `domain` (可选), `path` (可选), `expires` (可选, RFC3339) | 设置 Cookie |
 | `delete_cookie` | `name`, `domain` (可选, 留空则取当前 host) | 删除 Cookie |
@@ -218,6 +218,23 @@ Content-Type: application/json
   "data": { "result": { "type": "number", "value": 12 } }
 }
 ```
+
+长 payload / 含特殊字符(反斜杠/引号/换行)时,推荐用 `expression_b64`:
+
+```json
+{
+  "page_id": "p_8f2a3c91",
+  "action": "eval_js",
+  "params": {
+    "expression_b64": "Y29uc3Qgcz0iXFxcIiBcbiI7IHJldHVybiBzOw==",
+    "await_promise": false
+  }
+}
+```
+
+> `expression_b64` 解码后等价于 `const s="\\\" \n"; return s;`。完全绕开 JSON
+> body 转义对反斜杠/换行的歧义；客户端可先 `base64(JS)` 再发请求。
+> 同理 `script_b64` 走 script 字段语义，`await_promise=true` 时会被包成 `(async()=>{...})()`。
 
 ### 8.5 上传文件
 

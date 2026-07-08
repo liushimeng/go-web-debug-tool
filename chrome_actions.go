@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -423,6 +424,31 @@ func actInputText(e *PageEntry, p map[string]any) (any, error) {
 		}
 	}
 
+	// wait_ms:在执行赋值前,先等 selector 出现;主要用于动态加载的输入框
+	// (验证码 iframe、SPA 懒加载表单等)。Round 39 报告 T2:验证码输入框
+	// 经常是 SPA 异步注入,直接 querySelector 拿到 null → 2002。给 caller
+	// 一个"等到出现再赋值"的口子。默认 0(不等),最大 10s。
+	waitMS := 0
+	if v, ok := p["wait_ms"]; ok {
+		switch n := v.(type) {
+		case float64:
+			waitMS = int(n)
+		case int:
+			waitMS = n
+		case int64:
+			waitMS = int(n)
+		}
+	}
+	if waitMS < 0 {
+		waitMS = 0
+	}
+	if waitMS > 10000 {
+		waitMS = 10000
+	}
+	if waitMS > 0 {
+		waitForSelectorViaJS(e, sel, waitMS)
+	}
+
 	// use_js 字段：
 	//   "true"  (默认) 强制走 JS 路径，跳过 SendKeys。
 	//             BUG-T-001 (Round 39): 旧默认"auto"先 SendKeys 后回落到
@@ -527,9 +553,39 @@ func detectReactFramework(e *PageEntry) (bool, error) {
 // 'value').set.call(el, v)，不能直接 el.value=v。后者会被 React 的 prototype
 // getter 屏蔽（React 把 input value 改写为受控字段），从而 onChange 监听器
 // 拿不到通知。原生 setter 才是 React 唯一认的"用户输入"信号。
+//
+// Round 39 报告 T2 增强: 验证码/动态注入的输入框常被包在 Shadow DOM 或同源
+// iframe 内,顶层 document.querySelector 找不到 → 2002 action failed。
+// 增加 deepSearch 路径: 递归穿透 open ShadowRoot + 同源 iframe 的 contentDocument。
+// (跨源 iframe 仍需靠 caller 用 frame 切换或 wait,本路径不破跨源安全限制)
 func inputTextViaJS(e *PageEntry, sel, text string, clearField bool) (any, error) {
 	js := fmt.Sprintf(`(()=>{
-const el=document.querySelector(%q);
+function findDeep(root, sel){
+  try{
+    const el = root.querySelector(sel);
+    if(el) return el;
+    // Shadow DOM 递归
+    const all = root.querySelectorAll('*');
+    for(const n of all){
+      if(n.shadowRoot){
+        const r = findDeep(n.shadowRoot, sel);
+        if(r) return r;
+      }
+    }
+    // 同源 iframe 递归
+    const frames = root.querySelectorAll('iframe');
+    for(const f of frames){
+      try{
+        const doc = f.contentDocument;
+        if(!doc) continue;
+        const r = findDeep(doc, sel);
+        if(r) return r;
+      }catch(e){ /* 跨源 iframe 跳过 */ }
+    }
+  }catch(e){}
+  return null;
+}
+const el = findDeep(document, %q);
 if(!el)return {ok:false,reason:'not found'};
 const tag=el.tagName;
 const proto=tag==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
@@ -553,6 +609,42 @@ return {ok:true,value:el.value,tag:tag.toLowerCase()};
 		return nil, fmt.Errorf("%w: %s", ErrActionFailed, reason)
 	}
 	return map[string]any{"selector": sel, "text": text, "clear": clearField, "mode": "js", "applied_value": out["value"]}, nil
+}
+
+// waitForSelectorViaJS 在 actInputText 真正赋值前,先用 polling 等 selector 出现。
+//
+// 历史 BUG-INPUT-CAPTCHA-WAIT (Round 39 报告 T2): 验证码输入框 / SPA 懒加载表单
+// 经常是异步注入的,直接 querySelector 拿到 null。给 caller 一个 wait_ms 旋钮,
+// 在 JS 端用 setTimeout 轮询,首次出现即返回(<=waitMS)。匹配 inputTextViaJS
+// 的 deepSearch 语义(穿透 ShadowRoot + 同源 iframe),不要让 caller 再写
+// 重复的 wait_for 脚本。失败时(超时)只记日志,不阻断后续 input_text 流程
+// (caller 通常自己已经知道要 retry)。
+func waitForSelectorViaJS(e *PageEntry, sel string, waitMS int) {
+	js := fmt.Sprintf(`(()=>new Promise((resolve)=>{
+function find(root,s){
+  try{
+    const el=root.querySelector(s);
+    if(el)return el;
+    const all=root.querySelectorAll('*');
+    for(const n of all){
+      if(n.shadowRoot){const r=find(n.shadowRoot,s);if(r)return r;}
+    }
+    const fs=root.querySelectorAll('iframe');
+    for(const f of fs){
+      try{const d=f.contentDocument;if(!d)continue;const r=find(d,s);if(r)return r;}catch(e){}
+    }
+  }catch(e){}
+  return null;
+}
+const deadline=Date.now()+%d;
+(function poll(){
+  if(find(document,%q))return resolve(true);
+  if(Date.now()>=deadline)return resolve(false);
+  setTimeout(poll,80);
+})();
+}))()`, waitMS, sel)
+	var out bool
+	_ = runCDP(e.Ctx, chromedp.Evaluate(js, &out))
 }
 
 func actUploadFile(e *PageEntry, p map[string]any) (any, error) {
@@ -835,13 +927,14 @@ func actWait(e *PageEntry, p map[string]any) (any, error) {
 //     script 字段时，自动包装为 `(async()=>{ ... })()` 以支持 top-level await
 //     （修复 Round 14 报告 BUG-EVAL-TOP-LEVEL-AWAIT）。
 //   - await_promise=false 时直接走 chromedp.Evaluate 的反射路径，保持历史行为。
+//   - 长表达式/包含特殊字符(\/\"\n/控制字符)时，强烈建议使用 params.expression_b64 /
+//     params.script_b64：服务端会先 base64 解码得到原始 JS 再执行。完全绕过 JSON body
+//     转义对反斜杠/引号/换行的歧义。优先级：expression > expression_b64 > script > script_b64。
+//     （修复 Round 39+ 报告 BUG-EVAL-JSON-ESCAPE / T1）
 func actEvalJS(e *PageEntry, p map[string]any) (any, error) {
-	expression, err := pStrReq(p, "expression")
+	expression, usedScript, err := resolveEvalJSExpression(p)
 	if err != nil {
-		expression, err = pStrReq(p, "script")
-		if err != nil {
-			return nil, err
-		}
+		return nil, err
 	}
 	awaitPromise := false
 	if v, ok := p["await_promise"]; ok {
@@ -860,7 +953,6 @@ func actEvalJS(e *PageEntry, p map[string]any) (any, error) {
 
 	// await_promise=true：走 CDP Runtime.evaluate 自行处理 RemoteObject。
 	// script 字段若包含 top-level await，必须包成 async IIFE。
-	_, usedScript := p["script"]
 	if usedScript {
 		expression = "(async()=>{\n" + expression + "\n})()"
 	}
@@ -894,6 +986,66 @@ func actEvalJS(e *PageEntry, p map[string]any) (any, error) {
 // 对 string 类型的 Promise resolve 值错误地走 default 分支，把 Value 的 JSON
 // 字符串（如 "\"hello\""）当作空对象处理 → 始终返回 {}。修复：显式按 Type
 // 分支，string/number/boolean 直接返回原始值；object 走 Value 反序列化。
+//
+// resolveEvalJSExpression 从 params 中按优先级取出 JS 源文本：
+//   1) expression         (string,明文)  — 旧路径
+//   2) expression_b64     (string,base64) — 新路径,适合长表达式/含特殊字符
+//   3) script             (string,明文)  — 兼容旧调用
+//   4) script_b64         (string,base64) — 同 (2),但走 script 字段语义
+// 历史 BUG-EVAL-JSON-ESCAPE (Round 39 报告 T1): 长 eval_js payload 包含
+// 反斜杠/引号/换行/控制字符时,客户端手动构造 JSON body 容易因转义失误触发
+// 1000 invalid JSON body;改用 base64 即可彻底回避。返回 (expression, usedScript)，
+// usedScript=true 表示调用方传入的是 script / script_b64,用于 await_promise
+// 自动包装 async IIFE 的判定。
+func resolveEvalJSExpression(p map[string]any) (string, bool, error) {
+	if v, ok := p["expression"]; ok {
+		s, ok := v.(string)
+		if !ok {
+			return "", false, fmt.Errorf("%w: params.expression must be string", ErrInvalidParam)
+		}
+		return s, false, nil
+	}
+	if v, ok := p["expression_b64"]; ok {
+		s, ok := v.(string)
+		if !ok {
+			return "", false, fmt.Errorf("%w: params.expression_b64 must be string", ErrInvalidParam)
+		}
+		raw, err := base64.StdEncoding.DecodeString(s)
+		if err != nil {
+			// 兼容 URL-safe / 缺 padding
+			raw, err2 := base64.RawStdEncoding.DecodeString(s)
+			if err2 != nil {
+				return "", false, fmt.Errorf("%w: expression_b64 base64 decode failed: %v", ErrInvalidParam, err)
+			}
+			return string(raw), false, nil
+		}
+		return string(raw), false, nil
+	}
+	if v, ok := p["script"]; ok {
+		s, ok := v.(string)
+		if !ok {
+			return "", false, fmt.Errorf("%w: params.script must be string", ErrInvalidParam)
+		}
+		return s, true, nil
+	}
+	if v, ok := p["script_b64"]; ok {
+		s, ok := v.(string)
+		if !ok {
+			return "", false, fmt.Errorf("%w: params.script_b64 must be string", ErrInvalidParam)
+		}
+		raw, err := base64.StdEncoding.DecodeString(s)
+		if err != nil {
+			raw, err2 := base64.RawStdEncoding.DecodeString(s)
+			if err2 != nil {
+				return "", false, fmt.Errorf("%w: script_b64 base64 decode failed: %v", ErrInvalidParam, err)
+			}
+			return string(raw), true, nil
+		}
+		return string(raw), true, nil
+	}
+	return "", false, fmt.Errorf("%w: params.expression (or expression_b64 / script / script_b64) is required", ErrInvalidParam)
+}
+
 func convertRemoteObject(ro *runtime.RemoteObject) any {
 	if ro == nil {
 		return nil

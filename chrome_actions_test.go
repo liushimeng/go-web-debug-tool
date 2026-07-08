@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/chromedp/cdproto/runtime"
@@ -321,5 +323,112 @@ func TestDispatchActionHeartbeatRegistered(t *testing.T) {
 	}
 	if errors.Is(err, ErrInvalidParam) {
 		t.Fatalf("heartbeat should NOT trip ErrInvalidParam; got %v", err)
+	}
+}
+
+// TestResolveEvalJSExpressionPriority 验证 eval_js 参数解析的优先级：
+// expression > expression_b64 > script > script_b64。
+// 历史 BUG-EVAL-JSON-ESCAPE (Round 39 报告 T1): 长表达式/含特殊字符时,
+// 客户端 base64 编码走 expression_b64 可彻底绕开 JSON body 转义歧义。
+func TestResolveEvalJSExpressionPriority(t *testing.T) {
+	cases := []struct {
+		name        string
+		params      map[string]any
+		wantExpr    string
+		wantScript  bool
+		wantErr     bool
+	}{
+		{
+			name:     "expression 明文优先",
+			params:   map[string]any{"expression": "1+1"},
+			wantExpr: "1+1",
+		},
+		{
+			name:     "expression_b64 解码",
+			params:   map[string]any{"expression_b64": base64.StdEncoding.EncodeToString([]byte("return 2+3;"))},
+			wantExpr: "return 2+3;",
+		},
+		{
+			name:    "expression 优先于 expression_b64",
+			params:  map[string]any{"expression": "win", "expression_b64": base64.StdEncoding.EncodeToString([]byte("lose"))},
+			wantExpr: "win",
+		},
+		{
+			name:    "expression_b64 优先于 script",
+			params:  map[string]any{"expression_b64": base64.StdEncoding.EncodeToString([]byte("a")), "script": "b"},
+			wantExpr: "a",
+		},
+		{
+			name:    "script 兼容旧调用",
+			params:  map[string]any{"script": "var x=1;"},
+			wantExpr: "var x=1;",
+			wantScript: true,
+		},
+		{
+			name:    "script_b64 兼容旧调用 (base64)",
+			params:  map[string]any{"script_b64": base64.StdEncoding.EncodeToString([]byte("var y=2;"))},
+			wantExpr: "var y=2;",
+			wantScript: true,
+		},
+		{
+			name:    "完全缺失",
+			params:  map[string]any{},
+			wantErr: true,
+		},
+		{
+			name:    "expression_b64 非法 base64",
+			params:  map[string]any{"expression_b64": "###not-base64###"},
+			wantErr: true,
+		},
+		{
+			name:    "含特殊字符的 JS 经 b64 还原",
+			params:  map[string]any{"expression_b64": base64.StdEncoding.EncodeToString([]byte("a=\"he\\\"llo\\nworld\";a"))},
+			wantExpr: "a=\"he\\\"llo\\nworld\";a",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, usedScript, err := resolveEvalJSExpression(tc.params)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil (expr=%q)", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.wantExpr {
+				t.Errorf("expr mismatch: want %q got %q", tc.wantExpr, got)
+			}
+			if usedScript != tc.wantScript {
+				t.Errorf("usedScript mismatch: want %v got %v", tc.wantScript, usedScript)
+			}
+		})
+	}
+}
+
+// TestResolveEvalJSExpressionTypeGuard 验证非 string 入参立即被拒绝。
+// 避免反射 panic 走到 chromedp.Evaluate。
+func TestResolveEvalJSExpressionTypeGuard(t *testing.T) {
+	for _, key := range []string{"expression", "expression_b64", "script", "script_b64"} {
+		_, _, err := resolveEvalJSExpression(map[string]any{key: 123})
+		if !errors.Is(err, ErrInvalidParam) {
+			t.Errorf("%s with int should return ErrInvalidParam, got %v", key, err)
+		}
+	}
+}
+
+// TestDispatchActionEvalJSRequiresExpression ensures missing payload trips
+// ErrInvalidParam. This guards the contract that BUG-EVAL-JSON-ESCAPE fix
+// didn't accidentally swallow empty body case.
+func TestDispatchActionEvalJSRequiresExpression(t *testing.T) {
+	entry := &PageEntry{}
+	_, err := DispatchAction(entry, "eval_js", map[string]any{})
+	if !errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("expected ErrInvalidParam for empty eval_js params, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "expression") {
+		t.Errorf("error message should mention 'expression', got %q", err.Error())
 	}
 }
