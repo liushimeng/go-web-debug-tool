@@ -916,21 +916,26 @@ func actWait(e *PageEntry, p map[string]any) (any, error) {
 //
 // 设计要点（与历史 BUG 对齐）：
 //   - 同时支持 params.expression（优先）和 params.script（兼容旧调用）。
-//   - params.await_promise=true 时使用 CDP Runtime.evaluate 的 awaitPromise=true，
-//     直接等待 Promise resolve；返回结果严格按 remoteObject.Type 分支处理：
+//   - 所有路径统一走 CDP Runtime.evaluate + WithReturnByValue(true)，返回结果
+//     严格按 remoteObject.Type 分支处理（convertRemoteObject）：
 //       * string → 返回 Value 字符串（不再误序列化为 {}，修复 Round 1-14 报告 BUG-EVAL-PROMISE）
 //       * number/boolean → 转为 float64/bool
 //       * undefined → nil
 //       * object 且 subtype=="null" → nil
 //       * 其它 object → json.Unmarshal(remoteObject.Value) 还原为 Go 类型
-//   - params.script 是按"多语句脚本"语义接收的；当 await_promise=true 且用了
-//     script 字段时，自动包装为 `(async()=>{ ... })()` 以支持 top-level await
-//     （修复 Round 14 报告 BUG-EVAL-TOP-LEVEL-AWAIT）。
-//   - await_promise=false 时直接走 chromedp.Evaluate 的反射路径，保持历史行为。
+//   - params.await_promise=true 时额外启用 awaitPromise=true 等待 Promise resolve。
+//   - params.script 是按"多语句脚本"语义接收的；当 usedScript 时，自动包装为
+//     `(async()=>{ ... })()` 以支持 top-level await（修复 Round 14 报告 BUG-EVAL-TOP-LEVEL-AWAIT）。
 //   - 长表达式/包含特殊字符(\/\"\n/控制字符)时，强烈建议使用 params.expression_b64 /
 //     params.script_b64：服务端会先 base64 解码得到原始 JS 再执行。完全绕过 JSON body
 //     转义对反斜杠/引号/换行的歧义。优先级：expression > expression_b64 > script > script_b64。
 //     （修复 Round 39+ 报告 BUG-EVAL-JSON-ESCAPE / T1）
+//
+// BUG-R82-P1-NEW (2026-07-10 报告): 此前 await_promise=false 路径走 chromedp.Evaluate
+// 反射，对 string / number / boolean 原始值会错误序列化为 {}（chromedp 反射把
+// RemoteObject.Value 当对象反序列化，原始类型走 default 分支丢信息）。修复：统一走
+// CDP Runtime.evaluate + WithReturnByValue(true) + convertRemoteObject，按 Type 分支
+// 正确还原。
 func actEvalJS(e *PageEntry, p map[string]any) (any, error) {
 	expression, usedScript, err := resolveEvalJSExpression(p)
 	if err != nil {
@@ -943,25 +948,23 @@ func actEvalJS(e *PageEntry, p map[string]any) (any, error) {
 		}
 	}
 
-	if !awaitPromise {
-		var result any
-		if err := runCDP(e.Ctx, chromedp.Evaluate(expression, &result)); err != nil {
-			return nil, wrapAction(err)
-		}
-		return result, nil
-	}
-
-	// await_promise=true：走 CDP Runtime.evaluate 自行处理 RemoteObject。
 	// script 字段若包含 top-level await，必须包成 async IIFE。
 	if usedScript {
 		expression = "(async()=>{\n" + expression + "\n})()"
 	}
 
+	// 统一走 CDP Runtime.evaluate + WithReturnByValue(true)，由 convertRemoteObject
+	// 按 RemoteObject.Type 分支正确还原 string/number/boolean/object，避免 chromedp.Evaluate
+	// 反射路径对原始类型错误序列化为 {}。
+	expArg := runtime.Evaluate(expression).WithReturnByValue(true)
+	if awaitPromise {
+		expArg = expArg.WithAwaitPromise(true)
+	}
+
 	var (
-		remote   *runtime.RemoteObject
-		exc      *runtime.ExceptionDetails
-		evalErr  error
-		expArg   = runtime.Evaluate(expression).WithAwaitPromise(true).WithReturnByValue(true)
+		remote  *runtime.RemoteObject
+		exc     *runtime.ExceptionDetails
+		evalErr error
 	)
 	evalErr = runCDP(e.Ctx, chromedp.ActionFunc(func(ctx context.Context) error {
 		var inner error
