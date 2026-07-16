@@ -31,7 +31,7 @@ Content-Type: application/json
 | `console` | `level` (string[] 或逗号串, 可选: `"log"/"info"/"warn"/"error"/"debug"/...`), `limit` (int, 默认 100, 上限 500), `since` (RFC3339, 可选), `contains` (string, 可选) | 控制台日志数组 |
 | `network` | `method` (string[] 或逗号串, 可选, 大小写不敏感), `status_min`/`status_max` (int, 可选), `url_contains` (string, 可选), `limit` (默认 100, 上限 500), `since` (RFC3339, 可选) | 网络请求/响应数组（仅响应事件） |
 | `elements` | `selector` (string, 必填), `attrs` (string[], 可选), `nth` (int, 可选, 默认 0), `include_text`/`include_outer_html`/`include_rect` (bool, 可选, 默认 true) | 匹配元素的属性 / 文本 / 边界框 / outerHTML |
-| `dom` | `selector` (可选, 默认 `html`), `max_depth` (int, 默认 -1=无限) | 子树 outerHTML 与简化 JSON tree |
+| `dom` | `selector` (可选, 默认 `html`), `max_depth` (int, 默认 `3`;`-1`=无限;其他负值回退默认) | 子树 outerHTML 与简化 JSON tree |
 | `localstorage` | `keys` (string[] 可选), `prefix` (string 可选), `contains` (string 可选) | `{ key: value }` |
 | `sessionstorage` | `keys` (string[] 可选), `prefix` (string 可选), `contains` (string 可选) | `{ key: value }` |
 | `cookies` | `name` (string, 可选), `domain` (string, 可选) | Cookie 数组 (含 same_site) |

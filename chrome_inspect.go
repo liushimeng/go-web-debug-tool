@@ -155,9 +155,19 @@ func boolJS(cond bool, snippet string) string {
 }
 
 func inspectDOM(e *PageEntry, p map[string]any) (any, error) {
-	depth := int64(-1)
-	if v, ok := pNum(p, "max_depth"); ok && v >= 0 {
-		depth = int64(v)
+	// 默认 max_depth=3:R129 报告指出大页面 max_depth=5 偶发 context deadline
+	// 超时;max_depth=3 稳定。调用方需要完整树时可显式传 -1(无限)或更大值。
+	const defaultMaxDepth = int64(3)
+	depth := defaultMaxDepth
+	if v, ok := pNum(p, "max_depth"); ok {
+		// -1 表示无限(保留旧行为);其他负值回退到默认
+		if v >= 0 {
+			depth = int64(v)
+		} else if v != -1 {
+			depth = defaultMaxDepth
+		} else {
+			depth = -1
+		}
 	}
 	sel := "html"
 	if s, ok := pStr(p, "selector"); ok && s != "" {
@@ -173,8 +183,18 @@ func inspectDOM(e *PageEntry, p map[string]any) (any, error) {
 		return map[string]any{"selector": sel, "outer_html": html}, nil
 	}
 
+	// 长 DOM 树可能触发 page_timeout;给 max_depth>0 路径加一层独立超时保护
+	// (默认 20s,与 actWait 默认保持一致;调用方页面级 page_timeout_seconds
+	// 仍为更外层兜底)。R129 报告指出无限深度在大型 SPA 上会 context deadline。
+	cdpCtx := e.Ctx
+	if depth > 0 {
+		var cancel context.CancelFunc
+		cdpCtx, cancel = context.WithTimeout(e.Ctx, 20*time.Second)
+		defer cancel()
+	}
+
 	var root *cdp.Node
-	err := runCDP(e.Ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+	err := runCDP(cdpCtx, chromedp.ActionFunc(func(ctx context.Context) error {
 		n, err := dom.GetDocument().WithDepth(depth).Do(ctx)
 		if err != nil {
 			return err

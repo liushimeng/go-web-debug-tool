@@ -866,7 +866,16 @@ func actNavigate(e *PageEntry, p map[string]any) (any, error) {
 		return nil, err
 	}
 	e.LastURL = url
-	if err := runCDP(e.Ctx, chromedp.Navigate(url)); err != nil {
+	// R129 报告:navigate 到长 URL / 首次加载 React 路由时偶发
+	// context deadline exceeded。可选 wait_ms 给调用方一个显式等待入口;
+	// 默认仍走 e.Ctx(由 page_timeout_seconds 控制)。
+	cdpCtx := e.Ctx
+	if v, ok := pNum(p, "wait_ms"); ok && v > 0 {
+		var cancel context.CancelFunc
+		cdpCtx, cancel = context.WithTimeout(e.Ctx, time.Duration(v)*time.Millisecond)
+		defer cancel()
+	}
+	if err := runCDP(cdpCtx, chromedp.Navigate(url)); err != nil {
 		return nil, wrapAction(err)
 	}
 	return map[string]any{"url": url}, nil
