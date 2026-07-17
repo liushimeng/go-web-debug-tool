@@ -801,7 +801,7 @@ func actDrag(e *PageEntry, p map[string]any) (any, error) {
 	if dropEffect == "" {
 		dropEffect = "move"
 	}
-	var dataPairs [][]string
+	dataPairs := make([][]string, 0)
 	if raw, ok := p["data"]; ok && raw != nil {
 		if m, ok := raw.(map[string]any); ok {
 			for k, v := range m {
@@ -809,7 +809,10 @@ func actDrag(e *PageEntry, p map[string]any) (any, error) {
 			}
 		}
 	}
-	payload, _ := json.Marshal(dataPairs)
+	payload := []byte("[]")
+	if len(dataPairs) > 0 {
+		payload, _ = json.Marshal(dataPairs)
+	}
 	js := fmt.Sprintf(`(()=>{const a=document.querySelector(%q);const b=document.querySelector(%q);if(!a||!b)return {ok:false,reason:'selector not found'};
 const dt=new DataTransfer();const payload=%s;for(const p of payload){try{dt.setData(p[0],p[1]);}catch(e){}};
 const fire=(el,type,opts)=>{const r=el.getBoundingClientRect();const cx=r.left+r.width/2;const cy=r.top+r.height/2;const ev=new DragEvent(type,{bubbles:true,cancelable:true,clientX:cx,clientY:cy,dataTransfer:dt});el.dispatchEvent(ev);};
