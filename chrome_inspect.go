@@ -54,8 +54,30 @@ func DispatchInspect(e *PageEntry, info string, params map[string]any) (any, err
 		return inspectFrameTree(e)
 	case "viewport":
 		return inspectViewport(e)
+	case "url":
+		return inspectURL(e)
+	case "title":
+		return inspectTitle(e)
 	}
 	return nil, fmt.Errorf("%w: unknown info kind %q", ErrInvalidParam, info)
+}
+
+// inspectURL 只返回当前页面 URL（轻量便捷接口）。
+func inspectURL(e *PageEntry) (any, error) {
+	var url string
+	if err := runCDP(e.Ctx, chromedp.Location(&url)); err != nil {
+		return nil, wrapAction(err)
+	}
+	return map[string]any{"url": url}, nil
+}
+
+// inspectTitle 只返回当前页面 title（轻量便捷接口）。
+func inspectTitle(e *PageEntry) (any, error) {
+	var title string
+	if err := runCDP(e.Ctx, chromedp.Title(&title)); err != nil {
+		return nil, wrapAction(err)
+	}
+	return map[string]any{"title": title}, nil
 }
 
 // inspectElements 现在除了 outerHTML 之外，还能返回属性列表、可见文本、边界框。

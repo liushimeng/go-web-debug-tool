@@ -42,6 +42,8 @@ Content-Type: application/json
 | `page_meta` | — | `{ page_id, url, title, ready_state, viewport, user_agent, languages, created_at }` |
 | `viewport` | — | `{ width, height, devicePixelRatio, scrollX, scrollY, scrollWidth, scrollHeight }` |
 | `frame_tree` | — | 当前 page 的 frame 树（含子 iframe） |
+| `url` | — | `{ url }` 当前页面 URL（轻量便捷接口，等价于 `page_meta` 中的 url 字段） |
+| `title` | — | `{ title }` 当前页面 title（轻量便捷接口，等价于 `page_meta` 中的 title 字段） |
 
 ### 4.1 `performance` — Performance Trace
 
@@ -312,4 +314,46 @@ Content-Type: application/json
 
 ```json
 { "page_id": "p_8f2a3c91", "info": "frame_tree" }
+```
+
+### 8.10 仅查询 URL（轻量便捷接口）
+
+请求：
+
+```json
+{ "page_id": "p_8f2a3c91", "info": "url" }
+```
+
+响应：
+
+```json
+{
+  "code": 0,
+  "message": "ok",
+  "data": {
+    "info": "url",
+    "data": { "url": "https://example.com/werewolf/room/eacfa1a1" }
+  }
+}
+```
+
+### 8.11 仅查询标题（轻量便捷接口）
+
+请求：
+
+```json
+{ "page_id": "p_8f2a3c91", "info": "title" }
+```
+
+响应：
+
+```json
+{
+  "code": 0,
+  "message": "ok",
+  "data": {
+    "info": "title",
+    "data": { "title": "狼人杀 - 房间 eacfa1a1" }
+  }
+}
 ```
