@@ -267,6 +267,12 @@ JS 调用 `window.close()`、标签页崩溃等情况），关闭时自动清理
 如需进一步定制（例如覆写 `navigator.languages` / `navigator.plugins`），使用 `action=add_script`
 跨导航注入自定义脚本。
 
+> 除 anti-detect shim 外，服务端还对**所有页面**常驻注入一段 WebSocket 观察 hook
+> （包装 `window.WebSocket`，把连接登记到 `window.__gwdt_ws`）。通过
+> `LookChromePageInfo info=page_meta` 的 `ws_state` 字段即可读取页面内所有 WebSocket
+> 连接的 url / readyState / 时间戳。详见
+> [`MCP_LookChromePageInfo_Def.md`](./MCP_LookChromePageInfo_Def.md) 4.3 节。
+
 > 启动时会进行校验：端口范围、`log_level` 取值、`max_pages >= 1`；任何不合法都会被回退为默认值并写回磁盘。
 > **JSON 语法错误**则视为致命错误：进程拒绝启动，不覆盖文件，等待人工修复。
 

@@ -39,7 +39,7 @@ Content-Type: application/json
 | `lighthouse` | `categories` (string[], 默认全部), `form_factor` (`"mobile"`/`"desktop"`, 默认 `"desktop"`) | 见下 4.2 |
 | `screenshot` | `full_page` (bool, 默认 `true`), `selector` (string, 可选, 节点截图), `format` (`"png"`/`"jpeg"`, 默认 `"png"`), `quality` (int 1-100, 仅 jpeg) | `{ image_base64, format, byte_size, full_page, selector }` |
 | `metrics` | — | 浏览器即时指标 (`navigation`, `paint`) |
-| `page_meta` | — | `{ page_id, url, title, ready_state, viewport, user_agent, languages, created_at }` |
+| `page_meta` | — | `{ page_id, url, title, ready_state, viewport, user_agent, languages, created_at, ws_state }`（`ws_state` 见 4.3） |
 | `viewport` | — | `{ width, height, devicePixelRatio, scrollX, scrollY, scrollWidth, scrollHeight }` |
 | `frame_tree` | — | 当前 page 的 frame 树（含子 iframe） |
 | `url` | — | `{ url }` 当前页面 URL（轻量便捷接口，等价于 `page_meta` 中的 url 字段） |
@@ -74,6 +74,37 @@ Content-Type: application/json
   }
 }
 ```
+
+### 4.3 `page_meta.ws_state` — 页面 WebSocket 连接注册表
+
+浏览器**没有**全局 WebSocket 注册表，因此服务端在页面创建时通过
+`Page.addScriptToEvaluateOnNewDocument` 常驻注入一段 hook（`wsHookScript`，与 anti_detect
+无关、对所有页面生效）：在每个新文档创建前包装 `window.WebSocket`，把每次构造的连接登记到
+`window.__gwdt_ws`，并在 `open/close/error` 事件时刷新状态。`page_meta` 现场通过
+`Runtime.evaluate` 读取该数组并作为 `ws_state` 字段返回。
+
+每个条目结构：
+
+```json
+{
+  "url": "wss://127.0.0.1:39002/ws?token=...",
+  "protocol": "",
+  "ready_state": 1,
+  "ready_state_name": "OPEN",
+  "created_at": "2026-07-23T10:00:00.000Z",
+  "updated_at": "2026-07-23T10:00:01.000Z"
+}
+```
+
+- `ready_state`：原生 0-3（`CONNECTING/OPEN/CLOSING/CLOSED`），`ready_state_name` 为对应字符串。
+- `protocol`：构造时传入的子协议（如有）。
+- 注册表封顶 **20 条**，超出后丢弃最旧条目。
+- **优雅降级**：页面在 hook 部署之前打开、或 Agent 接管的外部 tab（未注入 hook）时，
+  `ws_state` 返回**空数组**而非报错。
+- 旧页面补装：hook 幂等（`window.__gwdt_ws_hooked` 守卫），Agent 可通过
+  `action=add_script` 重新注入服务端提供的 `WSHookScript()` 原文，对后续导航生效
+  （SPA 内当前文档不会自动补装，需触发一次导航）。
+- **注意**：hook 按文档隔离，SPA 路由切换（无整页导航）期间数组持续累积；整页刷新后数组清零。
 
 ## 5. Response Body 数据结构
 
@@ -262,7 +293,17 @@ Content-Type: application/json
       "viewport": { "width": 1280, "height": 800, "devicePixelRatio": 2, "scrollX": 0, "scrollY": 0 },
       "user_agent": "Mozilla/5.0 ...",
       "languages": ["zh-CN", "zh", "en"],
-      "created_at": "2026-06-24T09:14:55Z"
+      "created_at": "2026-06-24T09:14:55Z",
+      "ws_state": [
+        {
+          "url": "wss://127.0.0.1:39002/ws?token=eyJhbGciOi...",
+          "protocol": "",
+          "ready_state": 1,
+          "ready_state_name": "OPEN",
+          "created_at": "2026-07-23T10:00:00.000Z",
+          "updated_at": "2026-07-23T10:00:01.000Z"
+        }
+      ]
     }
   }
 }

@@ -430,6 +430,10 @@ func inspectMetrics(e *PageEntry) (any, error) {
 	return out, nil
 }
 
+// wsStateSnapshotJS 读取 wsHookScript 维护的 window.__gwdt_ws 注册表。
+// hook 未安装(页面在 hook 部署前打开/外部接管)时返回空数组,不报错。
+const wsStateSnapshotJS = `(()=>{const l=window.__gwdt_ws;return Array.isArray(l)?l:[];})()`
+
 func inspectPageMeta(e *PageEntry) (any, error) {
 	var title, url string
 	var viewport map[string]any
@@ -458,7 +462,24 @@ func inspectPageMeta(e *PageEntry) (any, error) {
 		"user_agent": ua,
 		"languages":  langs,
 		"created_at": e.CreatedAt.Format(time.RFC3339),
+		"ws_state":   inspectWSState(e),
 	}, nil
+}
+
+// inspectWSState 通过 Runtime.evaluate 读取页面内的 WebSocket 注册表
+// (window.__gwdt_ws,由 page_manager 常驻注入的 wsHookScript 维护)。
+// Best-effort: 页面尚未加载 hook(老页面/外部接管的 tab)时返回空数组,不报错。
+func inspectWSState(e *PageEntry) []any {
+	var out []any
+	ctx, cancel := context.WithTimeout(e.Ctx, 3*time.Second)
+	defer cancel()
+	if err := chromedp.Run(ctx, chromedp.Evaluate(wsStateSnapshotJS, &out)); err != nil {
+		return []any{}
+	}
+	if out == nil {
+		return []any{}
+	}
+	return out
 }
 
 // inspectViewport 只返回视口信息，便捷接口

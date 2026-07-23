@@ -96,6 +96,59 @@ const antiDetectChromeRuntimeScript = `
 })();
 `
 
+// wsHookScript 注入到每一个新文档(对所有页面常驻,与反检测 shim 同级),通过包装
+// window.WebSocket 在 window.__gwdt_ws 上维护一份 WebSocket 注册表,供
+// /LookChromePageInfo info=page_meta 读取(ws_state 字段)。浏览器本身没有
+// 全局 WebSocket 注册表,这是目前最轻量的观察手段。
+//
+// 每个条目: {url, protocol, ready_state, ready_state_name, created_at, updated_at}
+//   - ready_state: 原生 0-3 (CONNECTING/OPEN/CLOSING/CLOSED)
+//   - updated_at: 最近一次 open/close/error 事件时间 (RFC3339-ish)
+// 条数封顶 20,超出后丢弃最旧条目,避免长会话页面内存膨胀。
+// 幂等守卫: 重复注入(SPA 内 add_script 补装)不会二次包装。
+const wsHookScript = `(function(){
+  try {
+    if (window.__gwdt_ws_hooked) return;
+    window.__gwdt_ws_hooked = true;
+    if (typeof window.WebSocket !== 'function') { window.__gwdt_ws = []; return; }
+    if (!Array.isArray(window.__gwdt_ws)) window.__gwdt_ws = [];
+    var list = window.__gwdt_ws;
+    var MAX = 20;
+    var NAMES = ['CONNECTING','OPEN','CLOSING','CLOSED'];
+    var Orig = window.WebSocket;
+    var Wrapped = function(url, protocols){
+      var ws = protocols === undefined ? new Orig(url) : new Orig(url, protocols);
+      var rec = {
+        url: String(url),
+        protocol: (typeof protocols === 'string') ? protocols : '',
+        ready_state: 0,
+        ready_state_name: 'CONNECTING',
+        created_at: new Date().toISOString(),
+        updated_at: null
+      };
+      list.push(rec);
+      if (list.length > MAX) list.splice(0, list.length - MAX);
+      var bump = function(){
+        try {
+          rec.ready_state = ws.readyState;
+          rec.ready_state_name = NAMES[ws.readyState] || String(ws.readyState);
+          rec.updated_at = new Date().toISOString();
+          if (!rec.protocol && ws.protocol) rec.protocol = ws.protocol;
+        } catch (e) {}
+      };
+      ['open','close','error'].forEach(function(ev){ ws.addEventListener(ev, bump); });
+      return ws;
+    };
+    Wrapped.prototype = Orig.prototype;
+    Wrapped.CONNECTING = Orig.CONNECTING;
+    Wrapped.OPEN = Orig.OPEN;
+    Wrapped.CLOSING = Orig.CLOSING;
+    Wrapped.CLOSED = Orig.CLOSED;
+    try { Object.defineProperty(Wrapped, 'name', {value: 'WebSocket'}); } catch (e) {}
+    window.WebSocket = Wrapped;
+  } catch (e) {}
+})();`
+
 // antiDetectMediaDevicesScript 模拟媒体设备列表，避免被检测为无设备环境。
 const antiDetectMediaDevicesScript = `
 (function() {
@@ -1084,6 +1137,14 @@ func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Cont
 			return nil
 		}))
 	}
+
+	// WebSocket 观察 hook: 常驻注入(与 anti_detect 无关),在每个新文档创建前
+	// 包装 window.WebSocket,把连接登记到 window.__gwdt_ws 供 page_meta 读取。
+	// Best-effort: 注入失败仅意味着 ws_state 为空数组。
+	_ = chromedp.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		_, err := page.AddScriptToEvaluateOnNewDocument(wsHookScript).Do(ctx)
+		return err
+	}))
 
 	// UserAgent 覆盖
 	if opts.UserAgent != "" {

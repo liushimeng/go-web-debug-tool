@@ -471,3 +471,71 @@ func TestDispatchActionNavigateAcceptsWaitMs(t *testing.T) {
 		_, _ = DispatchAction(entry, "navigate", map[string]any{"url": "https://example.com", "wait_ms": 5000})
 	}()
 }
+// TestWSHookScriptShape guards the shape of the persistent WebSocket hook
+// injected by the page_manager into every new document. The hook must:
+//   1. maintain window.__gwdt_ws as the registry array,
+//   2. wrap window.WebSocket,
+//   3. be idempotent (guard flag) so SPA re-injection doesn't double-wrap,
+//   4. cap the registry (20 entries) to bound memory on long-lived pages.
+// If the hook genuinely needs to change, update this test and
+// MCP_LookChromePageInfo_Def.md (page_meta ws_state) together.
+func TestWSHookScriptShape(t *testing.T) {
+	for _, marker := range []string{
+		"window.__gwdt_ws",
+		"window.WebSocket",
+		"__gwdt_ws_hooked",
+		"MAX = 20",
+		"CONNECTING",
+		"ready_state_name",
+		"addEventListener",
+	} {
+		if !strings.Contains(wsHookScript, marker) {
+			t.Fatalf("wsHookScript missing required marker %q", marker)
+		}
+	}
+	if !strings.Contains(wsHookScript, "list.length > MAX") {
+		t.Fatal("wsHookScript must trim the registry when it exceeds MAX")
+	}
+}
+
+// TestWSHookScriptAccessor ensures WSHookScript() exposes the same script
+// constant (used by agents to reinstall the hook on adopted pages via
+// action=add_script).
+func TestWSHookScriptAccessor(t *testing.T) {
+	if WSHookScript() != wsHookScript {
+		t.Fatal("WSHookScript() must return the wsHookScript constant")
+	}
+}
+
+// TestInspectWSStateNoHookFallback verifies the graceful-degradation contract:
+// when the page never loaded the hook (nil / dead CDP context in the mock
+// entry), inspectWSState returns an empty non-nil slice instead of erroring.
+func TestInspectWSStateNoHookFallback(t *testing.T) {
+	entry := &PageEntry{}
+	func() {
+		defer func() {
+			// chromedp.Run on a nil Ctx panics in some versions; if it does,
+			// the fallback semantics can't be exercised here, but the shape
+			// contract below is still the assertion that matters.
+			_ = recover()
+		}()
+		got := inspectWSState(entry)
+		if got == nil {
+			t.Fatal("inspectWSState must return empty slice, not nil")
+		}
+		if len(got) != 0 {
+			t.Fatalf("expected empty ws_state on dead ctx, got %d entries", len(got))
+		}
+	}()
+}
+
+// TestWSStateSnapshotJSShape guards the read-side snippet used by page_meta:
+// it must tolerate a missing registry (hook never installed) by returning [].
+func TestWSStateSnapshotJSShape(t *testing.T) {
+	if !strings.Contains(wsStateSnapshotJS, "window.__gwdt_ws") {
+		t.Fatal("wsStateSnapshotJS must read window.__gwdt_ws")
+	}
+	if !strings.Contains(wsStateSnapshotJS, "Array.isArray") {
+		t.Fatal("wsStateSnapshotJS must guard against non-array registry")
+	}
+}

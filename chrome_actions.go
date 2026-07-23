@@ -1130,6 +1130,10 @@ func convertRemoteObject(ro *runtime.RemoteObject) any {
 // defaultCreateCtx; on a freshly-minted page the same webdriver shim is
 // already installed by the page_manager. Use add_script when you want to
 // layer additional stealth on top, or when you adopted an existing tab.
+// WSHookScript 返回 page_manager 常驻注入的 WebSocket 观察 hook 脚本原文,
+// 供 Agent 通过 action=add_script 在接管的旧页面上手动补装(hook 幂等)。
+func WSHookScript() string { return wsHookScript }
+
 func actAddScript(e *PageEntry, p map[string]any) (any, error) {
 	script, err := pStrReq(p, "script")
 	if err != nil {
