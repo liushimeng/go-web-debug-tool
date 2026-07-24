@@ -69,7 +69,7 @@ func DefaultConfig() *Config {
 		LogFile:            "./GoWebDebugTool.log",
 		LogLevel:           "info",
 		PIDFile:            "./GoWebDebugTool.pid",
-		PageTimeoutSeconds: 30,
+		PageTimeoutSeconds: 60,
 		ChromeHeadless:     false,
 		ChromeUserDataDir:  "",
 		ChromeWidth:        1920,
