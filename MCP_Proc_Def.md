@@ -210,7 +210,7 @@ JS 调用 `window.close()`、标签页崩溃等情况），关闭时自动清理
 | `anti_detect` | bool | `true` | 反自动化检测开关。开启时新建 Chrome 会注入 `--enable-automation=false` + `--disable-blink-features=AutomationControlled`，并预装 `navigator.webdriver` 的 `Page.addScriptToEvaluateOnNewDocument` shim，对 WAF 的 webdriver 检测返回 `false`。需要原始 chromedp 行为时改为 `false`。 |
 | `max_pages` | int | `32` | 同时受管的最大页面数 |
 | `chrome_idle_timeout_seconds` | int | `300` | 单个 entry 闲置超过 N 秒（无 HTTP 调用）自动清理并 kill Chrome；`<= 0` 禁用（永不因闲置关闭）。狼人杀全 AI 对局等 10-20 分钟单局场景，建议设为 `1800` 或 `0`，或用 `heartbeat` action 每 4 分钟主动保活。 |
-| `chrome_max_lifetime_seconds` | int | `3600` | 单 Chrome 进程最长存活秒数（自 allocator 创建起计）；`<= 0` 禁用 |
+| `chrome_max_lifetime_seconds` | int | `14400` | 单 Chrome 进程最长存活秒数（自 allocator 创建起计）；`<= 0` 禁用。默认 4h 对齐狼人杀 13 人局 + 主持人 + 道具系统等全 AI 长对局端到端回归需求（R6 §3.1：旧 3600s 默认在跨 cron 长测试 1h 处会强制中断，房间客户端意外断线）|
 | `chrome_zombie_scan_interval_seconds` | int | `30` | 后台 janitor 扫描周期（同时驱动闲置 / 寿命 / 僵尸三类回收）；`<= 0` 禁用 janitor |
 | `kill_stale_chrome_on_startup` | bool | `true` | 启动时主动扫描并清理祖先链能追溯到本服务的残留 Chrome 子进程；防止 SIGKILL 后 Chrome 孤儿 |
 

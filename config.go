@@ -46,7 +46,13 @@ type Config struct {
 	// 默认 300 秒。
 	ChromeIdleTimeoutSeconds int `json:"chrome_idle_timeout_seconds"`
 	// ChromeMaxLifetimeSeconds 单 Chrome 进程最长存活秒数（自 allocator
-	// 创建起计）。到期后被 janitor 强制清理。<=0 禁用。默认 3600 秒（1h）。
+	// 创建起计）。到期后被 janitor 强制清理。<=0 禁用。默认 14400 秒（4h），
+	// 对齐狼人杀 13 人局 + 主持人 + 道具系统等全 AI 长对局的端到端回归
+	// 需求（R6 §3.1 报告：3600s 默认下跨 cron 触发的长测试会在 1h 处被
+	// 强制中断，导致 R5/R6 衔接时房间客户端意外断线）。闲置维度仍由
+	// ChromeIdleTimeoutSeconds=300 单独保护，两类回收互相独立。Agent 在
+	// 长对局期间仍可通过 ControlChromePage(action=heartbeat) 主动刷新
+	// LastUsedAt；本字段仅兜底防 4h+ 极端情况下的资源泄漏。
 	ChromeMaxLifetimeSeconds int `json:"chrome_max_lifetime_seconds"`
 	// ChromeZombieScanIntervalSeconds 后台 janitor 扫描周期（秒）：
 	// 同时驱动闲置 / 寿命 / 僵尸三类回收。<=0 禁用 janitor。默认 30 秒。
@@ -80,7 +86,7 @@ func DefaultConfig() *Config {
 		DefaultUserAgent:   "",  // 默认使用 Chrome 原生 UA
 		HumanLike:          false, // 默认不启用人类行为模拟
 		ChromeIdleTimeoutSeconds:    300,  // 5 分钟无活动自动关闭
-		ChromeMaxLifetimeSeconds:   3600, // 单 Chrome 进程最多 1 小时
+		ChromeMaxLifetimeSeconds:   14400, // 单 Chrome 进程最多 4 小时(R6 §3.1:对齐 13 人局长对局回归)
 		ChromeZombieScanIntervalSeconds: 30, // 30 秒扫描一次
 		KillStaleChromeOnStartup:   true, // 启动时清理残留 Chrome
 	}

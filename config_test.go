@@ -142,3 +142,30 @@ func TestAntiDetectDefault(t *testing.T) {
 		t.Fatalf("override to false failed: got %v", cfg2.AntiDetect)
 	}
 }
+
+// TestChromeMaxLifetimeDefault14400 锁定 ChromeMaxLifetimeSeconds 默认值为 14400（4h）。
+// 历史背景：原默认 3600（1h）在 R6 §3.1 报告中被验证为不足以覆盖狼人杀 13 人局 +
+// 主持人 + 道具系统等全 AI 长对局的端到端回归（跨 cron 触发时会在 1h 处被强制
+// 中断，导致 R5/R6 衔接时房间客户端意外断线）。本测试用于防止该默认值在未来被
+// 无意改回 3600 而再次引发同一类故障。如确有改动需求，请同步更新 MCP_Proc_Def.md
+// 配置表与本测试。
+func TestChromeMaxLifetimeDefault14400(t *testing.T) {
+	const want = 14400
+	c := DefaultConfig()
+	if c.ChromeMaxLifetimeSeconds != want {
+		t.Fatalf("DefaultConfig.ChromeMaxLifetimeSeconds = %d, want %d (4h; R6 §3.1)",
+			c.ChromeMaxLifetimeSeconds, want)
+	}
+
+	// Round-trip through disk to confirm a fresh-install conf also lands on 14400.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "lifetime.conf")
+	cfg, err := LoadOrCreateConfig(path)
+	if err != nil {
+		t.Fatalf("load default: %v", err)
+	}
+	if cfg.ChromeMaxLifetimeSeconds != want {
+		t.Fatalf("fresh-install chrome_max_lifetime_seconds = %d, want %d",
+			cfg.ChromeMaxLifetimeSeconds, want)
+	}
+}
