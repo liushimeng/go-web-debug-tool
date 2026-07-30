@@ -27,7 +27,7 @@ Content-Type: application/json
 
 | action | params 字段 | 含义 |
 |--------|-------------|------|
-| `click` | `selector` (string), `nth` (int, 可选, 默认 0), `timeout_ms` (int, 可选) | 单击匹配的 DOM 元素。`timeout_ms` 给该次点击套一层独立子 ctx(默认仍走 `page_timeout_seconds`);点击触发的 React 状态更新 + 后端 API + cookie set 经常超过 60s,可显式拉长(如 120s)。<br>**R12 报告 P2**:登录按钮 `click button[type=submit]` 在该路径上多次返回 1001(action execution failed: context deadline exceeded)。两种解决方式:`timeout_ms` 拉长该次点击预算,或改用 `eval_js` 直接 `btn.click()` 绕过 chromedp 的 stable-wait |
+| `click` | `selector` (string), `nth` (int, 可选, 默认 0), `timeout_ms` (int, 可选) | 单击匹配的 DOM 元素。`timeout_ms` 给该次点击套一层独立子 ctx(默认仍走 `page_timeout_seconds`);点击触发的 React 状态更新 + 后端 API + cookie set 经常超过 60s,可显式拉长(如 120s)。<br>**R12 报告 P2**:登录按钮 `click button[type=submit]` 在该路径上多次返回 1001(action execution failed: context deadline exceeded)。两种解决方式:`timeout_ms` 拉长该次点击预算,或改用 `eval_js` 直接 `btn.click()` 绕过 chromedp 的 stable-wait。<br>**报告 20260730_225835 修复**:`chromedp.Click` 因 ctx 超时(stable-wait 在 React SPA 反复 re-render 下等不到稳定帧)失败时,服务端自动回落到 `querySelector + el.click()` JS 合成点击路径,返回 `{"clicked": sel, "mode": "js"}`;回落后元素仍不存在才报错。与 `input_text` 的 `use_js` 默认策略同源。 |
 | `human_click` | `selector` (string) | 模拟人类点击：沿贝塞尔曲线移动鼠标到元素中心，带有随机延迟和微小抖动，更难被反爬检测 |
 | `right_click` | `selector` | 右键点击 |
 | `double_click` | `selector` | 双击 |

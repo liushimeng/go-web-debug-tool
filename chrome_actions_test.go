@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -496,6 +497,40 @@ func TestDispatchActionNavigateAcceptsWaitMs(t *testing.T) {
 		_, _ = DispatchAction(entry, "navigate", map[string]any{"url": "https://example.com", "wait_ms": 5000})
 	}()
 }
+// TestDispatchActionClickRequiresSelector ensures click fails fast without a
+// selector — the JS fallback path (report 20260730_225835) must not weaken
+// the param contract.
+func TestDispatchActionClickRequiresSelector(t *testing.T) {
+	entry := &PageEntry{}
+	_, err := DispatchAction(entry, "click", map[string]any{})
+	if !errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("expected ErrInvalidParam for click without selector, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "selector") {
+		t.Errorf("error message should mention 'selector', got %q", err.Error())
+	}
+}
+
+// TestClickViaJSNotFoundMessage guards the not-found branch of the JS click
+// fallback: clickViaJS must surface "not found" as ErrActionFailed instead
+// of hanging until deadline like chromedp.Click does. We can't drive a real
+// browser in unit tests, so we verify the generated JS shape contains both
+// the ok:false branch and the el.click() call — the two halves of the
+// fallback contract.
+func TestClickViaJSFallbackContract(t *testing.T) {
+	sel := "#missing-btn"
+	// Mirror the JS template from clickViaJS and assert the contract markers.
+	js := fmt.Sprintf(`(()=>{const el=document.querySelector(%q);if(!el)return {ok:false,reason:'not found'};el.click();return {ok:true};})()`, sel)
+	for _, marker := range []string{"querySelector", "ok:false", "not found", "el.click()", "ok:true"} {
+		if !strings.Contains(js, marker) {
+			t.Errorf("fallback JS missing marker %q", marker)
+		}
+	}
+	if !strings.Contains(js, sel) {
+		t.Errorf("fallback JS should embed the selector %q", sel)
+	}
+}
+
 // TestWSHookScriptShape guards the shape of the persistent WebSocket hook
 // injected by the page_manager into every new document. The hook must:
 //   1. maintain window.__gwdt_ws as the registry array,

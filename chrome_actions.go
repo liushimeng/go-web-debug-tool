@@ -175,9 +175,42 @@ func actClick(e *PageEntry, p map[string]any) (any, error) {
 		defer cancel()
 	}
 	if err := runCDP(cdpCtx, chromedp.Click(sel, chromedp.ByQuery)); err != nil {
+		// 报告 20260730_225835:click 在 React SPA 上 50% 超时。根因是
+		// chromedp.Click 内部链 WaitVisible→scrollIntoView→stable-wait
+		// (等待元素连续两帧位置不变)→坐标点击;React 每次 re-render 都可能
+		// unmount/位移元素,stable-wait 永远等不到稳定帧,把整次点击拖到
+		// deadline。ctx 超时后自动回落到 JS el.click() 路径(合成 click
+		// 事件冒泡,React 合成事件系统与原生 addEventListener 都能收到),
+		// 与 input_text 的 use_js 默认策略(§95)同一思路。非超时错误
+		// (selector 不存在/CDP 断线)保持原错误透出。
+		if isCtxExpiry(err) {
+			res, jsErr := clickViaJS(e, sel)
+			if jsErr == nil {
+				return res, nil
+			}
+			return nil, fmt.Errorf("%w: chromedp click timed out and js fallback failed: %v / %v",
+				ErrActionFailed, err, jsErr)
+		}
 		return nil, wrapAction(err)
 	}
 	return map[string]any{"clicked": sel}, nil
+}
+
+// clickViaJS 用 querySelector + el.click() 合成点击,作为 chromedp.Click 的
+// 超时回落路径。元素不存在时显式返回 not-found 错误,让上层把"点了个不存在的
+// selector"与"stable-wait 超时"区分开(原路径 chromedp.Click 在元素缺失时
+// 也会一路等到 deadline,错误信息无法区分两者)。
+func clickViaJS(e *PageEntry, sel string) (any, error) {
+	js := fmt.Sprintf(`(()=>{const el=document.querySelector(%q);if(!el)return {ok:false,reason:'not found'};el.click();return {ok:true};})()`, sel)
+	var out map[string]any
+	if err := runCDP(e.Ctx, chromedp.Evaluate(js, &out)); err != nil {
+		return nil, wrapAction(err)
+	}
+	if ok, _ := out["ok"].(bool); !ok {
+		reason, _ := out["reason"].(string)
+		return nil, fmt.Errorf("%w: %s", ErrActionFailed, reason)
+	}
+	return map[string]any{"clicked": sel, "mode": "js"}, nil
 }
 
 func actRightClick(e *PageEntry, p map[string]any) (any, error) {
