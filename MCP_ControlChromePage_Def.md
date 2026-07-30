@@ -27,7 +27,7 @@ Content-Type: application/json
 
 | action | params 字段 | 含义 |
 |--------|-------------|------|
-| `click` | `selector` (string), `nth` (int, 可选, 默认 0) | 单击匹配的 DOM 元素 |
+| `click` | `selector` (string), `nth` (int, 可选, 默认 0), `timeout_ms` (int, 可选) | 单击匹配的 DOM 元素。`timeout_ms` 给该次点击套一层独立子 ctx(默认仍走 `page_timeout_seconds`);点击触发的 React 状态更新 + 后端 API + cookie set 经常超过 60s,可显式拉长(如 120s)。<br>**R12 报告 P2**:登录按钮 `click button[type=submit]` 在该路径上多次返回 1001(action execution failed: context deadline exceeded)。两种解决方式:`timeout_ms` 拉长该次点击预算,或改用 `eval_js` 直接 `btn.click()` 绕过 chromedp 的 stable-wait |
 | `human_click` | `selector` (string) | 模拟人类点击：沿贝塞尔曲线移动鼠标到元素中心，带有随机延迟和微小抖动，更难被反爬检测 |
 | `right_click` | `selector` | 右键点击 |
 | `double_click` | `selector` | 双击 |
@@ -263,7 +263,40 @@ Content-Type: application/json
 }
 ```
 
-### 8.7 跨导航注入脚本（反检测 / 自定义 hook）
+### 8.7 React 受控 input 写入模式
+
+> **R12 报告 P3**:自动化 Agent 在 React 受控 input(如 create-room 模态的 range slider、
+> 各种 `<input value={...} onChange>`)上,直接用 `dispatchEvent` 设置 `value` 时
+> **React 状态不更新**(受控组件监听 React 重写的 getter,绕过它 onChange 永远拿不到)。
+> 此时应改用原生 setter 路径 — 这正是 `input_text use_js=true`(默认值)已经实现的语义,
+> 进一步手动用 `eval_js` 的场景可直接参考以下写法:
+
+```js
+// 模式 1:直接走原生 setter(单 input)
+const el = document.querySelector('#agent-count');
+const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+setter.call(el, '12');
+el.dispatchEvent(new Event('input', { bubbles: true }));
+el.dispatchEvent(new Event('change', { bubbles: true }));
+
+// 模式 2:range/number input(滑块/数字框),input 事件足够触发 React onChange
+const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+setter.call(document.querySelector('input[type=range]'), '12');
+document.querySelector('input[type=range]').dispatchEvent(new Event('input', { bubbles: true }));
+
+// 模式 3:React 的合成事件系统,部分版本需要触发 input + blur 才能更新状态
+setter.call(el, '12');
+el.dispatchEvent(new Event('input', { bubbles: true }));
+el.dispatchEvent(new Event('change', { bubbles: true }));
+el.dispatchEvent(new Event('blur', { bubbles: true }));
+```
+
+> `input_text use_js=true` 内部已封装上述模式 1 并支持穿透 ShadowRoot + 同源 iframe 的 deepSearch,
+> 一般无需手动写 JS,只在自定义 range slider / 第三方组件(react-hook-form / antd Form 等)
+> `input_text` 失效时才考虑 eval_js 兜底。
+
+### 8.8 跨导航注入脚本（反检测 / 自定义 hook）
 
 请求：
 

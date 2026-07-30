@@ -178,8 +178,20 @@ func boolJS(cond bool, snippet string) string {
 
 func inspectDOM(e *PageEntry, p map[string]any) (any, error) {
 	// 默认 max_depth=3:R129 报告指出大页面 max_depth=5 偶发 context deadline
-	// 超时;max_depth=3 稳定。调用方需要完整树时可显式传 -1(无限)或更大值。
-	const defaultMaxDepth = int64(3)
+	// 超时;max_depth=3 稳定。R12 报告 P3:对 #root 等 React 容器节点调用
+	// dom 接口在 max_depth=3/5 时仍 60s+ 不返回(整个 React 应用子树极深,
+	// 序列化阻塞主线程)。修复:
+	//   1) max_depth 硬上限 10(>10 静默截断到 10,避免无止境拉深);
+	//   2) 新增 node_count_limit 参数(默认 2000,硬上限 5000),在 flattenNode
+	//      序列化阶段计数,超过即返回当前已收集的树 + truncated=true 标记;
+	//   3) 调用方对 #root/body 等容器节点请改用 selector + OuterHTML 或
+	//      elements 接口。
+	const (
+		defaultMaxDepth     = int64(3)
+		hardMaxDepth        = int64(10)
+		defaultNodeCountLim = 2000
+		hardNodeCountLim    = 5000
+	)
 	depth := defaultMaxDepth
 	if v, ok := pNum(p, "max_depth"); ok {
 		// -1 表示无限(保留旧行为);其他负值回退到默认
@@ -190,6 +202,17 @@ func inspectDOM(e *PageEntry, p map[string]any) (any, error) {
 		} else {
 			depth = -1
 		}
+	}
+	if depth > hardMaxDepth {
+		// 硬上限:防止大页面无止境拉深触发 60s+ context deadline
+		depth = hardMaxDepth
+	}
+	nodeLimit := defaultNodeCountLim
+	if v, ok := pNum(p, "node_count_limit"); ok && v > 0 {
+		nodeLimit = int(v)
+	}
+	if nodeLimit > hardNodeCountLim {
+		nodeLimit = hardNodeCountLim
 	}
 	sel := "html"
 	if s, ok := pStr(p, "selector"); ok && s != "" {
@@ -227,7 +250,14 @@ func inspectDOM(e *PageEntry, p map[string]any) (any, error) {
 	if err != nil {
 		return nil, wrapAction(err)
 	}
-	return map[string]any{"selector": "html", "document": flattenNode(root), "max_depth": depth}, nil
+	doc, truncated, collected := flattenNodeWithLimit(root, nodeLimit)
+	out := map[string]any{"selector": "html", "document": doc, "max_depth": depth}
+	if truncated {
+		out["truncated"] = true
+		out["node_count_limit"] = nodeLimit
+		out["collected_nodes"] = collected
+	}
+	return out, nil
 }
 
 // flattenNode converts a cdp.Node tree into a JSON-safe map (avoids cycles).
@@ -249,6 +279,68 @@ func flattenNode(n *cdp.Node) map[string]any {
 			kids = append(kids, flattenNode(c))
 		}
 		out["children"] = kids
+	}
+	return out
+}
+
+// flattenNodeWithLimit 与 flattenNode 类似,但在序列化过程中计数,达到上限
+// 时停止递归(已收集的子树完整返回)。返回 (result, truncated, collected)。
+// truncated=true 表示节点数达到 limit 触发了截断。
+//
+// R12 报告 P3:对 #root/body 等 React 容器节点调用 dom 接口,即使 max_depth=3
+// 也可能序列化上万节点(整棵 React 组件树)。增加 limit 兜底防止 60s+ 不返回。
+func flattenNodeWithLimit(n *cdp.Node, limit int) (map[string]any, bool, int) {
+	if n == nil {
+		return nil, false, 0
+	}
+	state := &nodeCountState{limit: limit}
+	out := flattenNodeLimited(n, state)
+	return out, state.truncated, state.count
+}
+
+type nodeCountState struct {
+	count     int
+	limit     int
+	truncated bool
+}
+
+// flattenNodeLimited 与 flattenNode 等价的有限递归版本,达到 limit 即停止
+// 深入 children 并标记 truncated。
+func flattenNodeLimited(n *cdp.Node, st *nodeCountState) map[string]any {
+	if n == nil {
+		return nil
+	}
+	st.count++
+	out := map[string]any{
+		"node_id":     int64(n.NodeID),
+		"node_type":   n.NodeType,
+		"node_name":   n.NodeName,
+		"node_value":  n.NodeValue,
+		"attributes":  n.Attributes,
+		"child_count": n.ChildNodeCount,
+	}
+	if len(n.Children) > 0 {
+		if st.count >= st.limit {
+			st.truncated = true
+			out["children_truncated"] = len(n.Children)
+			return out
+		}
+		kids := make([]map[string]any, 0, len(n.Children))
+		for _, c := range n.Children {
+			if st.count >= st.limit {
+				st.truncated = true
+				// 记录剩余未访问的孩子数
+				remaining := len(n.Children) - len(kids)
+				if remaining > 0 {
+					out["children_truncated"] = remaining
+				}
+				break
+			}
+			kids = append(kids, flattenNodeLimited(c, st))
+		}
+		if !st.truncated || len(kids) > 0 {
+			out["children"] = kids
+		}
 	}
 	return out
 }

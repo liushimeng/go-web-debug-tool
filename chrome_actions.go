@@ -159,7 +159,17 @@ func actClick(e *PageEntry, p map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := runCDP(e.Ctx, chromedp.Click(sel, chromedp.ByQuery)); err != nil {
+	// 可选 timeout_ms：单击触发后端 API + cookie set + React re-render 时,
+	// 整个链路经常超过默认 page_timeout_seconds(60s),显式拉长点击子 ctx。
+	// 默认 45s(略低于 page_timeout_seconds 默认值 60s,既给点击足够预算,
+	// 又把后续资源留给真正失败的诊断);<=0 表示走 e.Ctx 默认预算。
+	cdpCtx := e.Ctx
+	cancel := func() {}
+	if v, ok := pNum(p, "timeout_ms"); ok && v > 0 {
+		cdpCtx, cancel = context.WithTimeout(e.Ctx, time.Duration(v)*time.Millisecond)
+		defer cancel()
+	}
+	if err := runCDP(cdpCtx, chromedp.Click(sel, chromedp.ByQuery)); err != nil {
 		return nil, wrapAction(err)
 	}
 	return map[string]any{"clicked": sel}, nil
