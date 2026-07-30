@@ -51,6 +51,7 @@ Content-Type: application/json
 | `wait` | `selector` (可选), `timeout_ms` (int, 默认 `page_timeout_seconds * 1000`), `state` (可选: `"visible"` / `"hidden"` / `"attached"`), `duration_ms` (可选, 无 `selector` 时) | 等待元素或超时；无 `selector` 时等 `duration_ms` 毫秒 |
 | `eval_js` | `expression` (string, 优先), `expression_b64` (string, base64, 长表达式/含特殊字符时用), `script` (string, 兼容旧版), `script_b64` (string, base64, 兼容旧版的 b64 入口), `await_promise` (bool, 默认 `false`) | 在页面上下文执行 JS，返回结果序列化为 JSON。<br>1. 优先级：`expression` > `expression_b64` > `script` > `script_b64`，四种互斥，同时只会取一个。<br>2. `expression` 与 `script` 等价，支持以兼容旧调用；`expression_b64` / `script_b64` 是服务端 base64 解码后的等价路径，**长 payload / 含反斜杠/引号/换行/控制字符时强烈建议走 b64**，完全绕开 JSON body 转义歧义（修复 BUG-EVAL-JSON-ESCAPE / Round 39 报告 T1）。`b64` 字段同时支持标准 base64 和 `RawStdEncoding`（无 padding）。<br>3. `await_promise=true` 时使用 CDP `Runtime.evaluate` 的 `awaitPromise=true`，并按 `remoteObject.Type` 严格分支（string/number/boolean/object/...）。当使用 `script` / `script_b64` 字段且 `await_promise=true` 时，自动包装为 `(async()=>{ ... })()` 以支持 top-level await。<br>4. 返回值结构与 CDP 协议对齐；原始 object 会 `json.Unmarshal(remoteObject.Value)` 还原为嵌套 map/array。 |
 | `add_script` | `script` (string) | 通过 `Page.addScriptToEvaluateOnNewDocument` 在每个新文档创建前注入脚本（一次注入，对所有后续导航生效），返回 `{"script_id": "..."}`。常用于反检测场景：覆盖 `navigator.webdriver`、`navigator.languages`、`window.chrome.runtime` 等；与 `eval_js` 的区别是 `eval_js` 只对当前帧执行一次，`add_script` 跨导航持续生效。 |
+| `remove_script` | `script_id` (string) | 通过 `Page.removeScriptToEvaluateOnNewDocument` 按 identifier 移除先前注入的脚本，使其不再对后续导航生效；已注入窗口的副作用需 `reload` 才能清掉（CDP 协议层面无法做到无刷新移除）。返回 `{"removed": "<script_id>"}`。未知 id 返回 2003。 |
 | `set_cookie` | `name`, `value`, `domain` (可选), `path` (可选), `expires` (可选, RFC3339) | 设置 Cookie |
 | `delete_cookie` | `name`, `domain` (可选, 留空则取当前 host) | 删除 Cookie |
 | `set_storage` | `kind` (`"local"`/`"session"`, 默认 `"local"`) + `items` (object{key:value}) 或 `key`+`value` | 写入/批量写入 localStorage / sessionStorage |
@@ -351,6 +352,33 @@ adopt 已有标签、或需要补装其它 hook 时调用此 action。
 > const OrigWS = window.WebSocket;
 > window.WebSocket = function(...args) { const s = new OrigWS(...args); window.__ws.push(s); return s; };
 > window.WebSocket.prototype = OrigWS.prototype;
+> ```
+>
+> **T1（2026-07-30 教训）**：上面的「最小可行」版本有一个隐蔽陷阱——
+> 包装函数没有透传 `CONNECTING / OPEN / CLOSING / CLOSED` 四个静态常量，
+> React 应用内 `ws.readyState === WebSocket.OPEN` 之类的判断会因为
+> `WebSocket.OPEN === undefined` 永远为 `false`，send 路径整体进入
+> pending 分支，**页面静默不工作、无报错、无帧**。务必使用下面的
+> 「安全包装 WebSocket」范式（透传静态常量 + 仅包装构造函数，依赖原生
+> 事件派发）：
+>
+> ```js
+> (function(){
+>   const OW = window.WebSocket;
+>   function W(u, p){
+>     const ws = p ? new OW(u, p) : new OW(u);
+>     window.__ws = window.__ws || [];
+>     window.__ws.push(ws);
+>     return ws;
+>   }
+>   W.prototype = OW.prototype;
+>   // 必须透传静态常量,否则应用层 readyState 判断恒为 undefined
+>   W.CONNECTING = OW.CONNECTING;
+>   W.OPEN       = OW.OPEN;
+>   W.CLOSING    = OW.CLOSING;
+>   W.CLOSED     = OW.CLOSED;
+>   window.WebSocket = W;
+> })();
 > ```
 
 ### 8.8 拖拽

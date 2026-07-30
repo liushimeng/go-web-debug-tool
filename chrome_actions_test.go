@@ -37,6 +37,31 @@ func TestDispatchActionAddScriptRequiresScript(t *testing.T) {
 	}
 }
 
+// TestDispatchActionRemoveScriptRegistered asserts the dispatcher routes
+// remove_script to actRemoveScript. T2 (2026-07-30) — without this entry
+// the action would silently fall through to ErrInvalidParam "unknown
+// action" and break Agent cleanup of add_script-injected hooks.
+func TestDispatchActionRemoveScriptRegistered(t *testing.T) {
+	entry := &PageEntry{}
+	_, err := DispatchAction(entry, "remove_script", map[string]any{})
+	if err == nil {
+		t.Fatal("expected error for missing script_id param, got nil")
+	}
+	if !errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("expected ErrInvalidParam, got %v", err)
+	}
+}
+
+// TestDispatchActionRemoveScriptRequiresScriptID confirms params.script_id
+// is mandatory. Mirrors the add_script sibling test.
+func TestDispatchActionRemoveScriptRequiresScriptID(t *testing.T) {
+	entry := &PageEntry{}
+	_, err := DispatchAction(entry, "remove_script", map[string]any{"script_id": ""})
+	if !errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("empty script_id should be ErrInvalidParam, got %v", err)
+	}
+}
+
 // TestAntiDetectWebdriverScriptShape guards the constant the page_manager
 // injects at startup. Changing its shape silently could break anti-detect
 // guarantees; if you genuinely need to change it, update this test and the

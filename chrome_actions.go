@@ -92,6 +92,11 @@ func DispatchActionWithCtx(ctx context.Context, e *PageEntry, action string, par
 		return actEvalJS(e, params)
 	case "add_script":
 		return actAddScript(e, params)
+	case "remove_script":
+		// T2 (2026-07-30): 允许按 add_script 返回的 identifier 移除注入脚本,
+		// 避免反复 add_script 后无法清理(原方案只能 CloseChromePage 整个
+		// 页面重建,损失登录态)。
+		return actRemoveScript(e, params)
 	case "set_cookie":
 		return actSetCookie(e, params)
 	case "delete_cookie":
@@ -1158,6 +1163,30 @@ func actAddScript(e *PageEntry, p map[string]any) (any, error) {
 		return nil, wrapAction(err)
 	}
 	return map[string]any{"script_id": string(identifier)}, nil
+}
+
+// actRemoveScript uninstalls a script previously installed by add_script,
+// using its identifier. Mirrors CDP Page.removeScriptToEvaluateOnNewDocument.
+//
+// params:
+//   - script_id (string, required) — the value returned by add_script
+//     (caller stores it; close ChromePage also invalidates the id silently).
+//
+// Behaviour:
+//   - The script no longer runs on subsequent navigations, but already
+//     injected windows keep their hooks until reload (CDP semantics —
+//     there's no "un-inject from current document" without page reload).
+//   - If script_id is unknown, CDP returns "Invalid script id" and we
+//     surface it as 2003 (CDP error) — Agent can decide to reload manually.
+func actRemoveScript(e *PageEntry, p map[string]any) (any, error) {
+	sid, err := pStrReq(p, "script_id")
+	if err != nil {
+		return nil, err
+	}
+	if err := runCDP(e.Ctx, page.RemoveScriptToEvaluateOnNewDocument(page.ScriptIdentifier(sid))); err != nil {
+		return nil, wrapAction(err)
+	}
+	return map[string]any{"removed": sid}, nil
 }
 
 func actSetCookie(e *PageEntry, p map[string]any) (any, error) {
