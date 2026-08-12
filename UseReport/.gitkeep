@@ -1,0 +1,4 @@
+# go-web-debug-tool 子工程使用报告落地目录
+# 由 AutoDebugTestReport.sh 自动创建与维护。
+# 命名规约: 测试工具使用报告_YYYYMMDD_HHMMSS.md
+# 归宿处理见 ../AutoDebugTestReport.md §5
