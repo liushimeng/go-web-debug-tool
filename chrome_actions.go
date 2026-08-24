@@ -745,6 +745,30 @@ func actClearInput(e *PageEntry, p map[string]any) (any, error) {
 	return map[string]any{"selector": sel, "cleared": true}, nil
 }
 
+// selectOptionPayloadJSON 序列化 select_option 的 option 匹配条件。
+// nil slice 必须输出 [] 而非 null —— 注入页面的 JS 直接调用
+// payload.values.includes(...),null 会抛
+// "TypeError: Cannot read properties of null (reading 'includes')"
+// (2026-08-24 德州扑克 R17 工具报告 T1: {"value":"200"} 单值调用即触发,
+// texts/indices 为 nil)。
+func selectOptionPayloadJSON(values []string, texts []string, indices []int) string {
+	if values == nil {
+		values = []string{}
+	}
+	if texts == nil {
+		texts = []string{}
+	}
+	if indices == nil {
+		indices = []int{}
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"values":  values,
+		"texts":   texts,
+		"indices": indices,
+	})
+	return string(payload)
+}
+
 // actSelectOption 选中 <select> 里的 option。value 支持按 value/text/index。
 //   params: {"selector":"#city","value":"Shanghai"}
 //   params: {"selector":"#city","text":"上海"}
@@ -811,11 +835,7 @@ func actSelectOption(e *PageEntry, p map[string]any) (any, error) {
 		return nil, wrapAction(err)
 	}
 
-	payload, _ := json.Marshal(map[string]any{
-		"values":  values,
-		"texts":   texts,
-		"indices": indices,
-	})
+	payload := selectOptionPayloadJSON(values, texts, indices)
 	js := fmt.Sprintf(`(()=>{const el=document.querySelector(%q);if(!el||el.tagName!=='SELECT')return {ok:false,reason:'not a select'};const payload=%s;
 const set=[];el.querySelectorAll('option').forEach((o,i)=>{if(payload.values.includes(o.value)||payload.texts.includes(o.text)||payload.indices.includes(i))set.push(o);});
 if(!set.length)return {ok:false,reason:'no matching option',total:el.options.length};

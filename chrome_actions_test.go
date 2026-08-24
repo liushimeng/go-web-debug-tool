@@ -599,3 +599,25 @@ func TestWSStateSnapshotJSShape(t *testing.T) {
 		t.Fatal("wsStateSnapshotJS must guard against non-array registry")
 	}
 }
+
+// TestSelectOptionPayloadJSONMarshalsEmptyArrays 回归 2026-08-24 R17 工具报告 T1:
+// {"selector":..., "value":"200"} 单值调用时 texts/indices 为 nil slice,
+// json.Marshal 输出 null,注入页面的 JS `payload.texts.includes(...)` 抛
+// "TypeError: Cannot read properties of null (reading 'includes')"。
+// 修复后三个字段必须恒为 JSON 数组(空数组 [] 而非 null)。
+func TestSelectOptionPayloadJSONMarshalsEmptyArrays(t *testing.T) {
+	out := selectOptionPayloadJSON([]string{"200"}, nil, nil)
+	var decoded map[string]any
+	if err := json.Unmarshal([]byte(out), &decoded); err != nil {
+		t.Fatalf("payload not valid JSON: %v", err)
+	}
+	for _, key := range []string{"values", "texts", "indices"} {
+		arr, ok := decoded[key].([]any)
+		if !ok {
+			t.Fatalf("payload[%q] is not a JSON array (got %T in %s) — page-side .includes would throw", key, decoded[key], out)
+		}
+		if key == "values" && len(arr) != 1 {
+			t.Fatalf("values len = %d, want 1", len(arr))
+		}
+	}
+}
