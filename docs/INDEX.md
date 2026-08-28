@@ -1,0 +1,170 @@
+# INDEX.md — GoWebDebugTool 源码索引
+
+> 本文件是 `*.go` 源码的权威索引，按模块分组说明每个文件的职责、关键符号与行数。
+
+---
+
+## 1. 入口与基础设施
+
+| 文件 | 行数 | 职责 | 关键符号 |
+|------|------|------|----------|
+| `main.go` | 225 | CLI 解析 (`-d/-u/-c/-v/-h`)、配置加载、信号捕获、优雅停机、Chrome 孤儿清理 | `main()`, `Version`, `stopService()`, `killExisting()`, `relaunchDetached()`, `startupChromeCleanup()` |
+| `config.go` | 238 | 配置结构体定义、默认值、JSON 加载/校验/回写 | `Config`, `DefaultConfig()`, `LoadOrCreateConfig()`, `Validate()`, `writeConfig()` |
+| `logger.go` | 116 | 分级日志 (debug/info/warn/error)，同时写 stderr + 文件，debug 级附带 stack trace | `Logger`, `NewLogger()`, `Infof()`, `Warnf()`, `Errorf()`, `Debugf()` |
+| `pid_manager.go` | 96 | PID 文件原子读写、进程存活检查、SIGTERM→SIGKILL 杀进程 | `ReadPID()`, `WritePID()`, `ClearPID()`, `PIDAlive()`, `KillByPID()` |
+| `errors.go` | 53 | 错误码常量 (1000-3000) + sentinel error + `CodeForError` 映射 | `CodeOK`(0), `CodeInvalidJSON`(1000), `CodePageNotFound`(2000), `CodeCDPDisconnected`(2001), `CodeActionFailed`(2002), `CodePageCrashed`(2003), `CodeInternal`(3000) |
+
+---
+
+## 2. HTTP 层
+
+| 文件 | 行数 | 职责 | 关键符号 |
+|------|------|------|----------|
+| `http_server.go` | 223 | 统一信封 `{code,message,data}`、路由注册、CORS/认证/日志/panic-recover 中间件链 | `Envelope`, `WriteOK()`, `WriteErr()`, `HTTPServer`, `NewHTTPServer()`, `wrap()`, `decodeJSON()`, `annotate()` |
+| `handler_new_page.go` | 59 | `POST /NewChromePage` 处理器 | `NewPageHandler()`, `newPageReq`, `newPageResp` |
+| `handler_control_page.go` | 119 | `POST /ControlChromePage` 分派器：action 路由、超时保护、spawn 检测、close_tab 清理 | `ControlPageHandler()`, `controlReq`, `controlResp` |
+| `handler_look_page.go` | 72 | `POST /LookChromePageInfo` 分派器 | `LookPageHandler()`, `lookReq`, `lookResp` |
+| `handler_close_page.go` | 35 | `POST /CloseChromePage` 处理器 | `ClosePageHandler()` |
+| `handler_list_pages.go` | 33 | `POST /ListChromePages` 处理器，列表前自动 SyncWithBrowser | `ListPagesHandler()` |
+
+---
+
+## 3. 页面管理核心
+
+| 文件 | 行数 | 职责 | 关键符号 |
+|------|------|------|----------|
+| `page_manager.go` | 1373 | **核心**：`PageEntry` 注册表、CDP context 创建/关闭、事件监听 (console/network/target/fetch)、Janitor 后台清理、SyncWithBrowser、反检测注入脚本、鼠标抖动 | `PageManager`, `PageEntry`, `PageState`, `ConsoleEvent`, `NetworkEvent`, `ringBuf[T]`, `NewPageManager()`, `New()`, `Get()`, `Close()`, `List()`, `IDs()`, `Shutdown()`, `attachListeners()`, `defaultCreateCtx()`, `StartJanitor()`, `SyncWithBrowser()`, `RefreshMeta()`, `runMouseJitter()` |
+
+---
+
+## 4. Action 实现
+
+| 文件 | 行数 | 职责 | 关键符号 |
+|------|------|------|----------|
+| `chrome_actions.go` | 1667 | 所有 `action` 的具体实现：DOM 交互、导航、JS 执行、Cookie/Storage 管理等 | `DispatchAction()`, `DispatchActionWithCtx()`, `actClick()`, `actInputText()`, `actEvalJS()`, `actNavigate()`, `actWait()`, `actScreenshot()`, `actHeartbeat()`, `wrapAction()`, 参数辅助 `pStr()/pStrReq()/pNum()` |
+| `chrome_actions_helpers.go` | 285 | 人类行为模拟辅助：Bezier 曲线鼠标移动 + 随机延迟打字 | `actHumanClick()`, `actHumanInput()`, `cubicBezier()` |
+
+### Action 完整列表 (30 个)
+
+| Action | 类别 | 说明 |
+|--------|------|------|
+| `click` | DOM | 点击元素，chromedp.Click 超时回落到 JS el.click() |
+| `human_click` | DOM | Bezier 曲线鼠标移动 + 视口校验 + scrollIntoView |
+| `right_click` | DOM | 右键点击 (CDP MousePressed/Released) |
+| `double_click` | DOM | 双击 |
+| `hover` | DOM | hover (mouseover 事件) |
+| `scroll` | 滚动 | 支持 selector/wheel/scrollBy 三种模式 |
+| `scroll_to` | 滚动 | 滚动元素到视口可见 |
+| `key_press` | 键盘 | 支持特殊键映射 (Enter/Tab/Escape/Arrow 等) + modifier |
+| `press_sequence` | 键盘 | 连续按键序列，支持 "Control+A" 内联写法 |
+| `input_text` | 表单 | 默认 JS 路径 (React 友好)，支持 use_js=auto/false |
+| `human_input` | 表单 | 随机延迟逐字输入 + 词边界暂停 |
+| `clear_input` | 表单 | 清空输入框 |
+| `upload_file` | 文件 | 支持 file_paths 数组 (多文件) |
+| `select_option` | 表单 | 按 value/text/index 选中 `<select>`，支持多选 |
+| `drag` | 拖拽 | DragEvent 模拟，支持自定义 dataTransfer |
+| `new_tab` | 标签页 | window.open 新标签，自动被 SyncWithBrowser 收编 |
+| `close_tab` | 标签页 | CDP page.Close() |
+| `navigate` | 导航 | 支持 wait_ms 自定义超时 |
+| `back` | 导航 | history.back() |
+| `forward` | 导航 | history.forward() |
+| `reload` | 导航 | 刷新页面 |
+| `wait` | 等待 | 等待 selector 可见 或 等待固定时长 |
+| `eval_js` | JS | 执行 JS，支持 expression/expression_b64/script/script_b64 + await_promise |
+| `add_script` | JS | Page.addScriptToEvaluateOnNewDocument，返回 script_id |
+| `remove_script` | JS | 按 script_id 移除注入脚本 |
+| `set_cookie` | Cookie | 设置 cookie (name/value/domain/path/expires) |
+| `delete_cookie` | Cookie | 删除 cookie |
+| `set_storage` | Storage | 写入 localStorage/sessionStorage |
+| `clear_storage` | Storage | 清空 storage (全量或按 keys) |
+| `set_viewport` | 视口 | 调整视口尺寸 |
+| `screenshot` | 截图 | 委托给 inspectScreenshot (代码复用) |
+| `heartbeat` | 心跳 | 轻量保活，防止 janitor 回收闲置页 |
+
+---
+
+## 5. Inspect 实现
+
+| 文件 | 行数 | 职责 | 关键符号 |
+|------|------|------|----------|
+| `chrome_inspect.go` | 872 | 所有 `info` 的具体实现：DOM 查询、事件缓冲、存储、截图、性能 | `DispatchInspect()`, `inspectConsole()`, `inspectNetwork()`, `inspectElements()`, `inspectDOM()`, `inspectStorage()`, `inspectCookies()`, `inspectScreenshot()`, `inspectPerformance()`, `inspectMetrics()`, `inspectPageMeta()`, `inspectFrameTree()`, `inspectViewport()`, `inspectURL()`, `inspectTitle()` |
+
+### Info 完整列表 (14 个)
+
+| Info | 说明 |
+|------|------|
+| `console` | 环形缓冲 console 事件，支持 level/contains/limit/since 过滤 + 采集健康度 |
+| `network` | 环形缓冲 network 事件，支持 method/status/url_contains 过滤 + 采集健康度 |
+| `elements` | 元素详情：outerHTML/属性/innerText/rect/visible |
+| `dom` | DOM 树遍历 (max_depth ≤ 10, node_count_limit ≤ 5000) |
+| `localstorage` | localStorage 全量/按 prefix/keys/contains 过滤 |
+| `sessionstorage` | sessionStorage 同上 |
+| `cookies` | Cookie 列表，按 name/domain 过滤 |
+| `performance` | start/stop tracing + quick snapshot |
+| `lighthouse` | stub (需外部 lighthouse CLI) |
+| `screenshot` | png/jpeg，支持 full_page/selector/clip/quality |
+| `metrics` | Performance API 导航 + paint 时间 |
+| `page_meta` | title/url/readyState/viewport/userAgent/languages/ws_state |
+| `frame_tree` | iframe 嵌套树 |
+| `viewport` | 视口尺寸 + scroll 信息 |
+| `url` | 轻量：仅当前 URL |
+| `title` | 轻量：仅当前 title |
+
+---
+
+## 6. CDP 重连与错误处理
+
+| 文件 | 行数 | 职责 | 关键符号 |
+|------|------|------|----------|
+| `reconnect.go` | 81 | CDP 断线分类：transport 断开 → 重试一次；ctx 超时 → 不重试，标记为 ActionFailed | `runCDP()`, `isCtxExpiry()`, `isTransportDisconnect()`, `isDisconnect()` |
+
+---
+
+## 7. 平台特定代码
+
+| 文件 | 行数 | 构建约束 | 职责 | 关键符号 |
+|------|------|----------|------|----------|
+| `chrome_proc_linux.go` | 206 | `//go:build linux` | /proc 遍历子进程、Chrome 识别、进程树清理、祖先链检查 | `DescendantPIDs()`, `IsChromeProcess()`, `KillProcessTree()`, `IsAncestorOf()`, `MyPID()` |
+| `chrome_proc_stub.go` | 23 | `//go:build !linux` | 非 Linux 平台空实现 | 同上 (no-op) |
+
+---
+
+## 8. 测试文件
+
+| 文件 | 行数 | 覆盖范围 |
+|------|------|----------|
+| `chrome_actions_test.go` | 834 | action 参数解析、特殊键映射、select_option 序列化、eval_js expression 解析、click JS 回落 |
+| `page_manager_test.go` | 441 | PageManager CRUD、genID 唯一性、ringBuf、MaxPages 限制、Janitor 逻辑、cleanupEntry 引用计数 |
+| `chrome_inspect_test.go` | 121 | inspectConsole/inspectNetwork 过滤逻辑、storage 过滤、DOM flatten |
+| `config_test.go` | 171 | 配置加载/默认值/校验/JSON 语法错误定位 |
+| `reconnect_test.go` | 146 | runCDP 重试语义、ctx 超时 vs transport 断开分类 |
+| `http_envelope_test.go` | 71 | WriteOK/WriteErr 信封编码 |
+
+---
+
+## 9. 文件依赖关系 (简化)
+
+```
+main.go
+  ├── config.go          (LoadOrCreateConfig)
+  ├── logger.go          (NewLogger)
+  ├── pid_manager.go     (WritePID, killExisting)
+  ├── page_manager.go    (NewPageManager)
+  │     ├── chrome_proc_linux.go  (startupChromeCleanup)
+  │     └── defaultCreateCtx      (chromedp.NewExecAllocator)
+  └── http_server.go     (NewHTTPServer)
+        ├── handler_new_page.go     → page_manager.New()
+        ├── handler_control_page.go → chrome_actions.go (DispatchAction)
+        ├── handler_look_page.go    → chrome_inspect.go (DispatchInspect)
+        ├── handler_close_page.go   → page_manager.Close()
+        └── handler_list_pages.go   → page_manager.List()
+```
+
+---
+
+## 10. 版本信息
+
+- **模块路径**: `github.com/liusm191/GoWebDebugTool`
+- **Go 版本**: 1.26+
+- **核心依赖**: `chromedp/chromedp` v0.15.1 + `chromedp/cdproto`
+- **版本号**: 在 `main.go` 的 `const Version` 中维护，`-v` 输出

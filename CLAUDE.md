@@ -112,6 +112,7 @@ CI 与 review 都会强制此规则。
 - **Agent 接入**：从 [`MCP_Proc_Def.md`](./MCP_Proc_Def.md) 开始。
 - **Kilo Agent**：从 [`KILO.md`](./KILO.md) 开始 (内容是指针文件)。
 - **SubAgent 拆分**：从 [`AGENT.md`](./AGENT.md) 开始。
+- **知识库**：从 [`docs/INDEX.md`](./docs/INDEX.md) 开始，包含架构、生命周期、Action/Inspect 详解、反检测、重连策略。
 
 ---
 

@@ -4,6 +4,7 @@
 `GoWebDebugTool` 五接口的协作约束。
 
 接口字段与错误码的权威定义在 [`MCP_Proc_Def.md`](./MCP_Proc_Def.md)；本文件只讨论 **使用策略**。
+完整知识库索引见 [`docs/INDEX.md`](./docs/INDEX.md)。
 
 ---
 
