@@ -103,7 +103,7 @@ cd /path/to/instance-dir
 
 ```bash
 # 通过 PID 文件查找
-find /usr/local -name "GoWebDebugTool.*.pid" -exec sh -c '
+find /path/to/install -name "GoWebDebugTool.*.pid" -exec sh -c '
   port=$(basename "$1" | sed "s/GoWebDebugTool\.\(.*\)\.pid/\1/")
   pid=$(cat "$1")
   echo "port=$port pid=$pid dir=$(dirname "$1")"

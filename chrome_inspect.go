@@ -177,8 +177,8 @@ func boolJS(cond bool, snippet string) string {
 }
 
 func inspectDOM(e *PageEntry, p map[string]any) (any, error) {
-	// 默认 max_depth=3:R129 报告指出大页面 max_depth=5 偶发 context deadline
-	// 超时;max_depth=3 稳定。R12 报告 P3:对 #root 等 React 容器节点调用
+	// 默认 max_depth=3:大页面 max_depth=5 偶发 context deadline
+	// 超时;max_depth=3 稳定。对 #root 等 React 容器节点调用
 	// dom 接口在 max_depth=3/5 时仍 60s+ 不返回(整个 React 应用子树极深,
 	// 序列化阻塞主线程)。修复:
 	//   1) max_depth 硬上限 10(>10 静默截断到 10,避免无止境拉深);
@@ -230,7 +230,7 @@ func inspectDOM(e *PageEntry, p map[string]any) (any, error) {
 
 	// 长 DOM 树可能触发 page_timeout;给 max_depth>0 路径加一层独立超时保护
 	// (默认 20s,与 actWait 默认保持一致;调用方页面级 page_timeout_seconds
-	// 仍为更外层兜底)。R129 报告指出无限深度在大型 SPA 上会 context deadline。
+	// 仍为更外层兜底)。无限深度在大型 SPA 上会 context deadline。
 	cdpCtx := e.Ctx
 	if depth > 0 {
 		var cancel context.CancelFunc
@@ -287,7 +287,7 @@ func flattenNode(n *cdp.Node) map[string]any {
 // 时停止递归(已收集的子树完整返回)。返回 (result, truncated, collected)。
 // truncated=true 表示节点数达到 limit 触发了截断。
 //
-// R12 报告 P3:对 #root/body 等 React 容器节点调用 dom 接口,即使 max_depth=3
+// 对 #root/body 等 React 容器节点调用 dom 接口,即使 max_depth=3
 // 也可能序列化上万节点(整棵 React 组件树)。增加 limit 兜底防止 60s+ 不返回。
 func flattenNodeWithLimit(n *cdp.Node, limit int) (map[string]any, bool, int) {
 	if n == nil {
@@ -644,7 +644,7 @@ func flattenFrame(f *cdp.Frame) map[string]any {
 }
 
 // inspectConsole 对 e.console 环形缓冲做 level / since / limit / contains 过滤。
-// 返回值带 collection_healthy 字段(报告 20260827_141812 T4): 当 console 采集
+// 返回值带 collection_healthy 字段: 当 console 采集
 // 最近 60s 内无新事件入队时 healthy=false,提示 caller 采集可能停滞,改用
 // UI 断言 + 服务端日志 + 页内 fetch 探针。
 func inspectConsole(e *PageEntry, p map[string]any) (any, error) {
@@ -666,7 +666,7 @@ func inspectConsole(e *PageEntry, p map[string]any) (any, error) {
 }
 
 // inspectNetwork 对 e.network 环形缓冲做 method / status / url_contains / since / limit 过滤。
-// 返回值带 collection_healthy 字段(报告 20260827_141812 T4): 当 network 采集
+// 返回值带 collection_healthy 字段: 当 network 采集
 // 最近 60s 内无新事件入队时 healthy=false,提示 caller 采集可能停滞(CDP
 // Network domain 失连等),改用 UI 断言 + 服务端日志 + 页内 fetch 探针。
 func inspectNetwork(e *PageEntry, p map[string]any) (any, error) {

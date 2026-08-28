@@ -274,7 +274,7 @@ type PageEntry struct {
 
 	// lastConsolePush / lastNetworkPush 记录最近一次 console/network 事件
 	// 入队的 UTC 时间,用于 LookChromePageInfo 返回采集健康度字段
-	// (报告 20260827_141812 T4:network 日志在 06:26:39 UTC 后停止增长,
+	// network 日志在停止增长后,
 	// 而页面实际仍在正常发起请求,证据链断裂)。
 	// 判断策略: 距上次入队超过 collectionStaleThreshold(默认 60s) 即视为
 	// 采集停滞(healthy=false),提示 caller 改用 UI 断言 + 服务端日志 +
@@ -1058,7 +1058,7 @@ func (e *PageEntry) NetworkSnapshot() []NetworkEvent {
 }
 
 // collectionStaleThreshold 是判断 console/network 采集是否停滞的阈值。
-// 报告 20260827_141812 T4:network 日志在 06:26:39 UTC 后停止增长,而页面
+// network 日志在停止增长,而页面
 // 实际仍在正常发起请求。设置 60s 阈值:距上次入队超过 60s 即视为采集停滞,
 // 提示 caller 改用 UI 断言 + 服务端日志 + 页内 fetch 探针。
 const collectionStaleThreshold = 60 * time.Second

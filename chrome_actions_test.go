@@ -356,7 +356,7 @@ func TestDispatchActionHeartbeatRegistered(t *testing.T) {
 
 // TestResolveEvalJSExpressionPriority 验证 eval_js 参数解析的优先级：
 // expression > expression_b64 > script > script_b64。
-// 历史 BUG-EVAL-JSON-ESCAPE (Round 39 报告 T1): 长表达式/含特殊字符时,
+// 历史 BUG-EVAL-JSON-ESCAPE: 长表达式/含特殊字符时,
 // 客户端 base64 编码走 expression_b64 可彻底绕开 JSON body 转义歧义。
 func TestResolveEvalJSExpressionPriority(t *testing.T) {
 	cases := []struct {
@@ -462,7 +462,7 @@ func TestDispatchActionEvalJSRequiresExpression(t *testing.T) {
 }
 
 // TestDispatchActionNavigateRequiresURL ensures navigate still fails fast
-// without url after the R129 wait_ms extension. Regression guard for the
+// without url after the wait_ms extension. Regression guard for the
 // nav contract.
 func TestDispatchActionNavigateRequiresURL(t *testing.T) {
 	entry := &PageEntry{}
@@ -476,7 +476,7 @@ func TestDispatchActionNavigateRequiresURL(t *testing.T) {
 }
 
 // TestDispatchActionNavigateAcceptsWaitMs confirms wait_ms param doesn't
-// break the dispatch surface (R129 enhancement: optional wait_ms gives
+// break the dispatch surface (enhancement: optional wait_ms gives
 // callers a way to extend per-action timeout on long URLs / first React
 // route load).
 //
@@ -500,7 +500,7 @@ func TestDispatchActionNavigateAcceptsWaitMs(t *testing.T) {
 	}()
 }
 // TestDispatchActionClickRequiresSelector ensures click fails fast without a
-// selector — the JS fallback path (report 20260730_225835) must not weaken
+// selector — the JS fallback path must not weaken
 // the param contract.
 func TestDispatchActionClickRequiresSelector(t *testing.T) {
 	entry := &PageEntry{}
@@ -602,7 +602,7 @@ func TestWSStateSnapshotJSShape(t *testing.T) {
 	}
 }
 
-// TestSelectOptionPayloadJSONMarshalsEmptyArrays 回归 2026-08-24 R17 工具报告 T1:
+// TestSelectOptionPayloadJSONMarshalsEmptyArrays 回归历史 bug:
 // {"selector":..., "value":"200"} 单值调用时 texts/indices 为 nil slice,
 // json.Marshal 输出 null,注入页面的 JS `payload.texts.includes(...)` 抛
 // "TypeError: Cannot read properties of null (reading 'includes')"。
@@ -625,7 +625,7 @@ func TestSelectOptionPayloadJSONMarshalsEmptyArrays(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// 报告 20260827_141812 回归测试
+// 回归测试
 // ---------------------------------------------------------------------------
 
 // TestLookupSpecialKeyCoversCommonSpecialKeys 验证 T1 修复的特殊键表覆盖

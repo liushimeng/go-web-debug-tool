@@ -27,20 +27,20 @@ Content-Type: application/json
 
 | action | params 字段 | 含义 |
 |--------|-------------|------|
-| `click` | `selector` (string), `nth` (int, 可选, 默认 0), `timeout_ms` (int, 可选) | 单击匹配的 DOM 元素。`timeout_ms` 给该次点击套一层独立子 ctx(默认仍走 `page_timeout_seconds`);点击触发的 React 状态更新 + 后端 API + cookie set 经常超过 60s,可显式拉长(如 120s)。<br>**R12 报告 P2**:登录按钮 `click button[type=submit]` 在该路径上多次返回 1001(action execution failed: context deadline exceeded)。两种解决方式:`timeout_ms` 拉长该次点击预算,或改用 `eval_js` 直接 `btn.click()` 绕过 chromedp 的 stable-wait。<br>**报告 20260730_225835 修复**:`chromedp.Click` 因 ctx 超时(stable-wait 在 React SPA 反复 re-render 下等不到稳定帧)失败时,服务端自动回落到 `querySelector + el.click()` JS 合成点击路径,返回 `{"clicked": sel, "mode": "js"}`;回落后元素仍不存在才报错。与 `input_text` 的 `use_js` 默认策略同源。 |
-| `human_click` | `selector` (string) | 模拟人类点击：沿贝塞尔曲线移动鼠标到元素中心，带有随机延迟和微小抖动，更难被反爬检测。<br>**报告 20260827_141812 T3 修复**: 点击前校验元素是否在视口内 + `elementFromPoint` 是否命中目标；不在视口时自动 `scrollIntoView` 后再点击。返回值带 `viewport_checked: true` 和 `scrolled_into_view: bool` 字段,让 caller 知道是否发生过滚动。滚动后仍不可交互(不在视口 / 未命中)时返回 2002 明确错误,避免「假成功」误导测试结论。 |
+| `click` | `selector` (string), `nth` (int, 可选, 默认 0), `timeout_ms` (int, 可选) | 单击匹配的 DOM 元素。`timeout_ms` 给该次点击套一层独立子 ctx(默认仍走 `page_timeout_seconds`);点击触发的 React 状态更新 + 后端 API + cookie set 经常超过 60s,可显式拉长(如 120s)。 |
+| `human_click` | `selector` (string) | 模拟人类点击：沿贝塞尔曲线移动鼠标到元素中心，带有随机延迟和微小抖动，更难被反爬检测。<br>点击前校验元素是否在视口内 + `elementFromPoint` 是否命中目标；不在视口时自动 `scrollIntoView` 后再点击。返回值带 `viewport_checked: true` 和 `scrolled_into_view: bool` 字段,让 caller 知道是否发生过滚动。滚动后仍不可交互(不在视口 / 未命中)时返回 2002 明确错误,避免「假成功」误导测试结论。 |
 | `right_click` | `selector` | 右键点击 |
 | `double_click` | `selector` | 双击 |
 | `hover` | `selector` | 鼠标悬停（dispatch `mouseover` 事件） |
 | `scroll` | `selector` (可选) / `delta_x` + `delta_y` (number), `use_wheel` (bool, 可选) | 三种模式：① 给 `selector` 时把元素滚到视口可见；② `use_wheel=true` 时触发真实 `WheelEvent`；③ 缺省调用 `window.scrollBy` |
 | `scroll_to` | `selector`, `block` (string, 可选: `"start"`/`"center"`/`"end"`/`"nearest"`, 默认 `"center"`) | 把元素滚动到视口可见，等价 `el.scrollIntoView` |
-| `key_press` | `key` (string, 例如 `"Enter"`, `"ArrowDown"`), `modifiers` (string[] 或 "ctrl,shift", 可选) | 按键，支持修饰键 (ctrl/shift/alt/meta)。<br>**报告 20260827_141812 T1 修复**: 旧实现把 `"Enter"`/`"Tab"`/`"ArrowDown"` 等键名直接喂给 `chromedp.KeyEvent`,在很多页面里被当成字面文本输入(搜索输入框值变成 `"k3EnterEnter"`)。修复: 把常见特殊键名(Enter/Tab/Escape/Backspace/Delete/Insert/Space/ArrowUp/Down/Left/Right/Home/End/PageUp/PageDown/F1-F12 及其别名)映射到 CDP `Input.dispatchKeyEvent` 的 keyDown/keyUp 事件,同时携带 `windowsVirtualKeyCode` + `nativeVirtualKeyCode`,浏览器与框架才能正确识别为系统按键。未识别的键名(如 `"a"`/`"1"`/`"中文"` 等字符)仍走 `chromedp.KeyEvent` 字符路径,保持向后兼容。返回值带 `mode: "keyevent"` 或 `mode: "sendkeys"` 标识实际生效的路径。 |
+| `key_press` | `key` (string, 例如 `"Enter"`, `"ArrowDown"`), `modifiers` (string[] 或 "ctrl,shift", 可选) | 按键，支持修饰键 (ctrl/shift/alt/meta)。<br>特殊键名(Enter/Tab/Escape/Backspace/Delete/Insert/Space/ArrowUp/Down/Left/Right/Home/End/PageUp/PageDown/F1-F12 及其别名)映射到 CDP `Input.dispatchKeyEvent` 的 keyDown/keyUp 事件,同时携带 `windowsVirtualKeyCode` + `nativeVirtualKeyCode`,浏览器与框架才能正确识别为系统按键。未识别的键名(如 `"a"`/`"1"`/`"中文"` 等字符)仍走 `chromedp.KeyEvent` 字符路径,保持向后兼容。返回值带 `mode: "keyevent"` 或 `mode: "sendkeys"` 标识实际生效的路径。 |
 | `press_sequence` | `keys` (string 空格分隔 / string[]) | 按顺序触发按键序列。支持 `"Control+A"`、`"Tab Tab Enter"`、`["Control+A","Delete"]` 等内联 modifier 写法 |
-| `input_text` | `selector`, `text`, `clear` (bool, 默认 `true`), `use_js` (`"auto"`/`"true"`/`"false"`, 或 bool, 默认 `"true"`), `wait_ms` (int, 默认 0, 最大 10000) | 在输入框输入文本，可选先清空。<br>`use_js` 控制赋值路径：`"auto"` 先走 `chromedp.SendKeys`；若因 ctx 超时（典型如 React/Vue 受控 input 的 stable-wait 死循环）失败，自动回落到原生 JS `value` setter + `input`/`change` 事件序列；`"true"` 强制走 JS；`"false"` 强制走 SendKeys 不回落。返回值会带 `"mode": "sendkeys"` 或 `"mode": "js"` 标识实际生效的路径。`wait_ms` 在赋值前用 JS 轮询等待 selector 出现，**JS 路径还会递归穿透 ShadowRoot + 同源 iframe**（修复 BUG-INPUT-CAPTCHA-WAIT / Round 39 报告 T2：验证码输入框常被异步注入或嵌在 iframe 内）。最大 10s，超时只记日志不阻断，caller 可自行 retry。 |
+| `input_text` | `selector`, `text`, `clear` (bool, 默认 `true`), `use_js` (`"auto"`/`"true"`/`"false"`, 或 bool, 默认 `"true"`), `wait_ms` (int, 默认 0, 最大 10000) | 在输入框输入文本，可选先清空。<br>`use_js` 控制赋值路径：`"auto"` 先走 `chromedp.SendKeys`；若因 ctx 超时（典型如 React/Vue 受控 input 的 stable-wait 死循环）失败，自动回落到原生 JS `value` setter + `input`/`change` 事件序列；`"true"` 强制走 JS；`"false"` 强制走 SendKeys 不回落。返回值会带 `"mode": "sendkeys"` 或 `"mode": "js"` 标识实际生效的路径。`wait_ms` 在赋值前用 JS 轮询等待 selector 出现，**JS 路径还会递归穿透 ShadowRoot + 同源 iframe**（验证码输入框常被异步注入或嵌在 iframe 内）。最大 10s，超时只记日志不阻断，caller 可自行 retry。 |
 | `human_input` | `selector`, `text` | 模拟人类输入：逐字符输入，每字符间随机延迟 50-200ms，每 5-10 字符额外停顿 200-500ms，更难被反爬检测 |
 | `clear_input` | `selector` | 仅清空输入框，不输入 |
 | `upload_file` | `selector` (input[type=file]), `file_paths` (string[] 绝对路径) / `file_path` (string 旧版兼容) | 上传文件 |
-| `select_option` | `selector` + `value`/`values`/`text`/`index`/`indices` 之一, `wait_stable` (bool, 可选, 默认 `true`) | 选中 `<select>` 里的 option，支持按 value/text/index，多选传 `values`/`indices` 数组。<br>**报告 20260827_141812 T2 修复**: `wait_stable` 控制选中后是否等待 DOM 稳定(最多 3s)再返回。对「先选用户、再异步填充模型选项」的 React 联动下拉,旧实现多次返回 2002 context deadline exceeded(即使客户端超时放宽至 100s),且超时后目标 value 未被设置(疑 React 重渲染冲刷)。`wait_stable=false` 跳过稳定等待,立刻返回已设置结果,让 caller 自行决定后续策略(如 `eval_js` 验证)。返回值带 `wait_stable: bool` 字段。 |
+| `select_option` | `selector` + `value`/`values`/`text`/`index`/`indices` 之一, `wait_stable` (bool, 可选, 默认 `true`) | 选中 `<select>` 里的 option，支持按 value/text/index，多选传 `values`/`indices` 数组。<br>`wait_stable` 控制选中后是否等待 DOM 稳定(最多 3s)再返回。对「先选用户、再异步填充模型选项」的 React 联动下拉,旧实现多次返回 2002 context deadline exceeded(即使客户端超时放宽至 100s),且超时后目标 value 未被设置(疑 React 重渲染冲刷)。`wait_stable=false` 跳过稳定等待,立刻返回已设置结果,让 caller 自行决定后续策略(如 `eval_js` 验证)。返回值带 `wait_stable: bool` 字段。 |
 | `drag` | `from` (source selector), `to` (target selector), `data` (可选 `{mime: payload}`), `drop_effect` (可选: `"copy"`/`"move"`/`"link"`, 默认 `"move"`) | 触发 HTML5 拖拽事件序列 (dragstart→dragenter→dragover→drop→dragend) |
 | `new_tab` | `url` (string), `wait_until` (可选) | 在当前浏览器内打开新标签，返回 `spawned_page_id` |
 | `close_tab` | — | 主动关闭当前标签页（CDP 层级），调用方应在收到响应后从索引中移除该 page_id |
@@ -49,7 +49,7 @@ Content-Type: application/json
 | `forward` | — | 前进一步 |
 | `reload` | `ignore_cache` (bool, 默认 `false`) | 重载页面 |
 | `wait` | `selector` (可选), `timeout_ms` (int, 默认 `page_timeout_seconds * 1000`), `state` (可选: `"visible"` / `"hidden"` / `"attached"`), `duration_ms` (可选, 无 `selector` 时) | 等待元素或超时；无 `selector` 时等 `duration_ms` 毫秒 |
-| `eval_js` | `expression` (string, 优先), `expression_b64` (string, base64, 长表达式/含特殊字符时用), `script` (string, 兼容旧版), `script_b64` (string, base64, 兼容旧版的 b64 入口), `await_promise` (bool, 默认 `false`) | 在页面上下文执行 JS，返回结果序列化为 JSON。<br>1. 优先级：`expression` > `expression_b64` > `script` > `script_b64`，四种互斥，同时只会取一个。<br>2. `expression` 与 `script` 等价，支持以兼容旧调用；`expression_b64` / `script_b64` 是服务端 base64 解码后的等价路径，**长 payload / 含反斜杠/引号/换行/控制字符时强烈建议走 b64**，完全绕开 JSON body 转义歧义（修复 BUG-EVAL-JSON-ESCAPE / Round 39 报告 T1）。`b64` 字段同时支持标准 base64 和 `RawStdEncoding`（无 padding）。<br>3. `await_promise=true` 时使用 CDP `Runtime.evaluate` 的 `awaitPromise=true`，并按 `remoteObject.Type` 严格分支（string/number/boolean/object/...）。当使用 `script` / `script_b64` 字段且 `await_promise=true` 时，自动包装为 `(async()=>{ ... })()` 以支持 top-level await。<br>4. 返回值结构与 CDP 协议对齐；原始 object 会 `json.Unmarshal(remoteObject.Value)` 还原为嵌套 map/array。 |
+| `eval_js` | `expression` (string, 优先), `expression_b64` (string, base64, 长表达式/含特殊字符时用), `script` (string, 兼容旧版), `script_b64` (string, base64, 兼容旧版的 b64 入口), `await_promise` (bool, 默认 `false`) | 在页面上下文执行 JS，返回结果序列化为 JSON。<br>1. 优先级：`expression` > `expression_b64` > `script` > `script_b64`，四种互斥，同时只会取一个。<br>2. `expression` 与 `script` 等价，支持以兼容旧调用；`expression_b64` / `script_b64` 是服务端 base64 解码后的等价路径，**长 payload / 含反斜杠/引号/换行/控制字符时强烈建议走 b64**，完全绕开 JSON body 转义歧义（base64 路径修复长 payload 的 JSON 转义歧义）。`b64` 字段同时支持标准 base64 和 `RawStdEncoding`（无 padding）。<br>3. `await_promise=true` 时使用 CDP `Runtime.evaluate` 的 `awaitPromise=true`，并按 `remoteObject.Type` 严格分支（string/number/boolean/object/...）。当使用 `script` / `script_b64` 字段且 `await_promise=true` 时，自动包装为 `(async()=>{ ... })()` 以支持 top-level await。<br>4. 返回值结构与 CDP 协议对齐；原始 object 会 `json.Unmarshal(remoteObject.Value)` 还原为嵌套 map/array。 |
 | `add_script` | `script` (string) | 通过 `Page.addScriptToEvaluateOnNewDocument` 在每个新文档创建前注入脚本（一次注入，对所有后续导航生效），返回 `{"script_id": "..."}`。常用于反检测场景：覆盖 `navigator.webdriver`、`navigator.languages`、`window.chrome.runtime` 等；与 `eval_js` 的区别是 `eval_js` 只对当前帧执行一次，`add_script` 跨导航持续生效。 |
 | `remove_script` | `script_id` (string) | 通过 `Page.removeScriptToEvaluateOnNewDocument` 按 identifier 移除先前注入的脚本，使其不再对后续导航生效；已注入窗口的副作用需 `reload` 才能清掉（CDP 协议层面无法做到无刷新移除）。返回 `{"removed": "<script_id>"}`。未知 id 返回 2003。 |
 | `set_cookie` | `name`, `value`, `domain` (可选), `path` (可选), `expires` (可选, RFC3339) | 设置 Cookie |
@@ -58,7 +58,7 @@ Content-Type: application/json
 | `clear_storage` | `kind` (`"local"`/`"session"`, 默认 `"local"`), `keys` (string[] 可选, 不传则清空全部) | 清空 localStorage / sessionStorage（全部或指定 key） |
 | `set_viewport` | `width` (int), `height` (int), `device_scale_factor` (number, 默认 1), `mobile` (bool) | 调整浏览器视口大小（CSS 像素），同时影响后续截图分辨率 |
 | `screenshot` | `full_page` (bool, 默认 `false`), `format` (`"png"`/`"jpeg"`, 默认 `"png"`), `quality` (int 1-100, 仅 jpeg) | 立即截图 (与 `/LookChromePageInfo info=screenshot` 等价，提供给习惯 control 入口的 Agent) |
-| `heartbeat` | — | 轻量心跳：只读 `document.title`，无副作用；同时刷新 `entry.LastUsedAt` 防止 janitor 按 `chrome_idle_timeout_seconds` 闲置回收。狼人杀/斗地主等长对局等待场景，每 4 分钟调用一次即可保活 5 分钟闲置阈值的 page。 |
+| `heartbeat` | — | 轻量心跳：只读 `document.title`，无副作用；同时刷新 `entry.LastUsedAt` 防止 janitor 按 `chrome_idle_timeout_seconds` 闲置回收。长会话等待场景，每 4 分钟调用一次即可保活 5 分钟闲置阈值的 page。 |
 
 > 任何动作若需要选择器，遵循标准 CSS Selector 语法。`nth` 默认为 0 (即第一个匹配元素)。
 
@@ -266,7 +266,7 @@ Content-Type: application/json
 
 ### 8.7 React 受控 input 写入模式
 
-> **R12 报告 P3**:自动化 Agent 在 React 受控 input(如 create-room 模态的 range slider、
+> 自动化 Agent 在 React 受控 input(如 create-room 模态的 range slider、
 > 各种 `<input value={...} onChange>`)上,直接用 `dispatchEvent` 设置 `value` 时
 > **React 状态不更新**(受控组件监听 React 重写的 getter,绕过它 onChange 永远拿不到)。
 > 此时应改用原生 setter 路径 — 这正是 `input_text use_js=true`(默认值)已经实现的语义,

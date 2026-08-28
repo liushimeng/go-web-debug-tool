@@ -44,7 +44,7 @@ func DispatchInspect(e *PageEntry, info string, params map[string]any) (any, err
 
 **采集健康度** (`collection_healthy`): 最近 60 秒内有新事件入队则为 `true`，否则 `false`。
 提示 caller 采集可能停滞，建议改用 UI 断言 + 服务端日志 + 页内 fetch 探针。
-(修复报告 20260827_141812 T4)
+
 
 ### 2.2 network
 
@@ -94,7 +94,7 @@ func DispatchInspect(e *PageEntry, info string, params map[string]any) (any, err
 {"info": "dom", "params": {"max_depth": 3, "node_count_limit": 2000}}
 ```
 
-**保护机制** (修复报告 R129/R12):
+**保护机制**:
 - `max_depth` 默认 3，硬上限 10 (防 SPA 深层序列化超时)
 - `node_count_limit` 默认 2000，硬上限 5000 (防 React 容器节点序列化阻塞)
 - 超限时返回 `truncated=true` + `collected_nodes` 已收集数

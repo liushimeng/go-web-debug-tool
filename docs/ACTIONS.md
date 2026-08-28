@@ -63,7 +63,7 @@ func DispatchActionWithCtx(ctx context.Context, e *PageEntry, action string, par
 {"action": "key_press", "params": {"key": "Enter", "modifiers": ["ctrl"]}}
 ```
 
-**特殊键映射** (修复报告 20260827_141812 T1):
+**特殊键映射**:
 
 旧实现用 `chromedp.KeyEvent("Enter")`，在很多页面被当作字面字符输入。修复后：
 - Enter/Tab/Escape/Backspace/Arrow* 等 20+ 特殊键走 CDP `Input.dispatchKeyEvent` 的 keyDown/keyUp
@@ -116,7 +116,7 @@ modifier 支持: `ctrl/control/shift/alt/option/meta/cmd/command`，大小写不
 
 - 支持 `value/values/text/texts/index/indices` 多种匹配方式
 - **wait_stable (默认 true)**: 选中后等待 DOM 稳定 (最多 3s)，应对 React 联动下拉
-- **wait_stable=false**: 跳过稳定等待，立刻返回 (报告 20260827_141812 T2 修复)
+- **wait_stable=false**: 跳过稳定等待，立刻返回
 
 ### 4.4 clear_input / upload_file
 

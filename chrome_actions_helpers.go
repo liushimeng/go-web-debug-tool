@@ -14,7 +14,7 @@ import (
 // It generates a random starting point near the element, moves along a curved path
 // to the target, and then clicks with realistic timing.
 //
-// 报告 20260827_141812 T3: 旧实现对视口外元素误报成功(getBoundingClientRect().top=-23,
+// 旧实现对视口外元素误报成功(getBoundingClientRect().top=-23,
 // elementFromPoint=null 时仍返回 code=0,但实际无任何点击效果,React onClick 未触发)。
 // 修复: 点击前校验元素是否在视口内 + elementFromPoint 是否命中目标; 不在视口时
 // 自动 scrollIntoView 后再点击,并在返回值里带 viewport_checked / scrolled_into_view
@@ -62,7 +62,7 @@ func actHumanClick(e *PageEntry, p map[string]any) (any, error) {
 	hitSelf := box[5] != 0
 	scrolledIntoView := false
 
-	// 报告 20260827_141812 T3: 元素不在视口内或 elementFromPoint 未命中目标时,
+	// 元素不在视口内或 elementFromPoint 未命中目标时,
 	// 先 scrollIntoView 把元素滚入视口,再重新取 bounding box 计算点击坐标。
 	// 避免「假成功」误导测试结论。
 	if !visible || !hitSelf {

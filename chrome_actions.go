@@ -175,7 +175,7 @@ func actClick(e *PageEntry, p map[string]any) (any, error) {
 		defer cancel()
 	}
 	if err := runCDP(cdpCtx, chromedp.Click(sel, chromedp.ByQuery)); err != nil {
-		// 报告 20260730_225835:click 在 React SPA 上 50% 超时。根因是
+		// click 在 React SPA 上偶发超时。根因是
 		// chromedp.Click 内部链 WaitVisible→scrollIntoView→stable-wait
 		// (等待元素连续两帧位置不变)→坐标点击;React 每次 re-render 都可能
 		// unmount/位移元素,stable-wait 永远等不到稳定帧,把整次点击拖到
@@ -341,7 +341,7 @@ func actKeyPress(e *PageEntry, p map[string]any) (any, error) {
 		return nil, err
 	}
 	mods := parseModifiers(p["modifiers"])
-	// 报告 20260827_141812 T1: 旧实现把 "Enter"/"Tab"/"ArrowDown" 等键名
+	// 旧实现把 "Enter"/"Tab"/"ArrowDown" 等键名
 	// 直接喂给 chromedp.KeyEvent,在很多页面里被当成字面文本输入
 	// (search 输入框值变成 "k3EnterEnter")。根因是 chromedp.KeyEvent 用
 	// SendKeys 路径,对未在字符表里的键名退化为字面字符。修复:把常见
@@ -515,7 +515,7 @@ func actPressSequence(e *PageEntry, p map[string]any) (any, error) {
 	}
 
 	// 单条使用 modifiers 字段；多条时建议调用方在每条里写明 (如 "Control+A")
-	// 报告 20260827_141812 T1 关联: 同样的特殊键误识别问题也存在于
+	// 同样的特殊键误识别问题也存在于
 	// press_sequence。沿用 actKeyPress 的特殊键表,识别到 Enter/Tab/
 	// ArrowDown 等键名时,直接走 dispatchSpecialKey(per-key CDP keyDown/keyUp),
 	// 否则走 chromedp.KeyEvent 字符路径。
@@ -635,7 +635,7 @@ func actInputText(e *PageEntry, p map[string]any) (any, error) {
 	}
 
 	// wait_ms:在执行赋值前,先等 selector 出现;主要用于动态加载的输入框
-	// (验证码 iframe、SPA 懒加载表单等)。Round 39 报告 T2:验证码输入框
+	// (验证码 iframe、SPA 懒加载表单等)。验证码输入框
 	// 经常是 SPA 异步注入,直接 querySelector 拿到 null → 2002。给 caller
 	// 一个"等到出现再赋值"的口子。默认 0(不等),最大 10s。
 	waitMS := 0
@@ -661,7 +661,7 @@ func actInputText(e *PageEntry, p map[string]any) (any, error) {
 
 	// use_js 字段：
 	//   "true"  (默认) 强制走 JS 路径，跳过 SendKeys。
-	//             BUG-T-001 (Round 39): 旧默认"auto"先 SendKeys 后回落到
+	//             旧默认"auto"先 SendKeys 后回落到
 	//             JS，在 React 受控 input 上第一次触发 onChange→re-render
 	//             时,SPA 会 unmount 掉原 <input>,后续 selector lookup 失败;
 	//             不仅 fail,而且打日志时丢失原始错误。直接走 JS 设置
@@ -764,7 +764,7 @@ func detectReactFramework(e *PageEntry) (bool, error) {
 // getter 屏蔽（React 把 input value 改写为受控字段），从而 onChange 监听器
 // 拿不到通知。原生 setter 才是 React 唯一认的"用户输入"信号。
 //
-// Round 39 报告 T2 增强: 验证码/动态注入的输入框常被包在 Shadow DOM 或同源
+// 验证码/动态注入的输入框常被包在 Shadow DOM 或同源
 // iframe 内,顶层 document.querySelector 找不到 → 2002 action failed。
 // 增加 deepSearch 路径: 递归穿透 open ShadowRoot + 同源 iframe 的 contentDocument。
 // (跨源 iframe 仍需靠 caller 用 frame 切换或 wait,本路径不破跨源安全限制)
@@ -823,7 +823,7 @@ return {ok:true,value:el.value,tag:tag.toLowerCase()};
 
 // waitForSelectorViaJS 在 actInputText 真正赋值前,先用 polling 等 selector 出现。
 //
-// 历史 BUG-INPUT-CAPTCHA-WAIT (Round 39 报告 T2): 验证码输入框 / SPA 懒加载表单
+// 历史 BUG-INPUT-CAPTCHA-WAIT: 验证码输入框 / SPA 懒加载表单
 // 经常是异步注入的,直接 querySelector 拿到 null。给 caller 一个 wait_ms 旋钮,
 // 在 JS 端用 setTimeout 轮询,首次出现即返回(<=waitMS)。匹配 inputTextViaJS
 // 的 deepSearch 语义(穿透 ShadowRoot + 同源 iframe),不要让 caller 再写
@@ -911,7 +911,7 @@ func actClearInput(e *PageEntry, p map[string]any) (any, error) {
 // nil slice 必须输出 [] 而非 null —— 注入页面的 JS 直接调用
 // payload.values.includes(...),null 会抛
 // "TypeError: Cannot read properties of null (reading 'includes')"
-// (2026-08-24 德州扑克 R17 工具报告 T1: {"value":"200"} 单值调用即触发,
+// (历史 bug: {"value":"200"} 单值调用即触发,
 // texts/indices 为 nil)。
 func selectOptionPayloadJSON(values []string, texts []string, indices []int) string {
 	if values == nil {
@@ -938,7 +938,7 @@ func selectOptionPayloadJSON(values []string, texts []string, indices []int) str
 //   params: {"selector":"#city","values":["a","b"]}  // 多选
 //   params: {"selector":"#city","value":"Shanghai","wait_stable":false}
 //     wait_stable (bool, 默认 true): 选中后等待 DOM 稳定(最多 3s)再返回。
-//     报告 20260827_141812 T2: 对「先选用户、再异步填充模型选项」的 React
+// 对「先选用户、再异步填充模型选项」的 React
 //     联动下拉,select_option 多次返回 2002 context deadline exceeded(即使
 //     客户端超时放宽至 100s),且超时后目标 value 未被设置(疑 React 重渲染
 //     冲刷)。wait_stable=false 跳过稳定等待,立刻返回已设置结果,让 caller
@@ -1013,7 +1013,7 @@ func actSelectOption(e *PageEntry, p map[string]any) (any, error) {
 	}
 
 	payload := selectOptionPayloadJSON(values, texts, indices)
-	// 稳定等待策略(报告 20260827_141812 T2):
+	// 稳定等待策略:
 	//   - 选中后记录当前 DOM 子树快照(outerHTML 长度 + 子节点数 + 选中态),
 	//     每 150ms 重采一次,连续两次一致视为稳定。
 	//   - 最多等 3s(远低于 page_timeout_seconds 默认 60s),超时即返回当前
@@ -1135,7 +1135,7 @@ func actNavigate(e *PageEntry, p map[string]any) (any, error) {
 		return nil, err
 	}
 	e.LastURL = url
-	// R129 报告:navigate 到长 URL / 首次加载 React 路由时偶发
+	// navigate 到长 URL / 首次加载 React 路由时偶发
 	// context deadline exceeded。可选 wait_ms 给调用方一个显式等待入口;
 	// 默认仍走 e.Ctx(由 page_timeout_seconds 控制)。
 	cdpCtx := e.Ctx
@@ -1196,20 +1196,20 @@ func actWait(e *PageEntry, p map[string]any) (any, error) {
 //   - 同时支持 params.expression（优先）和 params.script（兼容旧调用）。
 //   - 所有路径统一走 CDP Runtime.evaluate + WithReturnByValue(true)，返回结果
 //     严格按 remoteObject.Type 分支处理（convertRemoteObject）：
-//       * string → 返回 Value 字符串（不再误序列化为 {}，修复 Round 1-14 报告 BUG-EVAL-PROMISE）
+//       * string → 返回 Value 字符串（不再误序列化为 {}，修复 BUG-EVAL-PROMISE）
 //       * number/boolean → 转为 float64/bool
 //       * undefined → nil
 //       * object 且 subtype=="null" → nil
 //       * 其它 object → json.Unmarshal(remoteObject.Value) 还原为 Go 类型
 //   - params.await_promise=true 时额外启用 awaitPromise=true 等待 Promise resolve。
 //   - params.script 是按"多语句脚本"语义接收的；当 usedScript 时，自动包装为
-//     `(async()=>{ ... })()` 以支持 top-level await（修复 Round 14 报告 BUG-EVAL-TOP-LEVEL-AWAIT）。
+//     `(async()=>{ ... })()` 以支持 top-level await（修复 BUG-EVAL-TOP-LEVEL-AWAIT）。
 //   - 长表达式/包含特殊字符(\/\"\n/控制字符)时，强烈建议使用 params.expression_b64 /
 //     params.script_b64：服务端会先 base64 解码得到原始 JS 再执行。完全绕过 JSON body
 //     转义对反斜杠/引号/换行的歧义。优先级：expression > expression_b64 > script > script_b64。
-//     （修复 Round 39+ 报告 BUG-EVAL-JSON-ESCAPE / T1）
+//     （修复 BUG-EVAL-JSON-ESCAPE）
 //
-// BUG-R82-P1-NEW (2026-07-10 报告): 此前 await_promise=false 路径走 chromedp.Evaluate
+// BUG-R82-P1-NEW: 此前 await_promise=false 路径走 chromedp.Evaluate
 // 反射，对 string / number / boolean 原始值会错误序列化为 {}（chromedp 反射把
 // RemoteObject.Value 当对象反序列化，原始类型走 default 分支丢信息）。修复：统一走
 // CDP Runtime.evaluate + WithReturnByValue(true) + convertRemoteObject，按 Type 分支
@@ -1273,7 +1273,7 @@ func actEvalJS(e *PageEntry, p map[string]any) (any, error) {
 //   2) expression_b64     (string,base64) — 新路径,适合长表达式/含特殊字符
 //   3) script             (string,明文)  — 兼容旧调用
 //   4) script_b64         (string,base64) — 同 (2),但走 script 字段语义
-// 历史 BUG-EVAL-JSON-ESCAPE (Round 39 报告 T1): 长 eval_js payload 包含
+// 历史 BUG-EVAL-JSON-ESCAPE: 长 eval_js payload 包含
 // 反斜杠/引号/换行/控制字符时,客户端手动构造 JSON body 容易因转义失误触发
 // 1000 invalid JSON body;改用 base64 即可彻底回避。返回 (expression, usedScript)，
 // usedScript=true 表示调用方传入的是 script / script_b64,用于 await_promise
@@ -1624,7 +1624,7 @@ func actScreenshot(e *PageEntry, p map[string]any) (any, error) {
 // actHeartbeat 轻量级心跳 action：在不触发副作用的前提下"触碰"页面，并把
 // entry.LastUsedAt 通过 ControlPageHandler 入口处已有的刷新路径保持新鲜。
 // 用于：
-//   - 狼人杀/斗地主等全 AI 对局期间，page 在 5 分钟内没有任何操作，
+//   - 长会话对局期间，page 在 5 分钟内没有任何操作，
 //     janitor 会按 chrome_idle_timeout_seconds=300 回收。把 heartbeat
 //     调到 4 分钟一次即可保活。
 //   - Agent 想探测一个 page_id 是否还活着（不会触发 chrome 行为）。
