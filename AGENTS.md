@@ -1,4 +1,4 @@
-# AGENT.md — SubAgent 拆分策略 (Orchestrator 必读)
+# AGENTS.md — SubAgent 拆分策略 (Orchestrator 必读)
 
 本文件定义了 **主 Agent 何时应该派生 SubAgent**、SubAgent 之间如何分工与回流数据，以及围绕
 `GoWebDebugTool` 五接口的协作约束。
