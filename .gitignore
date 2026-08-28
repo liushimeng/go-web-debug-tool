@@ -1,6 +1,8 @@
 GoWebDebugTool
 GoWebDebugTool.log
+GoWebDebugTool.nohup.log
 GoWebDebugTool.pid
+GoWebDebugTool.conf
 *.test
 *.out
 .DS_Store
@@ -12,3 +14,11 @@ test_anti_detect.sh
 test_resource_block.sh
 测试工具使用问题报告_20260703_140915.md
 web-debug-tool
+
+# Secrets / runtime configs (must NEVER be committed)
+*.crt
+*.key
+*.pem
+
+# ProjectPic donation QRs are intentionally kept under ProjectPic/
+# (wechat_qr.jpg / alipay_qr.jpg) — DO NOT add *.jpg here.
