@@ -643,21 +643,35 @@ func flattenFrame(f *cdp.Frame) map[string]any {
 	return out
 }
 
-// inspectConsole 对 e.console 环形缓冲做 level / since / limit / contains 过滤
+// inspectConsole 对 e.console 环形缓冲做 level / since / limit / contains 过滤。
+// 返回值带 collection_healthy 字段(报告 20260827_141812 T4): 当 console 采集
+// 最近 60s 内无新事件入队时 healthy=false,提示 caller 采集可能停滞,改用
+// UI 断言 + 服务端日志 + 页内 fetch 探针。
 func inspectConsole(e *PageEntry, p map[string]any) (any, error) {
 	events := e.ConsoleSnapshot()
-	return filterAndLimitEvents(events, p, func(ev ConsoleEvent) map[string]any {
+	healthy, lastPush := e.ConsoleHealth()
+	out := filterAndLimitEvents(events, p, func(ev ConsoleEvent) map[string]any {
 		return map[string]any{
 			"timestamp": ev.Timestamp.Format(time.RFC3339Nano),
 			"type":      ev.Type,
 			"text":      ev.Text,
 		}
-	}), nil
+	})
+	return map[string]any{
+		"events":              out,
+		"count":               len(out),
+		"collection_healthy":  healthy,
+		"last_event_at":       lastPush.Format(time.RFC3339),
+	}, nil
 }
 
-// inspectNetwork 对 e.network 环形缓冲做 method / status / url_contains / since / limit 过滤
+// inspectNetwork 对 e.network 环形缓冲做 method / status / url_contains / since / limit 过滤。
+// 返回值带 collection_healthy 字段(报告 20260827_141812 T4): 当 network 采集
+// 最近 60s 内无新事件入队时 healthy=false,提示 caller 采集可能停滞(CDP
+// Network domain 失连等),改用 UI 断言 + 服务端日志 + 页内 fetch 探针。
 func inspectNetwork(e *PageEntry, p map[string]any) (any, error) {
 	events := e.NetworkSnapshot()
+	healthy, lastPush := e.NetworkHealth()
 	methods := stringSetFromParam(p["method"])
 	statusMin, hasMin := pNum(p, "status_min")
 	statusMax, hasMax := pNum(p, "status_max")
@@ -683,7 +697,7 @@ func inspectNetwork(e *PageEntry, p map[string]any) (any, error) {
 		}
 		filtered = append(filtered, ev)
 	}
-	return filterAndLimitEvents(filtered, p, func(ev NetworkEvent) map[string]any {
+	out := filterAndLimitEvents(filtered, p, func(ev NetworkEvent) map[string]any {
 		return map[string]any{
 			"timestamp":   ev.Timestamp.Format(time.RFC3339Nano),
 			"request_id":  ev.RequestID,
@@ -693,7 +707,13 @@ func inspectNetwork(e *PageEntry, p map[string]any) (any, error) {
 			"status_text": ev.StatusText,
 			"mime_type":   ev.MimeType,
 		}
-	}), nil
+	})
+	return map[string]any{
+		"events":              out,
+		"count":               len(out),
+		"collection_healthy":  healthy,
+		"last_event_at":       lastPush.Format(time.RFC3339),
+	}, nil
 }
 
 func stringSetFromParam(v any) map[string]struct{} {

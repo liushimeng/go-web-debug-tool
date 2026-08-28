@@ -28,8 +28,8 @@ Content-Type: application/json
 
 | info | params 字段 | 返回 `data.data` 概述 |
 |------|-------------|------------------------|
-| `console` | `level` (string[] 或逗号串, 可选: `"log"/"info"/"warn"/"error"/"debug"/...`), `limit` (int, 默认 100, 上限 500), `since` (RFC3339, 可选), `contains` (string, 可选) | 控制台日志数组 |
-| `network` | `method` (string[] 或逗号串, 可选, 大小写不敏感), `status_min`/`status_max` (int, 可选), `url_contains` (string, 可选), `limit` (默认 100, 上限 500), `since` (RFC3339, 可选) | 网络请求/响应数组（仅响应事件） |
+| `console` | `level` (string[] 或逗号串, 可选: `"log"/"info"/"warn"/"error"/"debug"/...`), `limit` (int, 默认 100, 上限 500), `since` (RFC3339, 可选), `contains` (string, 可选) | 控制台日志。返回 `{ events, count, collection_healthy, last_event_at }`。`collection_healthy` 表示采集是否健康(最近 60s 内有新事件入队)。<br>**报告 20260827_141812 T4**: 当 `collection_healthy=false` 时,提示 caller 采集可能停滞,改用 UI 断言 + 服务端日志 + 页内 fetch 探针。 |
+| `network` | `method` (string[] 或逗号串, 可选, 大小写不敏感), `status_min`/`status_max` (int, 可选), `url_contains` (string, 可选), `limit` (默认 100, 上限 500), `since` (RFC3339, 可选) | 网络请求/响应数组（仅响应事件 + blocked 事件）。返回 `{ events, count, collection_healthy, last_event_at }`。`collection_healthy` 表示采集是否健康(最近 60s 内有新事件入队)。<br>**报告 20260827_141812 T4**: 当 `collection_healthy=false` 时,提示 caller 采集可能停滞(CDP Network domain 失连等),改用 UI 断言 + 服务端日志 + 页内 fetch 探针。 |
 | `elements` | `selector` (string, 必填), `attrs` (string[], 可选), `nth` (int, 可选, 默认 0), `include_text`/`include_outer_html`/`include_rect` (bool, 可选, 默认 true) | 匹配元素的属性 / 文本 / 边界框 / outerHTML |
 | `dom` | `selector` (可选, 默认 `html`), `max_depth` (int, 默认 `3`;`-1`=无限;其他负值回退默认;**硬上限 10**,>10 静默截断), `node_count_limit` (int, 可选, 默认 `2000`,硬上限 `5000`) | 子树 outerHTML 与简化 JSON tree。R12 报告 P3:对 `#root`/`body` 等 React 容器节点调用 `dom` 在 `max_depth=3/5` 时仍会序列化上万节点 + 60s+ 不返回。修复:**`max_depth` 硬上限 10** + **`node_count_limit` 截断**(达到上限时已收集子树完整返回,响应 `data.truncated=true` / `node_count_limit` / `collected_nodes`,并在被截断节点的 `children_truncated` 字段标出剩余孩子数)。客户端推荐改用 `elements` 选择器或 `selector` 路径(`selector != "html"` 时走 outerHTML 单点返回,不走全树) |
 | `localstorage` | `keys` (string[] 可选), `prefix` (string 可选), `contains` (string 可选) | `{ key: value }` |

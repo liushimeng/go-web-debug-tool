@@ -276,6 +276,14 @@ JS 调用 `window.close()`、标签页崩溃等情况），关闭时自动清理
 > 启动时会进行校验：端口范围、`log_level` 取值、`max_pages >= 1`；任何不合法都会被回退为默认值并写回磁盘。
 > **JSON 语法错误**则视为致命错误：进程拒绝启动，不覆盖文件，等待人工修复。
 
+### 10.2 Console / Network 采集健康度
+
+`LookChromePageInfo info=console` 和 `info=network` 的返回值额外带两个字段：
+- `collection_healthy: bool` — 最近 60s 内有新事件入队时为 `true`；超过 60s 无新事件入队时为 `false`(提示 CDP Console/Network domain 采集可能停滞)。
+- `last_event_at: string(RFC3339)` — 最近一次事件入队的 UTC 时间。
+
+**报告 20260827_141812 T4**: 当 `collection_healthy=false` 时,提示 caller 改用 UI 断言 + 服务端日志 + 页内 fetch 探针,避免证据链断裂误导测试结论。
+
 ---
 
 ## 11. 版本与维护

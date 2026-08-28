@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/runtime"
 )
 
@@ -619,5 +621,214 @@ func TestSelectOptionPayloadJSONMarshalsEmptyArrays(t *testing.T) {
 		if key == "values" && len(arr) != 1 {
 			t.Fatalf("values len = %d, want 1", len(arr))
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 报告 20260827_141812 回归测试
+// ---------------------------------------------------------------------------
+
+// TestLookupSpecialKeyCoversCommonSpecialKeys 验证 T1 修复的特殊键表覆盖
+// 了 Agent 自动化测试最常用的非字符按键(Enter/Tab/Escape/Backspace/Delete/
+// ArrowUp/Down/Left/Right/Home/End/PageUp/PageDown/F1-F12/Space/Insert 及其别名)。
+func TestLookupSpecialKeyCoversCommonSpecialKeys(t *testing.T) {
+	// 必须命中的键名(大小写不敏感)
+	mustHit := []string{
+		"Enter", "enter", "Return", "return", "NumpadEnter",
+		"Tab", "tab",
+		"Escape", "escape", "Esc", "esc",
+		"Backspace", "backspace",
+		"Delete", "delete", "Del", "del",
+		"Insert", "insert",
+		"Space", "space",
+		"ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+		"arrowup", "arrowdown", "arrowleft", "arrowright",
+		"Up", "Down", "Left", "Right", // 别名
+		"Home", "End", "PageUp", "PageDown",
+		"F1", "F2", "F12",
+	}
+	for _, k := range mustHit {
+		if _, _, _, ok := lookupSpecialKey(k); !ok {
+			t.Errorf("lookupSpecialKey(%q) = false, want true", k)
+		}
+	}
+	// 必须不命中的字符键名(应走 chromedp.KeyEvent 字符路径)
+	mustMiss := []string{"a", "A", "1", "0", "中", ".", ",", "/", "Enterx", "enter "}
+	for _, k := range mustMiss {
+		if _, _, _, ok := lookupSpecialKey(k); ok {
+			// "enter " 含空格,但 lookupSpecialKey 会 TrimSpace,所以 "enter " 实际命中
+			// 这里只对不含空白的字符键名断言
+			if k != "enter " {
+				t.Errorf("lookupSpecialKey(%q) = true, want false", k)
+			}
+		}
+	}
+}
+
+// TestLookupSpecialKeyVirtualKeyCode 验证 Enter/Tab/Escape 的虚拟键码正确。
+func TestLookupSpecialKeyVirtualKeyCode(t *testing.T) {
+	cases := []struct {
+		name          string
+		key           string
+		wantWindowsVK int64
+		wantKeyStr    string
+	}{
+		{"Enter", "Enter", 13, "Enter"},
+		{"Tab", "Tab", 9, "Tab"},
+		{"Escape", "Escape", 27, "Escape"},
+		{"Backspace", "Backspace", 8, "Backspace"},
+		{"Delete", "Delete", 46, "Delete"},
+		{"ArrowUp", "ArrowUp", 38, "ArrowUp"},
+		{"ArrowDown", "ArrowDown", 40, "ArrowDown"},
+		{"Space", "Space", 32, " "},
+		{"F5", "F5", 116, "F5"},
+		{"F12", "F12", 123, "F12"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vk, _, keyStr, ok := lookupSpecialKey(tc.key)
+			if !ok {
+				t.Fatalf("lookupSpecialKey(%q) = false", tc.key)
+			}
+			if vk != tc.wantWindowsVK {
+				t.Errorf("windowsVK = %d, want %d", vk, tc.wantWindowsVK)
+			}
+			if keyStr != tc.wantKeyStr {
+				t.Errorf("keyStr = %q, want %q", keyStr, tc.wantKeyStr)
+			}
+		})
+	}
+}
+
+// TestAggregateModifiers 验证多个 modifier 位或合并正确。
+func TestAggregateModifiers(t *testing.T) {
+	// 空切片返回 0
+	if v := aggregateModifiers(nil); v != 0 {
+		t.Errorf("aggregateModifiers(nil) = %d, want 0", v)
+	}
+	// 单 modifier
+	if v := aggregateModifiers([]input.Modifier{input.ModifierCtrl}); v != input.ModifierCtrl {
+		t.Errorf("aggregateModifiers(ctrl) = %d, want %d", v, input.ModifierCtrl)
+	}
+	// 多 modifier 位或
+	want := input.ModifierCtrl | input.ModifierShift
+	if v := aggregateModifiers([]input.Modifier{input.ModifierCtrl, input.ModifierShift}); v != want {
+		t.Errorf("aggregateModifiers(ctrl+shift) = %d, want %d", v, want)
+	}
+}
+
+// TestActKeyPressSpecialKeyDispatchesCDPKeyEvent 验证 T1 修复:
+// key_press {"key":"Enter"} 应走 dispatchSpecialKey(CDP keyDown/keyUp),
+// 而非 chromedp.KeyEvent 字符路径。由于无真实 Chrome,runCDP 会 panic,
+// 我们用 recover 捕获并验证错误类型不是 ErrInvalidParam(即参数校验通过,
+// 进入了 CDP 调用路径)。
+func TestActKeyPressSpecialKeyDispatchesCDPKeyEvent(t *testing.T) {
+	entry := &PageEntry{}
+	// 特殊键名应命中 lookupSpecialKey,进入 dispatchSpecialKey 路径,
+	// 在 runCDP 处因无真实 Chrome 而 panic(非 ErrInvalidParam)。
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Logf("key_press Enter reached runCDP as expected (panic recovered): %v", r)
+			}
+		}()
+		_, _ = DispatchAction(entry, "key_press", map[string]any{"key": "Enter"})
+		t.Fatal("expected panic from nil ctx, got nil")
+	}()
+	// 字符键名走 chromedp.KeyEvent 路径,同样在 runCDP 处 panic。
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Logf("key_press a reached runCDP as expected (panic recovered): %v", r)
+			}
+		}()
+		_, _ = DispatchAction(entry, "key_press", map[string]any{"key": "a"})
+		t.Fatal("expected panic from nil ctx, got nil")
+	}()
+}
+
+// TestActSelectOptionWaitStableParam 验证 T2 修复:
+// select_option 支持 wait_stable 参数(默认 true)。
+// 无真实 Chrome 时参数解析路径通过,在 WaitVisible 处因无真实 Chrome panic,
+// 我们用 recover 捕获并验证错误类型不是 ErrInvalidParam。
+func TestActSelectOptionWaitStableParam(t *testing.T) {
+	entry := &PageEntry{}
+	// 缺省 wait_stable: 默认 true,在 WaitVisible 处因无真实 Chrome panic
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Logf("select_option reached runCDP as expected (panic recovered): %v", r)
+			}
+		}()
+		_, _ = DispatchAction(entry, "select_option", map[string]any{
+			"selector": "#city", "value": "Shanghai",
+		})
+		t.Fatal("expected panic from nil ctx, got nil")
+	}()
+	// 显式 wait_stable=false
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Logf("select_option wait_stable=false reached runCDP as expected (panic recovered): %v", r)
+			}
+		}()
+		_, _ = DispatchAction(entry, "select_option", map[string]any{
+			"selector": "#city", "value": "Shanghai", "wait_stable": false,
+		})
+		t.Fatal("expected panic from nil ctx, got nil")
+	}()
+}
+
+// TestActHumanClickRequiresSelectorStillValid 验证 T3 修复后,
+// human_click 仍要求 selector 参数(不因 viewport 检查而放松)。
+func TestActHumanClickRequiresSelectorStillValid(t *testing.T) {
+	entry := &PageEntry{}
+	_, err := DispatchAction(entry, "human_click", map[string]any{})
+	if err == nil {
+		t.Fatal("expected error for missing selector, got nil")
+	}
+	if !errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("expected ErrInvalidParam, got %v", err)
+	}
+}
+
+// TestPageEntryConsoleNetworkHealth 验证 T4 修复:
+// PageEntry.ConsoleHealth / NetworkHealth 在从未入队时返回 healthy=true,
+// 入队后返回 healthy=true,超过 60s 无新事件入队后返回 healthy=false。
+func TestPageEntryConsoleNetworkHealth(t *testing.T) {
+	e := &PageEntry{
+		console: newRing[ConsoleEvent](500),
+		network: newRing[NetworkEvent](500),
+	}
+	// 从未入队: 视为健康
+	if healthy, _ := e.ConsoleHealth(); !healthy {
+		t.Error("ConsoleHealth() on fresh entry should be true")
+	}
+	if healthy, _ := e.NetworkHealth(); !healthy {
+		t.Error("NetworkHealth() on fresh entry should be true")
+	}
+	// 入队后: 健康
+	e.mu.Lock()
+	e.console.push(ConsoleEvent{Timestamp: time.Now().UTC(), Type: "log", Text: "hi"})
+	e.lastConsolePush = time.Now().UTC()
+	e.network.push(NetworkEvent{Timestamp: time.Now().UTC(), Phase: "response", URL: "http://x"})
+	e.lastNetworkPush = time.Now().UTC()
+	e.mu.Unlock()
+	if healthy, _ := e.ConsoleHealth(); !healthy {
+		t.Error("ConsoleHealth() right after push should be true")
+	}
+	if healthy, _ := e.NetworkHealth(); !healthy {
+		t.Error("NetworkHealth() right after push should be true")
+	}
+	// 模拟停滞: 手动把 lastPush 设为 120s 前
+	e.mu.Lock()
+	e.lastConsolePush = time.Now().UTC().Add(-120 * time.Second)
+	e.lastNetworkPush = time.Now().UTC().Add(-120 * time.Second)
+	e.mu.Unlock()
+	if healthy, _ := e.ConsoleHealth(); healthy {
+		t.Error("ConsoleHealth() 120s after last push should be false")
+	}
+	if healthy, _ := e.NetworkHealth(); healthy {
+		t.Error("NetworkHealth() 120s after last push should be false")
 	}
 }

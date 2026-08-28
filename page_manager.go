@@ -272,6 +272,16 @@ type PageEntry struct {
 	console *ringBuf[ConsoleEvent]
 	network *ringBuf[NetworkEvent]
 
+	// lastConsolePush / lastNetworkPush 记录最近一次 console/network 事件
+	// 入队的 UTC 时间,用于 LookChromePageInfo 返回采集健康度字段
+	// (报告 20260827_141812 T4:network 日志在 06:26:39 UTC 后停止增长,
+	// 而页面实际仍在正常发起请求,证据链断裂)。
+	// 判断策略: 距上次入队超过 collectionStaleThreshold(默认 60s) 即视为
+	// 采集停滞(healthy=false),提示 caller 改用 UI 断言 + 服务端日志 +
+	// 页内 fetch 探针。
+	lastConsolePush time.Time
+	lastNetworkPush time.Time
+
 	// actionMu serializes action execution on this entry. It guards the
 	// (ctx, params, state) triple against concurrent requests on the same
 	// page_id — chromedp is not safe for interleaved Run()s on a single
@@ -951,6 +961,7 @@ func (pm *PageManager) attachListeners(e *PageEntry) {
 				Type:      string(v.Type),
 				Text:      text,
 			})
+			e.lastConsolePush = time.Now().UTC()
 			e.mu.Unlock()
 		case *network.EventRequestWillBeSent:
 			e.mu.Lock()
@@ -961,6 +972,7 @@ func (pm *PageManager) attachListeners(e *PageEntry) {
 				URL:       v.Request.URL,
 				Method:    v.Request.Method,
 			})
+			e.lastNetworkPush = time.Now().UTC()
 			e.mu.Unlock()
 		case *network.EventResponseReceived:
 			e.mu.Lock()
@@ -973,6 +985,7 @@ func (pm *PageManager) attachListeners(e *PageEntry) {
 				StatusText: v.Response.StatusText,
 				MimeType:   v.Response.MimeType,
 			})
+			e.lastNetworkPush = time.Now().UTC()
 			e.mu.Unlock()
 		case *fetch.EventRequestPaused:
 			// 资源拦截处理：如果启用了资源拦截，检查请求类型并决定是否拦截。
@@ -1002,6 +1015,7 @@ func (pm *PageManager) attachListeners(e *PageEntry) {
 							Method:    "",
 							MimeType:  resourceType,
 						})
+						e.lastNetworkPush = time.Now().UTC()
 						e.mu.Unlock()
 					}
 				} else {
@@ -1041,6 +1055,35 @@ func (e *PageEntry) NetworkSnapshot() []NetworkEvent {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.network.snapshot()
+}
+
+// collectionStaleThreshold 是判断 console/network 采集是否停滞的阈值。
+// 报告 20260827_141812 T4:network 日志在 06:26:39 UTC 后停止增长,而页面
+// 实际仍在正常发起请求。设置 60s 阈值:距上次入队超过 60s 即视为采集停滞,
+// 提示 caller 改用 UI 断言 + 服务端日志 + 页内 fetch 探针。
+const collectionStaleThreshold = 60 * time.Second
+
+// ConsoleHealth 返回 console 采集健康度。healthy=true 表示最近 60s 内有新
+// 事件入队(或从未入队过但页面刚创建不久);healthy=false 表示采集可能停滞。
+func (e *PageEntry) ConsoleHealth() (healthy bool, lastPush time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.lastConsolePush.IsZero() {
+		// 从未入队过: 页面刚创建时视为健康(可能确实没有 console 输出)
+		return true, e.lastConsolePush
+	}
+	return time.Since(e.lastConsolePush) < collectionStaleThreshold, e.lastConsolePush
+}
+
+// NetworkHealth 返回 network 采集健康度。healthy=true 表示最近 60s 内有新
+// 事件入队;healthy=false 表示采集可能停滞(CDP Network domain 失连等)。
+func (e *PageEntry) NetworkHealth() (healthy bool, lastPush time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.lastNetworkPush.IsZero() {
+		return true, e.lastNetworkPush
+	}
+	return time.Since(e.lastNetworkPush) < collectionStaleThreshold, e.lastNetworkPush
 }
 
 // defaultCreateCtx is the production factory.

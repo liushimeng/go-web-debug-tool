@@ -341,6 +341,19 @@ func actKeyPress(e *PageEntry, p map[string]any) (any, error) {
 		return nil, err
 	}
 	mods := parseModifiers(p["modifiers"])
+	// 报告 20260827_141812 T1: 旧实现把 "Enter"/"Tab"/"ArrowDown" 等键名
+	// 直接喂给 chromedp.KeyEvent,在很多页面里被当成字面文本输入
+	// (search 输入框值变成 "k3EnterEnter")。根因是 chromedp.KeyEvent 用
+	// SendKeys 路径,对未在字符表里的键名退化为字面字符。修复:把常见
+	// 特殊键名映射到 CDP Input.dispatchKeyEvent 的 keyDown/keyUp 事件,
+	// 同时携带 windowsVirtualKeyCode + nativeVirtualKeyCode,浏览器与
+	// 框架才能正确识别为 Enter/Tab/ArrowDown 等系统按键。
+	//
+	// 对未识别的键名仍走 chromedp.KeyEvent(它是字符输入的合理路径,如
+	// "a"/"1"/"中文" 等),保持向后兼容。
+	if vk, nativeVK, keyStr, ok := lookupSpecialKey(key); ok {
+		return dispatchSpecialKey(e, keyStr, vk, nativeVK, mods)
+	}
 	var actions []chromedp.Action
 	if len(mods) > 0 {
 		actions = append(actions, chromedp.KeyEvent(key, chromedp.KeyModifiers(mods...)))
@@ -350,7 +363,127 @@ func actKeyPress(e *PageEntry, p map[string]any) (any, error) {
 	if err := runCDP(e.Ctx, actions...); err != nil {
 		return nil, wrapAction(err)
 	}
-	return map[string]any{"key": key, "modifiers": mods}, nil
+	return map[string]any{"key": key, "modifiers": mods, "mode": "sendkeys"}, nil
+}
+
+// specialKey 描述一个需要走 CDP keyDown/keyUp 路径的特殊键。
+// keyStr 是给 Input.dispatchKeyEvent 的 "key"/"code" 字符串(影响 KeyboardEvent.key);
+// windowsVirtualKeyCode 是 Windows 虚拟键码(nativeVirtualKeyCode 通常设相同值)。
+type specialKey struct {
+	keyStr         string
+	windowsVKCode  int64
+	nativeVKCode   int64
+}
+
+// specialKeyTable 收录 Agent 自动化测试最常用的非字符按键。
+// 命名与 KeyboardEvent.key 一致:Enter / Tab / Escape / Backspace / Delete /
+// ArrowUp/Down/Left/Right / Home / End / PageUp / PageDown / Space /
+// F1-F12 / Insert 等。其它键名(capslock/printscreen/multimediakey 等)
+// 不在 Agent 常用范围,继续走 chromedp.KeyEvent 字面字符路径,行为
+// 与修复前一致,避免误改。
+//
+// 虚拟键码取自 W3C UI Events KeyboardEvent code 表(Windows 平台);
+// nativeVirtualKeyCode 在 Windows 平台同 windowsVirtualKeyCode,跨平台
+// 的差异由浏览器侧处理。
+var specialKeyTable = map[string]specialKey{
+	// 编辑 / 表单
+	"enter":     {keyStr: "Enter", windowsVKCode: 13, nativeVKCode: 13},
+	"return":    {keyStr: "Enter", windowsVKCode: 13, nativeVKCode: 13}, // 别名
+	"numpadenter": {keyStr: "Enter", windowsVKCode: 13, nativeVKCode: 13},
+	"tab":       {keyStr: "Tab", windowsVKCode: 9, nativeVKCode: 9},
+	"escape":    {keyStr: "Escape", windowsVKCode: 27, nativeVKCode: 27},
+	"esc":       {keyStr: "Escape", windowsVKCode: 27, nativeVKCode: 27}, // 别名
+	"backspace": {keyStr: "Backspace", windowsVKCode: 8, nativeVKCode: 8},
+	"delete":    {keyStr: "Delete", windowsVKCode: 46, nativeVKCode: 46},
+	"del":       {keyStr: "Delete", windowsVKCode: 46, nativeVKCode: 46}, // 别名
+	"insert":    {keyStr: "Insert", windowsVKCode: 45, nativeVKCode: 45},
+	"space":     {keyStr: " ", windowsVKCode: 32, nativeVKCode: 32},
+	// 方向键
+	"arrowup":    {keyStr: "ArrowUp", windowsVKCode: 38, nativeVKCode: 38},
+	"arrowdown":  {keyStr: "ArrowDown", windowsVKCode: 40, nativeVKCode: 40},
+	"arrowleft":  {keyStr: "ArrowLeft", windowsVKCode: 37, nativeVKCode: 37},
+	"arrowright": {keyStr: "ArrowRight", windowsVKCode: 39, nativeVKCode: 39},
+	"up":         {keyStr: "ArrowUp", windowsVKCode: 38, nativeVKCode: 38},    // 别名
+	"down":       {keyStr: "ArrowDown", windowsVKCode: 40, nativeVKCode: 40},  // 别名
+	"left":       {keyStr: "ArrowLeft", windowsVKCode: 37, nativeVKCode: 37},  // 别名
+	"right":      {keyStr: "ArrowRight", windowsVKCode: 39, nativeVKCode: 39}, // 别名
+	// 导航
+	"home":     {keyStr: "Home", windowsVKCode: 36, nativeVKCode: 36},
+	"end":      {keyStr: "End", windowsVKCode: 35, nativeVKCode: 35},
+	"pageup":   {keyStr: "PageUp", windowsVKCode: 33, nativeVKCode: 33},
+	"pagedown": {keyStr: "PageDown", windowsVKCode: 34, nativeVKCode: 34},
+	// F1-F12(Agent 偶尔需要触发快捷键)
+	"f1":  {keyStr: "F1", windowsVKCode: 112, nativeVKCode: 112},
+	"f2":  {keyStr: "F2", windowsVKCode: 113, nativeVKCode: 113},
+	"f3":  {keyStr: "F3", windowsVKCode: 114, nativeVKCode: 114},
+	"f4":  {keyStr: "F4", windowsVKCode: 115, nativeVKCode: 115},
+	"f5":  {keyStr: "F5", windowsVKCode: 116, nativeVKCode: 116},
+	"f6":  {keyStr: "F6", windowsVKCode: 117, nativeVKCode: 117},
+	"f7":  {keyStr: "F7", windowsVKCode: 118, nativeVKCode: 118},
+	"f8":  {keyStr: "F8", windowsVKCode: 119, nativeVKCode: 119},
+	"f9":  {keyStr: "F9", windowsVKCode: 120, nativeVKCode: 120},
+	"f10": {keyStr: "F10", windowsVKCode: 121, nativeVKCode: 121},
+	"f11": {keyStr: "F11", windowsVKCode: 122, nativeVKCode: 122},
+	"f12": {keyStr: "F12", windowsVKCode: 123, nativeVKCode: 123},
+}
+
+// lookupSpecialKey 大小写不敏感查询特殊键表。返回 (vk, nativeVK, keyStr, ok)。
+// 调用方根据 ok 决定走 CDP keyDown/keyUp 还是回落到 chromedp.KeyEvent。
+func lookupSpecialKey(name string) (int64, int64, string, bool) {
+	k, ok := specialKeyTable[strings.ToLower(strings.TrimSpace(name))]
+	if !ok {
+		return 0, 0, "", false
+	}
+	return k.windowsVKCode, k.nativeVKCode, k.keyStr, true
+}
+
+// dispatchSpecialKey 通过 CDP Input.dispatchKeyEvent 直接发送 keyDown/keyUp,
+// 携带 windowsVirtualKeyCode + nativeVirtualKeyCode,确保浏览器把它识别为
+// 系统按键而非字面字符。modifiers 通过 WithModifiers 字段一并下发。
+func dispatchSpecialKey(e *PageEntry, keyStr string, vk, nativeVK int64, mods []input.Modifier) (any, error) {
+	err := runCDP(e.Ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		down := input.DispatchKeyEvent(input.KeyDown).
+			WithKey(keyStr).
+			WithCode(keyStr).
+			WithWindowsVirtualKeyCode(vk).
+			WithNativeVirtualKeyCode(nativeVK)
+		if len(mods) > 0 {
+			down = down.WithModifiers(input.Modifier(mods[0]) | aggregateModifiers(mods[1:]))
+		}
+		if err := down.Do(ctx); err != nil {
+			return err
+		}
+		up := input.DispatchKeyEvent(input.KeyUp).
+			WithKey(keyStr).
+			WithCode(keyStr).
+			WithWindowsVirtualKeyCode(vk).
+			WithNativeVirtualKeyCode(nativeVK)
+		if len(mods) > 0 {
+			up = up.WithModifiers(input.Modifier(mods[0]) | aggregateModifiers(mods[1:]))
+		}
+		return up.Do(ctx)
+	}))
+	if err != nil {
+		return nil, wrapAction(err)
+	}
+	return map[string]any{
+		"key":              keyStr,
+		"modifiers":        mods,
+		"mode":             "keyevent",
+		"windows_vk":       vk,
+		"native_vk":        nativeVK,
+		"original_request": keyStr,
+	}, nil
+}
+
+// aggregateModifiers 把多个 input.Modifier 用位或合并。CDP 的 WithModifiers
+// 只接受单个整数,因此调用方需要自行做 OR。空切片返回 0。
+func aggregateModifiers(mods []input.Modifier) input.Modifier {
+	var out input.Modifier
+	for _, m := range mods {
+		out |= m
+	}
+	return out
 }
 
 // actPressSequence 按顺序触发按键序列，如 "Tab Tab Enter" 或 ["Control+A","Delete"]
@@ -382,6 +515,10 @@ func actPressSequence(e *PageEntry, p map[string]any) (any, error) {
 	}
 
 	// 单条使用 modifiers 字段；多条时建议调用方在每条里写明 (如 "Control+A")
+	// 报告 20260827_141812 T1 关联: 同样的特殊键误识别问题也存在于
+	// press_sequence。沿用 actKeyPress 的特殊键表,识别到 Enter/Tab/
+	// ArrowDown 等键名时,直接走 dispatchSpecialKey(per-key CDP keyDown/keyUp),
+	// 否则走 chromedp.KeyEvent 字符路径。
 	var actions []chromedp.Action
 	for _, k := range keyList {
 		// 允许 "Control+A" 这种内联 modifier 写法
@@ -396,6 +533,31 @@ func actPressSequence(e *PageEntry, p map[string]any) (any, error) {
 			}
 			main = parts[1]
 		}
+		if vk, nativeVK, keyStr, ok := lookupSpecialKey(main); ok {
+			actions = append(actions, chromedp.ActionFunc(func(ctx context.Context) error {
+				down := input.DispatchKeyEvent(input.KeyDown).
+					WithKey(keyStr).
+					WithCode(keyStr).
+					WithWindowsVirtualKeyCode(vk).
+					WithNativeVirtualKeyCode(nativeVK)
+				if len(modifiers) > 0 {
+					down = down.WithModifiers(aggregateModifiers(modifiers))
+				}
+				if err := down.Do(ctx); err != nil {
+					return err
+				}
+				up := input.DispatchKeyEvent(input.KeyUp).
+					WithKey(keyStr).
+					WithCode(keyStr).
+					WithWindowsVirtualKeyCode(vk).
+					WithNativeVirtualKeyCode(nativeVK)
+				if len(modifiers) > 0 {
+					up = up.WithModifiers(aggregateModifiers(modifiers))
+				}
+				return up.Do(ctx)
+			}))
+			continue
+		}
 		if len(modifiers) > 0 {
 			actions = append(actions, chromedp.KeyEvent(main, chromedp.KeyModifiers(modifiers...)))
 		} else {
@@ -405,7 +567,7 @@ func actPressSequence(e *PageEntry, p map[string]any) (any, error) {
 	if err := runCDP(e.Ctx, actions...); err != nil {
 		return nil, wrapAction(err)
 	}
-	return map[string]any{"keys": keyList, "count": len(keyList)}, nil
+	return map[string]any{"keys": keyList, "count": len(keyList), "mode": "mixed"}, nil
 }
 
 // parseModifiers 把 ["ctrl","shift"] / "ctrl,shift" 标准化为 input.Modifier
@@ -774,6 +936,13 @@ func selectOptionPayloadJSON(values []string, texts []string, indices []int) str
 //   params: {"selector":"#city","text":"上海"}
 //   params: {"selector":"#city","index":2}
 //   params: {"selector":"#city","values":["a","b"]}  // 多选
+//   params: {"selector":"#city","value":"Shanghai","wait_stable":false}
+//     wait_stable (bool, 默认 true): 选中后等待 DOM 稳定(最多 3s)再返回。
+//     报告 20260827_141812 T2: 对「先选用户、再异步填充模型选项」的 React
+//     联动下拉,select_option 多次返回 2002 context deadline exceeded(即使
+//     客户端超时放宽至 100s),且超时后目标 value 未被设置(疑 React 重渲染
+//     冲刷)。wait_stable=false 跳过稳定等待,立刻返回已设置结果,让 caller
+//     自行决定后续策略(如 eval_js 验证)。
 func actSelectOption(e *PageEntry, p map[string]any) (any, error) {
 	sel, err := pStrReq(p, "selector")
 	if err != nil {
@@ -831,17 +1000,46 @@ func actSelectOption(e *PageEntry, p map[string]any) (any, error) {
 		return nil, fmt.Errorf("%w: one of value/values/text/indices/index is required", ErrInvalidParam)
 	}
 
+	// wait_stable: 默认 true。false 时跳过稳定等待,立刻返回已设置结果。
+	waitStable := true
+	if v, ok := p["wait_stable"]; ok {
+		if b, ok := v.(bool); ok {
+			waitStable = b
+		}
+	}
+
 	if err := runCDP(e.Ctx, chromedp.WaitVisible(sel, chromedp.ByQuery)); err != nil {
 		return nil, wrapAction(err)
 	}
 
 	payload := selectOptionPayloadJSON(values, texts, indices)
+	// 稳定等待策略(报告 20260827_141812 T2):
+	//   - 选中后记录当前 DOM 子树快照(outerHTML 长度 + 子节点数 + 选中态),
+	//     每 150ms 重采一次,连续两次一致视为稳定。
+	//   - 最多等 3s(远低于 page_timeout_seconds 默认 60s),超时即返回当前
+	//     已设置结果 + stable:false 标记,避免把整次 action 拖到 2002。
+	//   - wait_stable=false 时跳过等待,直接返回选中结果。
+	stableJS := ""
+	if waitStable {
+		stableJS = `
+const _snap=()=>{const h=el.outerHTML;const selCount=el.querySelectorAll('option:checked').length;return [h.length,el.children.length,selCount].join(',');};
+let _prev=null,_stableCount=0,_deadline=Date.now()+3000;
+(function waitStable(){
+  const s=_snap();
+  if(s===_prev){_stableCount++;}else{_stableCount=0;_prev=s;}
+  if(_stableCount>=2||Date.now()>=_deadline)return;
+  setTimeout(waitStable,150);
+})();
+const _stableAt=Date.now();`
+	}
 	js := fmt.Sprintf(`(()=>{const el=document.querySelector(%q);if(!el||el.tagName!=='SELECT')return {ok:false,reason:'not a select'};const payload=%s;
 const set=[];el.querySelectorAll('option').forEach((o,i)=>{if(payload.values.includes(o.value)||payload.texts.includes(o.text)||payload.indices.includes(i))set.push(o);});
 if(!set.length)return {ok:false,reason:'no matching option',total:el.options.length};
 set.forEach(o=>{o.selected=true;});
 el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));
-return {ok:true,selected:set.map(o=>({value:o.value,text:o.text,index:o.index})),total:el.options.length};})()`, sel, string(payload))
+%s
+return {ok:true,selected:set.map(o=>({value:o.value,text:o.text,index:o.index})),total:el.options.length,wait_stable:%t};})()`,
+		sel, string(payload), stableJS, waitStable)
 	var out map[string]any
 	if err := runCDP(e.Ctx, chromedp.Evaluate(js, &out)); err != nil {
 		return nil, wrapAction(err)

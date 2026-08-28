@@ -13,20 +13,39 @@ import (
 // actHumanClick simulates human-like click behavior with Bezier curve mouse movement.
 // It generates a random starting point near the element, moves along a curved path
 // to the target, and then clicks with realistic timing.
+//
+// 报告 20260827_141812 T3: 旧实现对视口外元素误报成功(getBoundingClientRect().top=-23,
+// elementFromPoint=null 时仍返回 code=0,但实际无任何点击效果,React onClick 未触发)。
+// 修复: 点击前校验元素是否在视口内 + elementFromPoint 是否命中目标; 不在视口时
+// 自动 scrollIntoView 后再点击,并在返回值里带 viewport_checked / scrolled_into_view
+// 字段,让 caller 知道是否发生过滚动。
 func actHumanClick(e *PageEntry, p map[string]any) (any, error) {
 	selector, ok := p["selector"].(string)
 	if !ok {
 		return nil, fmt.Errorf("%w: selector is required", ErrInvalidParam)
 	}
 
-	// Get element bounding box using JavaScript
+	// Get element bounding box + viewport visibility using JavaScript.
+	// 返回 [x, y, width, height, visible, hitSelf]:
+	//   visible: 元素中心在视口内且宽高非零
+	//   hitSelf: elementFromPoint(center) 是否命中元素自身(或其子孙)
 	var box []float64
 	err := chromedp.Run(e.Ctx,
 		chromedp.Evaluate(`(function() {
 			var el = document.querySelector('`+selector+`');
 			if (!el) return null;
 			var rect = el.getBoundingClientRect();
-			return [rect.x, rect.y, rect.width, rect.height];
+			var cx = rect.x + rect.width/2;
+			var cy = rect.y + rect.height/2;
+			var visible = rect.width > 0 && rect.height > 0 &&
+				cx >= 0 && cy >= 0 &&
+				cx <= window.innerWidth && cy <= window.innerHeight;
+			var hitSelf = false;
+			try {
+				var top = document.elementFromPoint(cx, cy);
+				hitSelf = !!(top && (top === el || el.contains(top)));
+			} catch(e) {}
+			return [rect.x, rect.y, rect.width, rect.height, visible ? 1 : 0, hitSelf ? 1 : 0];
 		})()`, &box),
 	)
 	if err != nil {
@@ -36,9 +55,63 @@ func actHumanClick(e *PageEntry, p map[string]any) (any, error) {
 		return nil, fmt.Errorf("element not found: %s", selector)
 	}
 
-	// box = [x, y, width, height]
+	// box = [x, y, width, height, visible, hitSelf]
 	elemCenterX := box[0] + box[2]/2
 	elemCenterY := box[1] + box[3]/2
+	visible := box[4] != 0
+	hitSelf := box[5] != 0
+	scrolledIntoView := false
+
+	// 报告 20260827_141812 T3: 元素不在视口内或 elementFromPoint 未命中目标时,
+	// 先 scrollIntoView 把元素滚入视口,再重新取 bounding box 计算点击坐标。
+	// 避免「假成功」误导测试结论。
+	if !visible || !hitSelf {
+		scrollJS := fmt.Sprintf(`(function(){
+			var el = document.querySelector(%q);
+			if (!el) return false;
+			el.scrollIntoView({block:'center',inline:'nearest',behavior:'auto'});
+			return true;
+		})()`, selector)
+		var scrollOK bool
+		if err := chromedp.Run(e.Ctx, chromedp.Evaluate(scrollJS, &scrollOK)); err != nil || !scrollOK {
+			return nil, fmt.Errorf("%w: element not in viewport and scrollIntoView failed: %.0f,%.0f",
+				ErrActionFailed, elemCenterX, elemCenterY)
+		}
+		// 重新取 bounding box
+		var box2 []float64
+		err := chromedp.Run(e.Ctx,
+			chromedp.Evaluate(`(function() {
+				var el = document.querySelector('`+selector+`');
+				if (!el) return null;
+				var rect = el.getBoundingClientRect();
+				var cx = rect.x + rect.width/2;
+				var cy = rect.y + rect.height/2;
+				var visible = rect.width > 0 && rect.height > 0 &&
+					cx >= 0 && cy >= 0 &&
+					cx <= window.innerWidth && cy <= window.innerHeight;
+				var hitSelf = false;
+				try {
+					var top = document.elementFromPoint(cx, cy);
+					hitSelf = !!(top && (top === el || el.contains(top)));
+				} catch(e) {}
+				return [rect.x, rect.y, rect.width, rect.height, visible ? 1 : 0, hitSelf ? 1 : 0];
+			})()`, &box2),
+		)
+		if err != nil || box2 == nil {
+			return nil, fmt.Errorf("%w: element disappeared after scrollIntoView: %s", ErrActionFailed, selector)
+		}
+		box = box2
+		elemCenterX = box[0] + box[2]/2
+		elemCenterY = box[1] + box[3]/2
+		visible = box[4] != 0
+		hitSelf = box[5] != 0
+		scrolledIntoView = true
+		// 滚动后仍不在视口 / 未命中,返回明确错误(避免假成功)
+		if !visible || !hitSelf {
+			return nil, fmt.Errorf("%w: element not interactable after scrollIntoView (visible=%v hitSelf=%v): %s",
+				ErrActionFailed, visible, hitSelf, selector)
+		}
+	}
 
 	// Generate random starting point in viewport (20-80% of screen)
 	startX := 200 + rand.Float64()*400 // 200-600
@@ -101,8 +174,10 @@ func actHumanClick(e *PageEntry, p map[string]any) (any, error) {
 	}
 
 	return map[string]any{
-		"action":   "human_click",
-		"selector": selector,
+		"action":             "human_click",
+		"selector":           selector,
+		"viewport_checked":   true,
+		"scrolled_into_view": scrolledIntoView,
 		"position": map[string]float64{
 			"x": elemCenterX,
 			"y": elemCenterY,
