@@ -40,6 +40,8 @@
 | `./GoWebDebugTool -d` | 守护进程模式。若已有 PID 文件且进程存活，先 `SIGTERM`，等待最多 5 秒后 `SIGKILL`，再以分离方式重新拉起，并写入新的 `pid_file`。 |
 | `./GoWebDebugTool -u` | 通过 `pid_file` 停止正在运行的服务 (`SIGTERM` → 等待 → `SIGKILL`)，成功后删除 PID 文件。 |
 | `./GoWebDebugTool -c <path>` | 指定其他配置文件路径，默认 `./GoWebDebugTool.conf`。 |
+| `./GoWebDebugTool --instance-name <name>` | 设置实例名，用于日志标识与多实例区分（默认取当前目录名）。 |
+| `./GoWebDebugTool --port <port>` | 覆盖配置文件中的 `listen_port`，用于多实例端口隔离。 |
 | `./GoWebDebugTool -v` | 输出版本号。 |
 | `./GoWebDebugTool -h` | 输出帮助。 |
 
@@ -48,11 +50,43 @@
 **首次启动行为**：若 `GoWebDebugTool.conf` 不存在，会按默认值生成；若存在但语法非法 (JSON 解析失败)，
 不会被覆盖，进程以非零退出并在日志中明确指出错误所在行，等待人工修复。
 
+### 2.1 多实例运行 (Multi-Instance)
+
+本工具支持同一台机器上同时运行多个实例（例如不同项目目录各部署一份），每个实例独立监听不同端口。
+
+**端口自动分配机制**：
+- `rebuild_restart_app.sh` 脚本自动检测配置文件中的 `listen_port` 是否被占用。
+- 若端口已被占用，脚本会自动递增端口号（最多尝试 50 个），找到第一个空闲端口。
+- 找到空闲端口后，脚本自动更新 `GoWebDebugTool.conf` 的 `listen_port` 并启动服务。
+- 每个实例的 PID 文件名包含端口号（`GoWebDebugTool.<port>.pid`），确保多实例的启停互不干扰。
+
+**推荐使用方式**：
+```bash
+# 项目目录 A
+cd /path/to/project-a/go-web-debug-tool
+./rebuild_restart_app.sh   # 自动分配端口，例如 28999
+
+# 项目目录 B（同一台机器）
+cd /path/to/project-b/go-web-debug-tool
+./rebuild_restart_app.sh   # 检测 28999 已占用，自动使用 29000
+```
+
+**手动指定端口**：
+```bash
+./GoWebDebugTool -d --port 29001 --instance-name my-instance
+```
+
+**停止指定实例**：
+```bash
+# 通过端口号定位 PID 文件
+./GoWebDebugTool -u   # 自动读取当前目录的配置文件中的端口
+```
+
 ---
 
 ## 3. 服务地址与认证
 
-- 监听地址：`http://<listen_host>:<listen_port>`，默认 `http://localhost:28999`。
+- 监听地址：`http://<listen_host>:<listen_port>`，默认 `http://localhost:28999`。多实例场景下端口会被自动递增分配（见 §2.1）。
 - 所有接口均为 `POST`，`Content-Type: application/json`。
 - 若配置文件中 `auth_token` 非空，则每个请求必须在 HTTP 头中携带其中之一：
   - `Authorization: Bearer <token>`

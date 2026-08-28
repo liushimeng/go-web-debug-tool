@@ -8,7 +8,7 @@
 
 | 文件 | 行数 | 职责 | 关键符号 |
 |------|------|------|----------|
-| `main.go` | 225 | CLI 解析 (`-d/-u/-c/-v/-h`)、配置加载、信号捕获、优雅停机、Chrome 孤儿清理 | `main()`, `Version`, `stopService()`, `killExisting()`, `relaunchDetached()`, `startupChromeCleanup()` |
+| `main.go` | 250+ | CLI 解析 (`-d/-u/-c/-v/-h/--instance-name/--port`)、配置加载、信号捕获、优雅停机、Chrome 孤儿清理、多实例端口隔离 | `main()`, `Version`, `stopService()`, `killExisting()`, `relaunchDetached()`, `startupChromeCleanup()` |
 | `config.go` | 238 | 配置结构体定义、默认值、JSON 加载/校验/回写 | `Config`, `DefaultConfig()`, `LoadOrCreateConfig()`, `Validate()`, `writeConfig()` |
 | `logger.go` | 116 | 分级日志 (debug/info/warn/error)，同时写 stderr + 文件，debug 级附带 stack trace | `Logger`, `NewLogger()`, `Infof()`, `Warnf()`, `Errorf()`, `Debugf()` |
 | `pid_manager.go` | 96 | PID 文件原子读写、进程存活检查、SIGTERM→SIGKILL 杀进程 | `ReadPID()`, `WritePID()`, `ClearPID()`, `PIDAlive()`, `KillByPID()` |
@@ -162,7 +162,16 @@ main.go
 
 ---
 
-## 10. 版本信息
+## 10. 运维与部署
+
+| 文件 | 说明 |
+|------|------|
+| [`MULTI_INSTANCE.md`](./MULTI_INSTANCE.md) | 多实例运行指南：端口自动分配、PID 隔离、Agent 接入多实例 |
+| [`rebuild_restart_app.sh`](../rebuild_restart_app.sh) | 一键重建并重启脚本，支持多实例端口自动分配 |
+
+---
+
+## 11. 版本信息
 
 - **模块路径**: `github.com/liusm191/GoWebDebugTool`
 - **Go 版本**: 1.26+

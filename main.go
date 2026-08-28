@@ -17,17 +17,21 @@ var Version = "0.1.0"
 
 func main() {
 	var (
-		flagDaemon  bool
-		flagStop    bool
-		flagConfig  string
-		flagVersion bool
-		flagHelp    bool
+		flagDaemon       bool
+		flagStop         bool
+		flagConfig       string
+		flagVersion      bool
+		flagHelp         bool
+		flagInstanceName string
+		flagPort         int
 	)
 	flag.BoolVar(&flagDaemon, "d", false, "daemon mode (restart if already running)")
 	flag.BoolVar(&flagStop, "u", false, "stop the running service via PID file")
 	flag.StringVar(&flagConfig, "c", "./GoWebDebugTool.conf", "config file path")
 	flag.BoolVar(&flagVersion, "v", false, "print version and exit")
 	flag.BoolVar(&flagHelp, "h", false, "print help and exit")
+	flag.StringVar(&flagInstanceName, "instance-name", "", "instance name for multi-instance identification (default: directory name)")
+	flag.IntVar(&flagPort, "port", 0, "override listen_port (0 = use config value)")
 	flag.Parse()
 
 	if flagHelp {
@@ -43,6 +47,23 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())
 		os.Exit(2)
+	}
+
+	// 端口覆盖：--port 参数优先级高于配置文件
+	if flagPort > 0 {
+		cfg.ListenPort = flagPort
+	}
+
+	// 实例名：用于日志标识；PID/LOG 文件由端口隔离
+	instanceName := flagInstanceName
+	if instanceName == "" {
+		cwd, _ := os.Getwd()
+		instanceName = filepath.Base(cwd)
+	}
+
+	// PID 文件名包含端口号，支持多实例隔离
+	if flagPort > 0 || cfg.PIDFile == "./GoWebDebugTool.pid" {
+		cfg.PIDFile = fmt.Sprintf("./GoWebDebugTool.%d.pid", cfg.ListenPort)
 	}
 
 	if flagStop {
@@ -63,7 +84,7 @@ func main() {
 				fmt.Fprintln(os.Stderr, err.Error())
 				os.Exit(1)
 			}
-			if err := relaunchDetached(flagConfig); err != nil {
+			if err := relaunchDetached(flagConfig, instanceName, flagPort); err != nil {
 				fmt.Fprintln(os.Stderr, err.Error())
 				os.Exit(1)
 			}
@@ -81,7 +102,7 @@ func main() {
 
 	logger := NewLogger(cfg.LogLevel, cfg.LogFile)
 	defer logger.Close()
-	logger.Infof("GoWebDebugTool %s starting (pid=%d)", Version, os.Getpid())
+	logger.Infof("GoWebDebugTool %s starting (instance=%s pid=%d port=%d)", Version, instanceName, os.Getpid(), cfg.ListenPort)
 
 	// Startup Chrome cleanup：上一次进程被 SIGKILL 跳过了 allocCancel，
 	// 由 chromedp.NewExecAllocator 拉起的 Chrome 进程可能残留为孤儿。
@@ -126,12 +147,20 @@ func printHelp() {
 	fmt.Println(`GoWebDebugTool — MCP-style HTTP service driving Chrome via CDP.
 
 Usage:
-  GoWebDebugTool          run in foreground
-  GoWebDebugTool -d       daemon mode (restart if already running)
-  GoWebDebugTool -u       stop the running service
-  GoWebDebugTool -c PATH  alternate config path
-  GoWebDebugTool -v       print version
-  GoWebDebugTool -h       print this help`)
+  GoWebDebugTool                        run in foreground
+  GoWebDebugTool -d                     daemon mode (restart if already running)
+  GoWebDebugTool -u                     stop the running service
+  GoWebDebugTool -c PATH                alternate config path
+  GoWebDebugTool --instance-name NAME   set instance name (for multi-instance, default: directory name)
+  GoWebDebugTool --port PORT            override listen_port (for multi-instance port isolation)
+  GoWebDebugTool -v                     print version
+  GoWebDebugTool -h                     print this help
+
+Multi-instance:
+  Multiple instances can run on the same machine with different ports.
+  Use rebuild_restart_app.sh which auto-detects occupied ports and
+  assigns the next available port (starting from config listen_port).
+  Each instance gets its own PID file: GoWebDebugTool.<port>.pid`)
 }
 
 func stopService(cfg *Config) error {
@@ -162,13 +191,20 @@ func killExisting(cfg *Config) error {
 	return ClearPID(cfg.PIDFile)
 }
 
-func relaunchDetached(configPath string) error {
+func relaunchDetached(configPath string, instanceName string, port int) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
 	abs, _ := filepath.Abs(configPath)
-	cmd := exec.Command(exe, "-d", "-c", abs)
+	args := []string{"-d", "-c", abs}
+	if instanceName != "" {
+		args = append(args, "--instance-name", instanceName)
+	}
+	if port > 0 {
+		args = append(args, "--port", fmt.Sprintf("%d", port))
+	}
+	cmd := exec.Command(exe, args...)
 	cmd.Env = append(os.Environ(), "GWDT_DAEMON_CHILD=1")
 	cmd.Stdout = nil
 	cmd.Stderr = nil
