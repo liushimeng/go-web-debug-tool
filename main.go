@@ -49,9 +49,29 @@ func main() {
 		os.Exit(2)
 	}
 
-	// 端口覆盖：--port 参数优先级高于配置文件
+	// 确定端口探测起点：--port 参数优先级高于配置文件
+	startPort := cfg.ListenPort
 	if flagPort > 0 {
-		cfg.ListenPort = flagPort
+		startPort = flagPort
+	}
+
+	// 自动探测可用端口（R3 端口自动探测需求）
+	// 最多尝试 50 个端口（含 startPort 本身共 51 次探测）
+	resolvedPort, err := ResolveAvailablePort(cfg.ListenHost, startPort, 50)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "❌ port auto-detect failed: no free port in [%d, %d]: %v\n",
+			startPort, startPort+50, err)
+		os.Exit(3)
+	}
+
+	// 端口变化时回写到配置文件（R4 回写配置需求）
+	if resolvedPort != cfg.ListenPort {
+		fmt.Fprintf(os.Stderr, "⚠️  port %d occupied, auto-resolved to %d, writing back to %s\n",
+			cfg.ListenPort, resolvedPort, flagConfig)
+		if err := WriteBackPort(flagConfig, resolvedPort); err != nil {
+			fmt.Fprintf(os.Stderr, "⚠️  failed to write back port to config: %v\n", err)
+		}
+		cfg.ListenPort = resolvedPort
 	}
 
 	// 实例名：用于日志标识；PID/LOG 文件由端口隔离

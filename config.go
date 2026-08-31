@@ -3,8 +3,10 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 )
 
 // Config mirrors the JSON object stored in GoWebDebugTool.conf.
@@ -233,6 +235,103 @@ func (c *Config) EffectivePIDFile(port int) string {
 		return fmt.Sprintf("./GoWebDebugTool.%d.pid", port)
 	}
 	return DefaultPIDFile
+}
+
+// ProbePort 探测指定 host:port 是否可用（未被占用）。
+// 返回 nil 表示端口可用；返回 error 表示端口被占用或权限不足。
+// 实现方式：尝试 net.Listen("tcp", addr)，成功后立即关闭。
+// 这是端口探测的核心原语，跨平台（Windows/macOS/Linux），无外部命令依赖。
+func ProbePort(host string, port int) error {
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("port %d unavailable: %w", port, err)
+	}
+	// 立即关闭：这里只是探测，不需要持有监听器。
+	// 关闭后到实际 ListenAndServe 之间存在极小的竞态窗口，
+	// 但实践中脚本层已预探测 + 单台机器启动间隔通常 > 1s，概率极低。
+	if err := ln.Close(); err != nil {
+		return fmt.Errorf("close probe listener: %w", err)
+	}
+	return nil
+}
+
+// ResolveAvailablePort 从 startPort 开始递增探测，返回第一个可用端口。
+// 参数：
+//   - host: 监听主机（通常为 "localhost"）
+//   - startPort: 起始探测端口（通常为配置文件中的 listen_port 或 --port 参数）
+//   - maxRetries: 最大递增次数（不含 startPort 本身）
+//
+// 返回：
+//   - 第一个可用的端口号（>= startPort）
+//   - 错误（若 startPort 到 startPort+maxRetries 范围内无可用端口）
+//
+// 退出码约定：main.go 在 ResolveAvailablePort 失败时以 exit(3) 退出。
+func ResolveAvailablePort(host string, startPort, maxRetries int) (int, error) {
+	if startPort < 1 || startPort > 65535 {
+		return 0, fmt.Errorf("startPort must be in 1..65535, got %d", startPort)
+	}
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	for i := 0; i <= maxRetries; i++ {
+		port := startPort + i
+		if port > 65535 {
+			return 0, fmt.Errorf("port overflow: %d exceeds 65535", port)
+		}
+		if err := ProbePort(host, port); err == nil {
+			return port, nil
+		}
+	}
+	return 0, fmt.Errorf("no free port found in [%d, %d]", startPort, startPort+maxRetries)
+}
+
+// WriteBackPort 将探测到的端口写回配置文件。
+// 仅在磁盘上的 listen_port 与 port 不一致时写入，避免无谓的磁盘 I/O。
+// 使用 atomic write（先写 .tmp 再 rename）防止进程被 kill 时配置损坏。
+func WriteBackPort(path string, port int) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			// 配置不存在时无需回写
+			return nil
+		}
+		return fmt.Errorf("read config %s: %w", path, err)
+	}
+
+	// 解析为通用 map，保留其他字段顺序
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return fmt.Errorf("parse config %s: %w", path, err)
+	}
+
+	// 检查当前值是否一致
+	if v, ok := m["listen_port"]; ok {
+		var current int
+		if err := json.Unmarshal(v, &current); err == nil && current == port {
+			return nil // 一致，无需写入
+		}
+	}
+
+	// 更新 listen_port
+	m["listen_port"] = json.RawMessage(strconv.Itoa(port))
+
+	buf, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+
+	if d := filepath.Dir(path); d != "" && d != "." {
+		_ = os.MkdirAll(d, 0o755)
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, buf, 0o644); err != nil {
+		return fmt.Errorf("write tmp config: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return fmt.Errorf("rename tmp config: %w", err)
+	}
+	return nil
 }
 
 // offendingLine attempts to extract a line number from a json error.

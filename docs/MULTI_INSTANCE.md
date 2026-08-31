@@ -29,15 +29,30 @@ GoWebDebugTool 是一个 MCP 服务，通过 HTTP 接口驱动 Chrome 浏览器�
 4. 找到空闲端口后，更新 `GoWebDebugTool.conf` 的 `listen_port` 字段。
 5. 用更新后的配置启动服务。
 
-### 2.2 程序层面 (`--port` 参数)
+### 2.2 程序层面 (端口自动探测)
 
-程序支持 `--port` 命令行参数，优先级高于配置文件：
+Go 程序本身内置端口自动探测能力（双保险之一）：
 
+**探测流程**：
+1. 从 `GoWebDebugTool.conf` 读取 `listen_port`（默认 28999）。
+2. 若用户通过 `--port` 指定端口，以此作为探测起点。
+3. 调用 `ProbePort(host, port)` 尝试 `net.Listen`，成功即认为可用。
+4. 若端口被占用，`port++` 继续探测，最多递增 50 次。
+5. 找到可用端口后，调用 `WriteBackPort()` 将新端口**回写到配置文件**供下次复用。
+6. 若 50 次内无可用端口，进程以退出码 `3` 终止。
+
+**关键函数**（定义在 `config.go`）：
+- `ProbePort(host, port)` — 探测单个端口是否可用
+- `ResolveAvailablePort(host, startPort, maxRetries)` — 递增探测可用端口
+- `WriteBackPort(path, port)` — 将探测到的端口回写配置文件
+
+**使用 `--port` 参数**：
 ```bash
 ./GoWebDebugTool --port 29001
 ```
+此参数作为探测起点，若被占用仍会自动递增。会被传递给守护进程子进程，确保重启后端口一致。
 
-此参数会被传递给守护进程子进程，确保重启后端口一致。
+> **为什么双保险？** 脚本层预先探测可以减少启动开销，程序层兜底确保即使直接运行（不通过脚本）也能避免冲突。
 
 ### 2.3 PID 文件隔离
 
@@ -131,19 +146,30 @@ python3 -c "import json; print(json.load(open('/path/to/GoWebDebugTool.conf'))['
 
 ### 4.2 MCP 配置示例
 
+> **重要**：端口可能因自动探测而变化。以下示例中的端口号仅供参考，
+> 实际使用时请从 `GoWebDebugTool.conf` 读取，或通过启动脚本输出获取。
+
 ```json
 {
   "mcpServers": {
     "gwdt-project-a": {
       "command": "curl",
-      "args": ["-s", "http://localhost:28999"]
+      "args": ["-s", "http://localhost:28999"],
+      "description": "请从 GoWebDebugTool.conf 的 listen_port 字段确认实际端口"
     },
     "gwdt-project-b": {
       "command": "curl",
-      "args": ["-s", "http://localhost:29000"]
+      "args": ["-s", "http://localhost:29000"],
+      "description": "端口为自动探测结果，非固定值"
     }
   }
 }
+```
+
+**推荐做法**：在 MCP 配置前，先从配置文件读取端口：
+```bash
+PORT=$(jq -r '.listen_port' /path/to/GoWebDebugTool.conf)
+echo "使用端口: $PORT"
 ```
 
 ---

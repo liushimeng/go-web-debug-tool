@@ -25,3 +25,4 @@ web-debug-tool
 # 多实例端口化运行时文件（任意端口）
 GoWebDebugTool.*.log
 GoWebDebugTool.*.pid
+GoWebDebugTool.conf

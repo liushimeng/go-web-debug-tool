@@ -23,6 +23,7 @@
 
 ### 核心特性
 - 单进程常驻、本地监听 (默认 `localhost:28999`)，零外部依赖。
+- **端口自动探测**：当配置的 `listen_port` 被占用时，程序自动递增寻找可用端口，并回写到 `GoWebDebugTool.conf` 中供下次复用。支持多实例同机运行。
 - 五个 RESTful 风格的接口，全部 `POST + application/json`，统一信封 `{code,message,data}`。
 - 内置 PID 文件 + 守护进程模式，支持热重启 (`-d`)、优雅停止 (`-u`)。
 - 自动追踪新开标签页 (`target.Created`)，把新页面的 `page_id` 通过 `spawned_page_id` 字段回传。
@@ -54,11 +55,24 @@
 
 本工具支持同一台机器上同时运行多个实例（例如不同项目目录各部署一份），每个实例独立监听不同端口。
 
-**端口自动分配机制**：
-- `rebuild_restart_app.sh` 脚本自动检测配置文件中的 `listen_port` 是否被占用。
-- 若端口已被占用，脚本会自动递增端口号（最多尝试 50 个），找到第一个空闲端口。
-- 找到空闲端口后，脚本自动更新 `GoWebDebugTool.conf` 的 `listen_port` 并启动服务。
-- 每个实例的 PID 文件名包含端口号（`GoWebDebugTool.<port>.pid`），确保多实例的启停互不干扰。
+**端口自动分配机制**（双保险）：
+
+| 层面 | 触发时机 | 实现方式 |
+|------|----------|----------|
+| 脚本层 (`rebuild_restart_app.sh`) | 服务启动前 | 使用 `ss`/`netstat`/`lsof` 检测端口占用 |
+| 程序层 (`main.go` + `config.go`) | 服务启动时 | 使用 `net.Listen` 真实尝试绑定（跨平台、无外部依赖） |
+
+**程序层探测流程**（R3 端口自动探测）：
+1. 从配置文件读取 `listen_port`（若用户通过 `--port` 指定，以此为准）。
+2. 调用 `ProbePort(host, port)` 尝试 `net.Listen`，成功即认为可用。
+3. 若端口被占用，`port++` 继续探测，最多递增 50 次。
+4. 找到可用端口后，调用 `WriteBackPort()` 将新端口回写到 `GoWebDebugTool.conf`。
+5. 若 50 次内无可用端口，进程以退出码 `3` 终止。
+
+> **MCP 客户端 / Agent 注意**：监听端口可能因自动探测而变化，**切勿硬编码端口号**。
+> 应从 `GoWebDebugTool.conf` 读取实际端口，或由启动脚本输出中获取。
+
+每个实例的 PID 文件名包含端口号（`GoWebDebugTool.<port>.pid`），确保多实例的启停互不干扰。
 
 **推荐使用方式**：
 ```bash
@@ -86,7 +100,8 @@ cd /path/to/project-b/go-web-debug-tool
 
 ## 3. 服务地址与认证
 
-- 监听地址：`http://<listen_host>:<listen_port>`，默认 `http://localhost:28999`。多实例场景下端口会被自动递增分配（见 §2.1）。
+- 监听地址：`http://<listen_host>:<listen_port>`。默认 `http://localhost:28999`，多实例场景下端口会被自动递增分配（见 §2.1）。
+  > **Agent 注意**：端口不固定，请从 `GoWebDebugTool.conf` 的 `listen_port` 字段读取实际端口，或从启动日志中获取。
 - 所有接口均为 `POST`，`Content-Type: application/json`。
 - 若配置文件中 `auth_token` 非空，则每个请求必须在 HTTP 头中携带其中之一：
   - `Authorization: Bearer <token>`

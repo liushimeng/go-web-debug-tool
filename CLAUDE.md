@@ -37,6 +37,20 @@ OpenCode / pi / OpenClaw / MCP 等) 完成页面浏览、调试与自动化采�
 
 > CI 与本地开发都禁止依赖真实 Chrome 跑测试；`page_manager` 测试通过 mock CDP context 完成。
 
+### 端口自动探测 (多实例支持)
+
+程序内置端口自动探测能力，当配置的 `listen_port` 被占用时：
+1. 自动递增端口号（最多尝试 50 个），找到第一个可用端口。
+2. 将探测到的端口回写到 `GoWebDebugTool.conf` 供下次复用。
+3. 若 50 次内无可用端口，进程以退出码 `3` 终止。
+
+**关键函数**（`config.go`）：
+- `ProbePort(host, port)` — 探测单个端口
+- `ResolveAvailablePort(host, startPort, maxRetries)` — 递增探测
+- `WriteBackPort(path, port)` — 回写配置文件
+
+> MCP 客户端 / Agent **切勿硬编码端口号**，应从 `GoWebDebugTool.conf` 读取实际端口。
+
 ---
 
 ## 3. 目录结构
