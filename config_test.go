@@ -168,3 +168,42 @@ func TestChromeMaxLifetimeDefault14400(t *testing.T) {
 			cfg.ChromeMaxLifetimeSeconds, want)
 	}
 }
+
+// TestEffectiveLogFilePortSuffix 锁定多实例日志文件名端口隔离契约:
+//   1) 用户保留默认值且 port>0 → 派生 ./GoWebDebugTool.<port>.log
+//   2) 用户保留默认值且 port==0 → 返回默认值(前台跑常见)
+//   3) 用户显式写了非默认路径 → 原样返回,即使 port>0 也不追加端口
+// 同时验证 EffectivePIDFile 三个分支口径一致,以及 conf 不会被写回:
+// 这个契约是 rebuild_restart_app.sh 修复的根基——脚本若再把运行时
+// 文件名写回 conf,该测试加上 Effective* 只读派生两点即可同时拦截。
+func TestEffectiveLogFilePortSuffix(t *testing.T) {
+	cfg := DefaultConfig() // LogFile/PIDFile = 默认值
+
+	if got, want := cfg.EffectiveLogFile(29004), "./GoWebDebugTool.29004.log"; got != want {
+		t.Errorf("EffectiveLogFile(29004) = %q, want %q (默认 + 端口应派生)", got, want)
+	}
+	if got, want := cfg.EffectiveLogFile(0), DefaultLogFile; got != want {
+		t.Errorf("EffectiveLogFile(0) = %q, want %q (默认 + 无端口应回退默认)", got, want)
+	}
+	cfg.LogFile = "/var/log/gwdt.log"
+	if got, want := cfg.EffectiveLogFile(29004), "/var/log/gwdt.log"; got != want {
+		t.Errorf("EffectiveLogFile(自定义路径) = %q, want %q (用户配置应原样透传)", got, want)
+	}
+
+	if got, want := cfg.EffectivePIDFile(29004), "./GoWebDebugTool.29004.pid"; got != want {
+		t.Errorf("EffectivePIDFile(29004) = %q, want %q", got, want)
+	}
+	if got, want := cfg.EffectivePIDFile(0), DefaultPIDFile; got != want {
+		t.Errorf("EffectivePIDFile(0) = %q, want %q", got, want)
+	}
+	cfg.PIDFile = "/var/run/gwdt.pid"
+	if got, want := cfg.EffectivePIDFile(29004), "/var/run/gwdt.pid"; got != want {
+		t.Errorf("EffectivePIDFile(自定义路径) = %q, want %q", got, want)
+	}
+
+	// Effective* 是只读派生,不应回写 cfg 字段:
+	if cfg.LogFile != "/var/log/gwdt.log" || cfg.PIDFile != "/var/run/gwdt.pid" {
+		t.Errorf("Effective* must NOT mutate cfg fields, got LogFile=%q PIDFile=%q",
+			cfg.LogFile, cfg.PIDFile)
+	}
+}

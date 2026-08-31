@@ -144,20 +144,11 @@ with open(sys.argv[1], 'w') as f: json.dump(d, f, indent=2)
   fi
 fi
 
-# PID 文件名根据实际端口更新
+# PID 文件名根据实际端口更新（脚本侧用，不写回 conf）
 PID_FILE="./${BIN_NAME}.${FREE_PORT}.pid"
 LOG_FILE="./${BIN_NAME}.${FREE_PORT}.log"
-
-# 确保配置文件中 log_file 包含端口（多实例隔离）
-if command -v jq >/dev/null 2>&1; then
-  CURRENT_LOG="$(jq -r '.log_file // ""' "${CONF_FILE}" 2>/dev/null || true)"
-  # 只在 log_file 仍是默认值或不含端口号时更新
-  if [[ "${CURRENT_LOG}" == "./GoWebDebugTool.log" || "${CURRENT_LOG}" == "" ]]; then
-    tmp_conf="${CONF_FILE}.tmp.$$"
-    jq --arg lf "${LOG_FILE}" '.log_file = $lf' "${CONF_FILE}" > "$tmp_conf"
-    mv "$tmp_conf" "${CONF_FILE}"
-  fi
-fi
+# 注：不要把 ${LOG_FILE} 写回 ${CONF_FILE}，运行时文件名端口化由
+# main.go 的 cfg.EffectiveLogFile(port) 派生；conf 始终是用户配置面。
 
 echo "▶ Step 4: starting new service (detached, port=${FREE_PORT})..."
 "./${BIN_NAME}" -d --instance-name "${INSTANCE_NAME}" --port "${FREE_PORT}"

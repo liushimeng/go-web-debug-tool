@@ -233,9 +233,9 @@ JS 调用 `window.close()`、标签页崩溃等情况），关闭时自动清理
 | `remote_debug_url` | string | `""` | 已有 Chrome 的远程调试 URL (例如 `http://127.0.0.1:9222`) |
 | `auth_token` | string | `""` | 非空则启用 Bearer Token 校验 |
 | `allow_origins` | []string | `["*"]` | CORS 白名单 |
-| `log_file` | string | `"./GoWebDebugTool.log"` | 日志文件路径 |
+| `log_file` | string | `"./GoWebDebugTool.log"` | 日志文件路径。多实例时若保留默认值，进程会按实际监听端口派生 `./GoWebDebugTool.<port>.log` 用于隔离，**不会回写 conf** |
 | `log_level` | string | `"info"` | `debug / info / warn / error` |
-| `pid_file` | string | `"./GoWebDebugTool.pid"` | 守护模式下的 PID 文件 |
+| `pid_file` | string | `"./GoWebDebugTool.pid"` | 守护模式下的 PID 文件。保留默认值时按端口派生 `./GoWebDebugTool.<port>.pid`，**不回写 conf** |
 | `page_timeout_seconds` | int | `30` | 单次动作超时 |
 | `chrome_headless` | bool | `false` | 是否以 Headless 模式启动 |
 | `chrome_user_data_dir` | string | `""` | 自定义用户数据目录；空则使用临时目录 |

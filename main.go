@@ -61,10 +61,10 @@ func main() {
 		instanceName = filepath.Base(cwd)
 	}
 
-	// PID 文件名包含端口号，支持多实例隔离
-	if flagPort > 0 || cfg.PIDFile == "./GoWebDebugTool.pid" {
-		cfg.PIDFile = fmt.Sprintf("./GoWebDebugTool.%d.pid", cfg.ListenPort)
-	}
+	// PID/LOG 文件名按端口派生（多实例隔离），但不修改 cfg 字段——
+	// 配置文件仍是用户配置面,运行时文件名通过 Effective*() 派生。
+	effPIDFile := cfg.EffectivePIDFile(cfg.ListenPort)
+	effLogFile := cfg.EffectiveLogFile(cfg.ListenPort)
 
 	if flagStop {
 		if err := stopService(cfg); err != nil {
@@ -95,12 +95,12 @@ func main() {
 	}
 
 	// Write PID (foreground or daemon-child).
-	if err := WritePID(cfg.PIDFile, os.Getpid()); err != nil {
+	if err := WritePID(effPIDFile, os.Getpid()); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: cannot write PID file: %v\n", err)
 	}
-	defer ClearPID(cfg.PIDFile)
+	defer ClearPID(effPIDFile)
 
-	logger := NewLogger(cfg.LogLevel, cfg.LogFile)
+	logger := NewLogger(cfg.LogLevel, effLogFile)
 	defer logger.Close()
 	logger.Infof("GoWebDebugTool %s starting (instance=%s pid=%d port=%d)", Version, instanceName, os.Getpid(), cfg.ListenPort)
 
@@ -164,31 +164,33 @@ Multi-instance:
 }
 
 func stopService(cfg *Config) error {
-	pid, err := ReadPID(cfg.PIDFile)
+	pidFile := cfg.EffectivePIDFile(cfg.ListenPort)
+	pid, err := ReadPID(pidFile)
 	if err != nil {
 		return fmt.Errorf("read PID file: %w", err)
 	}
 	if pid == 0 {
-		return fmt.Errorf("no PID file at %s; service not running", cfg.PIDFile)
+		return fmt.Errorf("no PID file at %s; service not running", pidFile)
 	}
 	if err := KillByPID(pid, 5*time.Second); err != nil {
 		return fmt.Errorf("kill pid %d: %w", pid, err)
 	}
-	return ClearPID(cfg.PIDFile)
+	return ClearPID(pidFile)
 }
 
 func killExisting(cfg *Config) error {
-	pid, err := ReadPID(cfg.PIDFile)
+	pidFile := cfg.EffectivePIDFile(cfg.ListenPort)
+	pid, err := ReadPID(pidFile)
 	if err != nil || pid == 0 {
 		return nil
 	}
 	if !PIDAlive(pid) {
-		return ClearPID(cfg.PIDFile)
+		return ClearPID(pidFile)
 	}
 	if err := KillByPID(pid, 5*time.Second); err != nil {
 		return err
 	}
-	return ClearPID(cfg.PIDFile)
+	return ClearPID(pidFile)
 }
 
 func relaunchDetached(configPath string, instanceName string, port int) error {

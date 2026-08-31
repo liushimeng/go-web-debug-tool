@@ -200,6 +200,41 @@ func writeConfig(path string, cfg *Config) error {
 	return os.Rename(tmp, path)
 }
 
+// DefaultLogFile / DefaultPIDFile 是 DefaultConfig 使用的常量值。
+// Effective* 方法把它们视为"未自定义"标记——只有用户显式配置的路径
+// 才会原样返回，避免在多实例端口漂移时把运行时文件名误回写进 conf。
+const (
+	DefaultLogFile = "./GoWebDebugTool.log"
+	DefaultPIDFile = "./GoWebDebugTool.pid"
+)
+
+// EffectiveLogFile 返回进程实际使用的日志文件路径。
+//   - 用户在 conf 里显式写了 log_file（如 "/var/log/gwdt.log"）→ 原样返回
+//   - 用户保留默认值且 port > 0 → 返回 "./GoWebDebugTool.<port>.log"（多实例隔离）
+//   - 用户保留默认值且 port == 0 → 返回 DefaultLogFile（前台默认）
+//
+// 该方法只派生，不修改 cfg 字段，因此不会写回 conf；conf 始终是用户配置面。
+func (c *Config) EffectiveLogFile(port int) string {
+	if c.LogFile != "" && c.LogFile != DefaultLogFile {
+		return c.LogFile
+	}
+	if port > 0 {
+		return fmt.Sprintf("./GoWebDebugTool.%d.log", port)
+	}
+	return DefaultLogFile
+}
+
+// EffectivePIDFile 同 EffectiveLogFile，但作用于 pid_file。
+func (c *Config) EffectivePIDFile(port int) string {
+	if c.PIDFile != "" && c.PIDFile != DefaultPIDFile {
+		return c.PIDFile
+	}
+	if port > 0 {
+		return fmt.Sprintf("./GoWebDebugTool.%d.pid", port)
+	}
+	return DefaultPIDFile
+}
+
 // offendingLine attempts to extract a line number from a json error.
 func offendingLine(raw []byte, err error) int {
 	var syn *json.SyntaxError
