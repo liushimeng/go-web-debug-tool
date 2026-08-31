@@ -37,7 +37,7 @@ Content-Type: application/json
 | `cookies` | `name` (string, 可选), `domain` (string, 可选) | Cookie 数组 (含 same_site) |
 | `performance` | `action` (string, 必填: `"start"`/`"stop"`/`"snapshot"`), `categories` (string[], 可选) | 见下 4.1 |
 | `lighthouse` | `categories` (string[], 默认全部), `form_factor` (`"mobile"`/`"desktop"`, 默认 `"desktop"`) | 见下 4.2 |
-| `screenshot` | `full_page` (bool, 默认 `true`), `selector` (string, 可选, 节点截图), `format` (`"png"`/`"jpeg"`, 默认 `"png"`), `quality` (int 1-100, 仅 jpeg) | `{ image_base64, format, byte_size, full_page, selector }` |
+| `screenshot` | `full_page` (bool, 默认 `true`), `selector` (string, 可选, 节点截图), `format` (`"png"`/`"jpeg"`, 默认 `"png"`), `quality` (int 1-100, 仅 jpeg), `save_path` (string, **绝对路径**, 可选) | `{ image_base64, format, byte_size, full_page, selector, saved_path }`。**`save_path` 非空时直接落盘**(自动创建父目录),响应里 `image_base64` 为空串、`saved_path` 为绝对路径;Agent 在反复抓大尺寸截图时用落盘模式可避免数 MB 的 base64 字符串在 HTTP 响应中来回传递。 |
 | `metrics` | — | 浏览器即时指标 (`navigation`, `paint`) |
 | `page_meta` | — | `{ page_id, url, title, ready_state, viewport, user_agent, languages, created_at, ws_state }`（`ws_state` 见 4.3） |
 | `viewport` | — | `{ width, height, devicePixelRatio, scrollX, scrollY, scrollWidth, scrollHeight }` |
@@ -268,6 +268,52 @@ Content-Type: application/json
   }
 }
 ```
+
+#### 8.5.1 截图直接落盘（`save_path`）
+
+Agent 反复抓多张大图时,base64 字符串动辄数 MB,使用 `save_path` 让 MCP
+服务端直接写文件,响应里只回传 `saved_path`,显著降低带宽/内存占用。
+`save_path` 必须是**绝对路径**,父目录不存在会自动创建。
+
+请求：
+
+```json
+{
+  "page_id": "p_8f2a3c91",
+  "info": "screenshot",
+  "params": {
+    "full_page": true,
+    "format": "png",
+    "save_path": "/tmp/auto_screenshots/case_01/login_done.png"
+  }
+}
+```
+
+响应：
+
+```json
+{
+  "code": 0,
+  "message": "ok",
+  "data": {
+    "info": "screenshot",
+    "data": {
+      "format": "png",
+      "byte_size": 432190,
+      "full_page": true,
+      "selector": "",
+      "saved_path": "/tmp/auto_screenshots/case_01/login_done.png",
+      "image_base64": ""
+    }
+  }
+}
+```
+
+**注意事项**：
+- `save_path` 必须为绝对路径,相对路径会被服务端拒绝(`1001 invalid param`)。
+- 父目录会自动 `mkdir -p`,无需 caller 提前建。
+- 文件权限 `0644`;同一路径多次截图会被覆盖。
+- `save_path` 与 `image_base64` 互斥:显式指定 `save_path` 时只落盘、不回传 base64。
 
 ### 8.6 页面元信息
 

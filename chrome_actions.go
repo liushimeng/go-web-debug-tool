@@ -671,6 +671,33 @@ func actInputText(e *PageEntry, p map[string]any) (any, error) {
 		waitForSelectorViaJS(e, sel, waitMS)
 	}
 
+	// stable_ms:赋值后等 React/Vue 受控 input 的 state 同步稳定再返回。
+	// 仅对 use_js=true / use_js=auto(走 JS 路径后)生效;use_js=false 走
+	// chromedp.SendKeys 时,React 每次 onChange 都会触发 stable-wait,
+	// 等待窗口会被 SendKeys 内部吞掉,这里的稳定等待无法叠加。
+	// 主要解决 2026-08-31 辩论比赛测试报告 §3.2 React 受控组件场景:
+	// 调用方连续 input_text + click submit 时,React onChange→setState→
+	// re-render 链路有几 ms 延迟,submit 时拿到的可能是旧 state → 400。
+	// 默认 0(不等);>0 时在 inputTextViaJS 返回后调用一次 JS 轮询,
+	// 等 el.value === 期望值(或 React state 已稳定),最多等 stable_ms。
+	stableMS := 0
+	if v, ok := p["stable_ms"]; ok {
+		switch n := v.(type) {
+		case float64:
+			stableMS = int(n)
+		case int:
+			stableMS = n
+		case int64:
+			stableMS = int(n)
+		}
+	}
+	if stableMS < 0 {
+		stableMS = 0
+	}
+	if stableMS > 10000 {
+		stableMS = 10000
+	}
+
 	// use_js 字段：
 	//   "true"  (默认) 强制走 JS 路径，跳过 SendKeys。
 	//             旧默认"auto"先 SendKeys 后回落到
@@ -701,7 +728,14 @@ func actInputText(e *PageEntry, p map[string]any) (any, error) {
 	}
 
 	if useJS == "true" {
-		return inputTextViaJS(e, sel, text, clearField)
+		res, err := inputTextViaJS(e, sel, text, clearField)
+		if err != nil {
+			return nil, err
+		}
+		if stableMS > 0 {
+			waitInputStableViaJS(e, sel, text, stableMS)
+		}
+		return res, nil
 	}
 
 	// auto 模式：先检测是否是 React/Vue 受控 input 框架；如果是，直接走 JS 路径。
@@ -712,7 +746,14 @@ func actInputText(e *PageEntry, p map[string]any) (any, error) {
 	if useJS == "auto" {
 		isReact, derr := detectReactFramework(e)
 		if derr == nil && isReact {
-			return inputTextViaJS(e, sel, text, clearField)
+			res, err := inputTextViaJS(e, sel, text, clearField)
+			if err != nil {
+				return nil, err
+			}
+			if stableMS > 0 {
+				waitInputStableViaJS(e, sel, text, stableMS)
+			}
+			return res, nil
 		}
 	}
 
@@ -732,6 +773,11 @@ func actInputText(e *PageEntry, p map[string]any) (any, error) {
 		err = runCDP(e.Ctx, tasks...)
 	}
 	if err == nil {
+		// SendKeys 成功后,如果调用方要求等 state 稳定,执行一次 JS 端轮询
+		// (use_js=false 也能享受同样的稳定等待,不需要 caller 显式调 wait)。
+		if stableMS > 0 {
+			waitInputStableViaJS(e, sel, text, stableMS)
+		}
 		return map[string]any{"selector": sel, "text": text, "clear": clearField, "mode": "sendkeys"}, nil
 	}
 
@@ -740,6 +786,9 @@ func actInputText(e *PageEntry, p map[string]any) (any, error) {
 	if useJS == "auto" && isCtxExpiry(err) {
 		res, jsErr := inputTextViaJS(e, sel, text, clearField)
 		if jsErr == nil {
+			if stableMS > 0 {
+				waitInputStableViaJS(e, sel, text, stableMS)
+			}
 			return res, nil
 		}
 		return nil, fmt.Errorf("%w: sendkeys timed out and js fallback failed: %v / %v",
@@ -865,6 +914,62 @@ const deadline=Date.now()+%d;
   setTimeout(poll,80);
 })();
 }))()`, waitMS, sel)
+	var out bool
+	_ = runCDP(e.Ctx, chromedp.Evaluate(js, &out))
+}
+
+// waitInputStableViaJS 赋值后等 input value 与期望值稳定一致(应对 React 受控
+// 组件 onChange→setState→re-render 链路有几 ms 延迟的场景)。
+//
+// 历史 2026-08-31 辩论比赛测试报告 §3.2: React 受控 input + 立即 click submit,
+// onChange 触发的 setState 还没 commit 就被 submit 读取,导致表单 state 落后。
+// 该函数在 JS 端 polling el.value === expectedValue,最多等 stableMS ms;
+// 提前一致就立刻返回,不阻断后续操作。失败时(超时)只记日志,不影响
+// actInputText 的返回值(调用方通常已经知道可能要 retry)。
+//
+// 注意:对 use_js=false (chromedp.SendKeys) 路径同样生效——SendKeys 内部已经
+// 会等受控 input 稳定,但本函数再补一道稳定检查,避免 SendKeys 完成后
+// caller 立即 click 时的 state 半同步问题。
+func waitInputStableViaJS(e *PageEntry, sel, expected string, stableMS int) {
+	if stableMS <= 0 {
+		return
+	}
+	js := fmt.Sprintf(`(()=>new Promise((resolve)=>{
+function find(root,s){
+  try{
+    const el=root.querySelector(s);
+    if(el)return el;
+    const all=root.querySelectorAll('*');
+    for(const n of all){
+      if(n.shadowRoot){const r=find(n.shadowRoot,s);if(r)return r;}
+    }
+    const fs=root.querySelectorAll('iframe');
+    for(const f of fs){
+      try{const d=f.contentDocument;if(!d)continue;const r=find(d,s);if(r)return r;}catch(e){}
+    }
+  }catch(e){}
+  return null;
+}
+const expected=%q;
+const deadline=Date.now()+%d;
+let stableCount=0;
+let lastVal=null;
+(function poll(){
+  const el=find(document,%q);
+  if(!el){if(Date.now()>=deadline)return resolve(false);return setTimeout(poll,50);}
+  const v=el.value||'';
+  if(v===expected){
+    stableCount++;
+    // 连续两帧一致视为稳定,避免单次 flicker 假阳性
+    if(stableCount>=2)return resolve(true);
+  }else{
+    stableCount=0;
+    lastVal=v;
+  }
+  if(Date.now()>=deadline)return resolve(false);
+  setTimeout(poll,50);
+})();
+}))()`, expected, stableMS, sel)
 	var out bool
 	_ = runCDP(e.Ctx, chromedp.Evaluate(js, &out))
 }

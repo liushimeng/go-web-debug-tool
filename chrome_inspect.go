@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -464,6 +467,12 @@ func inspectCookies(e *PageEntry, p map[string]any) (any, error) {
 }
 
 // inspectScreenshot 支持 png / jpeg、quality、format、full_page、selector、clip。
+// 新增 save_path 参数:非空时直接把截图字节写到该路径(自动创建父目录),
+// 响应里不再回传 image_base64,只返回 saved_path + byte_size。
+// Agent 自动化测试中反复抓 5~10 张大尺寸截图的场景,base64 字符串动辄
+// 数 MB 进出 HTTP 响应,既拖慢速度又占内存;落盘后 caller 直接通过
+// 文件路径引用即可。save_path 与 image_base64 二选一,显式指定 save_path 时
+// 优先落盘。
 func inspectScreenshot(e *PageEntry, p map[string]any) (any, error) {
 	format := "png"
 	if v, ok := pStr(p, "format"); ok && v != "" {
@@ -475,6 +484,14 @@ func inspectScreenshot(e *PageEntry, p map[string]any) (any, error) {
 	}
 	full := boolParam(p, "full_page", true)
 	sel, hasSel := pStr(p, "selector")
+	savePath, _ := pStr(p, "save_path")
+
+	// save_path 入参校验前置:相对路径 / 不存在的父目录无法在调用前判
+	// 断,但绝对路径校验可在 CDP 调用前完成,避免浪费一次截图再失败。
+	// 父目录是否可写留到落盘阶段一并处理(mkdir -p + WriteFile)。
+	if savePath != "" && !filepath.IsAbs(savePath) {
+		return nil, fmt.Errorf("%w: save_path must be absolute path, got %q", ErrInvalidParam, savePath)
+	}
 
 	var buf []byte
 	var err error
@@ -512,13 +529,34 @@ func inspectScreenshot(e *PageEntry, p map[string]any) (any, error) {
 	if err != nil {
 		return nil, wrapAction(err)
 	}
+
 	out := map[string]any{
 		"format":    format,
-		"image_base64": base64.StdEncoding.EncodeToString(buf),
 		"byte_size": len(buf),
 		"full_page": full,
 		"selector":  sel,
 	}
+
+	if savePath != "" {
+		// 落盘模式:避免大 base64 字符串来回传递。
+		// 强制绝对路径校验已在函数入口完成,此处直接落盘。
+		// 自动创建父目录(常见场景:sub-agent 临时目录 /tmp/auto_screenshots/20260831_xxx/)
+		dir := filepath.Dir(savePath)
+		if dir != "" {
+			if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				return nil, fmt.Errorf("%w: save_path mkdir %s: %v", ErrActionFailed, dir, mkErr)
+			}
+		}
+		if writeErr := os.WriteFile(savePath, buf, 0o644); writeErr != nil {
+			return nil, fmt.Errorf("%w: save_path write %s: %v", ErrActionFailed, savePath, writeErr)
+		}
+		out["saved_path"] = savePath
+		// 显式标记 image_base64 为空串,避免 caller 误以为缺失字段=存在大图
+		out["image_base64"] = ""
+		return out, nil
+	}
+
+	out["image_base64"] = base64.StdEncoding.EncodeToString(buf)
 	return out, nil
 }
 
