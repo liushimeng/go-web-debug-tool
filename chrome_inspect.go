@@ -221,10 +221,23 @@ func inspectDOM(e *PageEntry, p map[string]any) (any, error) {
 
 	// 如果指定了 selector，直接拿 outerHTML（避免巨型 DOM 树）
 	if sel != "html" {
-		var html string
-		if err := runCDP(e.Ctx, chromedp.OuterHTML(sel, &html, chromedp.ByQuery)); err != nil {
+		// 用单次 Runtime.evaluate 替代 chromedp.OuterHTML:后者内部是
+		// "等待节点 ready → 序列化" 的重试轮询,在 headless/后台标签页上
+		// 轮询可能长时间不命中;且本路径此前没有任何子超时(e.Ctx 是无
+		// deadline 的 page ctx,实测挂到调用方 120s 客户端超时才返回)。
+		// 单次 evaluate 不依赖节点就绪轮询,20s 独立预算兜底;元素缺失
+		// 立即显式报错,不再静默等待。
+		ctx, cancel := context.WithTimeout(e.Ctx, 20*time.Second)
+		defer cancel()
+		js := fmt.Sprintf(`(()=>{const el=document.querySelector(%q);if(!el)return {found:false};return {found:true,html:el.outerHTML};})()`, sel)
+		var res map[string]any
+		if err := runCDP(ctx, chromedp.Evaluate(js, &res)); err != nil {
 			return nil, wrapAction(err)
 		}
+		if found, _ := res["found"].(bool); !found {
+			return nil, fmt.Errorf("%w: selector not found: %s", ErrActionFailed, sel)
+		}
+		html, _ := res["html"].(string)
 		return map[string]any{"selector": sel, "outer_html": html}, nil
 	}
 

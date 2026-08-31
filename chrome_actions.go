@@ -166,15 +166,19 @@ func actClick(e *PageEntry, p map[string]any) (any, error) {
 	}
 	// 可选 timeout_ms：单击触发后端 API + cookie set + React re-render 时,
 	// 整个链路经常超过默认 page_timeout_seconds(60s),显式拉长点击子 ctx。
-	// 默认 45s(略低于 page_timeout_seconds 默认值 60s,既给点击足够预算,
-	// 又把后续资源留给真正失败的诊断);<=0 表示走 e.Ctx 默认预算。
-	cdpCtx := e.Ctx
-	cancel := func() {}
+	// 默认 15s 而非吃满整个 action 预算——旧实现不传 timeout_ms 时
+	// chromedp.Click 直接用满 page_timeout_seconds,ctx 过期后 JS fallback
+	// 在同一个死 ctx 上立刻失败(实测报错 "chromedp click timed out and
+	// js fallback failed: context deadline exceeded",fallback 形同虚设);
+	// 15s 给坐标点击足够预算,又给 clickViaJS 留出独立余量。
+	clickBudget := 15 * time.Second
 	if v, ok := pNum(p, "timeout_ms"); ok && v > 0 {
-		cdpCtx, cancel = context.WithTimeout(e.Ctx, time.Duration(v)*time.Millisecond)
-		defer cancel()
+		clickBudget = time.Duration(v) * time.Millisecond
 	}
-	if err := runCDP(cdpCtx, chromedp.Click(sel, chromedp.ByQuery)); err != nil {
+	cdpCtx, cancel := context.WithTimeout(e.Ctx, clickBudget)
+	err = runCDP(cdpCtx, chromedp.Click(sel, chromedp.ByQuery))
+	cancel()
+	if err != nil {
 		// click 在 React SPA 上偶发超时。根因是
 		// chromedp.Click 内部链 WaitVisible→scrollIntoView→stable-wait
 		// (等待元素连续两帧位置不变)→坐标点击;React 每次 re-render 都可能
@@ -202,8 +206,16 @@ func actClick(e *PageEntry, p map[string]any) (any, error) {
 // 也会一路等到 deadline,错误信息无法区分两者)。
 func clickViaJS(e *PageEntry, sel string) (any, error) {
 	js := fmt.Sprintf(`(()=>{const el=document.querySelector(%q);if(!el)return {ok:false,reason:'not found'};el.click();return {ok:true};})()`, sel)
+	// e.Ctx 此时通常已过期(chromedp.Click 刚把 action 预算耗尽,这正是
+	// 触发 fallback 的前提);在死 ctx 上 Run 会立刻 context deadline
+	// exceeded,fallback 形同虚设——实测 #clearBtn/#chatBtnOK 点击全部
+	// 因此失败。context.WithoutCancel 保留 chromedp executor 但剥离已触发
+	// 的取消信号,配 10s 独立预算;更外层仍有 handler 的
+	// 2× page_timeout_seconds hardKill 兜底,不会无限挂起。
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(e.Ctx), 10*time.Second)
+	defer cancel()
 	var out map[string]any
-	if err := runCDP(e.Ctx, chromedp.Evaluate(js, &out)); err != nil {
+	if err := runCDP(ctx, chromedp.Evaluate(js, &out)); err != nil {
 		return nil, wrapAction(err)
 	}
 	if ok, _ := out["ok"].(bool); !ok {

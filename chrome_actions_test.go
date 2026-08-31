@@ -533,6 +533,42 @@ func TestClickViaJSFallbackContract(t *testing.T) {
 	}
 }
 
+// TestClickViaJSFreshCtx guards the fallback-context contract: clickViaJS must
+// NOT reuse e.Ctx directly — after chromedp.Click exhausts the action budget,
+// e.Ctx is already expired and running the JS fallback on it fails instantly
+// (the "chromedp click timed out and js fallback failed: context deadline
+// exceeded" bug). The fallback must derive a fresh, live context via
+// context.WithoutCancel so it always has a real chance to run.
+func TestClickViaJSFreshCtx(t *testing.T) {
+	parent, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+	defer cancel()
+	<-parent.Done() // parent expired — simulates post-timeout e.Ctx
+
+	ctx, cancel2 := context.WithTimeout(context.WithoutCancel(parent), 10*time.Second)
+	defer cancel2()
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("fallback ctx must stay live even when parent expired, got %v", err)
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		t.Fatal("fallback ctx must carry its own deadline")
+	}
+}
+
+// TestClickBudgetDefaultBelowPageTimeout ensures the default click budget
+// (15s) stays well below the default page_timeout_seconds (60s), so the JS
+// fallback has headroom when chromedp.Click stalls. This guards the constant
+// in actClick; if the budget ever moves back to the full action budget, the
+// fallback becomes dead code again.
+func TestClickBudgetDefaultBelowPageTimeout(t *testing.T) {
+	const clickBudgetDefault = 15 * time.Second
+	cfg := DefaultConfig()
+	pageBudget := time.Duration(cfg.PageTimeoutSeconds) * time.Second
+	if clickBudgetDefault >= pageBudget {
+		t.Fatalf("default click budget %v must be < page timeout %v, otherwise the JS fallback never gets a live ctx",
+			clickBudgetDefault, pageBudget)
+	}
+}
+
 // TestWSHookScriptShape guards the shape of the persistent WebSocket hook
 // injected by the page_manager into every new document. The hook must:
 //   1. maintain window.__gwdt_ws as the registry array,

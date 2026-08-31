@@ -27,7 +27,7 @@ Content-Type: application/json
 
 | action | params 字段 | 含义 |
 |--------|-------------|------|
-| `click` | `selector` (string), `nth` (int, 可选, 默认 0), `timeout_ms` (int, 可选) | 单击匹配的 DOM 元素。`timeout_ms` 给该次点击套一层独立子 ctx(默认仍走 `page_timeout_seconds`);点击触发的 React 状态更新 + 后端 API + cookie set 经常超过 60s,可显式拉长(如 120s)。 |
+| `click` | `selector` (string), `nth` (int, 可选, 默认 0), `timeout_ms` (int, 可选, 默认 `15000`) | 单击匹配的 DOM 元素。`timeout_ms` 是 chromedp 坐标点击的子预算,**默认 15s**(不吃满 `page_timeout_seconds`,给 JS 回落留余量);点击触发的 React 状态更新 + 后端 API + cookie set 链路较长时可显式拉长(如 120s)。坐标点击超时后自动回落 JS `el.click()` 合成点击(走 `context.WithoutCancel` + 独立 10s 预算,即使 action ctx 已过期回落路径仍是活的),成功时返回 `{"clicked": sel, "mode": "js"}`。 |
 | `human_click` | `selector` (string) | 模拟人类点击：沿贝塞尔曲线移动鼠标到元素中心，带有随机延迟和微小抖动，更难被反爬检测。<br>点击前校验元素是否在视口内 + `elementFromPoint` 是否命中目标；不在视口时自动 `scrollIntoView` 后再点击。返回值带 `viewport_checked: true` 和 `scrolled_into_view: bool` 字段,让 caller 知道是否发生过滚动。滚动后仍不可交互(不在视口 / 未命中)时返回 2002 明确错误,避免「假成功」误导测试结论。 |
 | `right_click` | `selector` | 右键点击 |
 | `double_click` | `selector` | 双击 |

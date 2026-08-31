@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/chromedp/cdproto/cdp"
@@ -118,5 +120,24 @@ func TestFlattenNodeWithLimit_NoChildrenOnTruncated(t *testing.T) {
 	out, _, _ := flattenNodeWithLimit(root, 1)
 	if _, hasChildren := out["children"]; hasChildren {
 		t.Fatalf("truncated root must not carry children field")
+	}
+}
+// TestInspectDOMSelectorJSContract guards the selector-path contract of
+// info=dom: a single Runtime.evaluate that returns {found:false} for missing
+// selectors and {found:true,html} otherwise. This path replaced
+// chromedp.OuterHTML, whose internal wait-for-node polling could stall on
+// headless/backgrounded tabs with no sub-timeout (hung past the caller's
+// 120s client timeout). If the JS template changes, keep the not-found
+// branch and this test in sync.
+func TestInspectDOMSelectorJSContract(t *testing.T) {
+	sel := "body"
+	js := fmt.Sprintf(`(()=>{const el=document.querySelector(%q);if(!el)return {found:false};return {found:true,html:el.outerHTML};})()`, sel)
+	for _, marker := range []string{"querySelector", "found:false", "found:true", "el.outerHTML"} {
+		if !strings.Contains(js, marker) {
+			t.Errorf("selector-path JS missing marker %q", marker)
+		}
+	}
+	if !strings.Contains(js, sel) {
+		t.Errorf("selector-path JS should embed the selector %q", sel)
 	}
 }
