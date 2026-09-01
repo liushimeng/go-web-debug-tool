@@ -39,15 +39,22 @@ find_next_free_port() {
 }
 
 # get_listen_port CONF_FILE — 从配置文件读取 listen_port
+# 空文件/读取失败时返回默认值 28999，确保调用方始终得到有效的端口号。
 get_listen_port() {
   local conf="$1"
+  local port=""
   if command -v jq >/dev/null 2>&1; then
-    jq -r '.listen_port // 28999' "$conf" 2>/dev/null || echo "28999"
+    port="$(jq -r '.listen_port // 28999' "$conf" 2>/dev/null)"
   elif command -v python3 >/dev/null 2>&1; then
-    python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('listen_port',28999))" "$conf" 2>/dev/null || echo "28999"
+    port="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('listen_port',28999))" "$conf" 2>/dev/null)"
   else
-    grep -oE '"listen_port"\s*:\s*[0-9]+' "$conf" | grep -oE '[0-9]+' | head -n1
-    [ -n "$(grep -oE '"listen_port"\s*:\s*[0-9]+' "$conf" | grep -oE '[0-9]+' | head -n1)" ] || echo "28999"
+    port="$(grep -oE '"listen_port"\s*:\s*[0-9]+' "$conf" 2>/dev/null | grep -oE '[0-9]+' | head -n1)"
+  fi
+  # 防御：空文件、jq 输出 "null"、解析失败等情况 → 回退默认值
+  if [[ -z "${port}" ]] || [[ "${port}" == "null" ]] || ! [[ "${port}" =~ ^[0-9]+$ ]]; then
+    echo "28999"
+  else
+    echo "${port}"
   fi
 }
 
@@ -63,8 +70,13 @@ INSTANCE_NAME="${INSTANCE_NAME:-$(get_instance_name)}"
 echo "🔧 Instance: ${INSTANCE_NAME}"
 
 # ========== Step 0: 确定当前端口并生成实例 PID 文件名 ==========
-if [[ ! -f "${CONF_FILE}" ]]; then
+# 空文件（0 字节）视为缺失：程序启动时会自动写入默认配置。
+# 这里也做防御，避免后续 jq/python3 解析空文件出现意外行为。
+if [[ ! -f "${CONF_FILE}" ]] || [[ ! -s "${CONF_FILE}" ]]; then
   LISTEN_PORT="28999"
+  if [[ -f "${CONF_FILE}" ]] && [[ ! -s "${CONF_FILE}" ]]; then
+    echo "  ⚠️  config file is empty, will use defaults (port 28999)"
+  fi
 else
   LISTEN_PORT="$(get_listen_port "${CONF_FILE}")"
 fi

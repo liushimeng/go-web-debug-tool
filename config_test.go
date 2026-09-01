@@ -63,6 +63,45 @@ func TestInvalidJSONRejected(t *testing.T) {
 	}
 }
 
+// TestEmptyConfigFileTreatedAsMissing 验证空文件（0 字节）被当作"文件缺失"处理，
+// 直接写入默认配置而非报错。这是修复 rebase 冲突后空 conf 文件导致启动失败的
+// 回归场景：git rebase 冲突解决时可能留下空文件，程序应能自愈。
+func TestEmptyConfigFileTreatedAsMissing(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "empty.conf")
+
+	// 创建空文件（模拟 rebase 冲突后的状态）
+	if err := os.WriteFile(path, []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadOrCreateConfig(path)
+	if err != nil {
+		t.Fatalf("LoadOrCreateConfig(empty file) = %v, want nil", err)
+	}
+
+	// 验证返回了默认值
+	if cfg.ListenPort != 28999 {
+		t.Errorf("listen_port = %d, want 28999 (default)", cfg.ListenPort)
+	}
+
+	// 验证文件已被写入默认配置
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if len(raw) == 0 {
+		t.Fatal("config file still empty after LoadOrCreateConfig")
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("written config not valid JSON: %v", err)
+	}
+	if _, ok := m["listen_port"]; !ok {
+		t.Error("expected listen_port key in written config")
+	}
+}
+
 func TestPartialKeysFilledWithDefaults(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "partial.conf")

@@ -98,6 +98,10 @@ func DefaultConfig() *Config {
 // exist it is created with defaults. Missing keys in an existing file are
 // filled with defaults and the file is re-written (pretty). Syntax errors
 // abort with a clear message — never silently overwrite.
+//
+// 空文件（0 字节）视为"文件缺失"处理：直接写入默认配置。这覆盖了一种常见
+// 的异常场景：git rebase 冲突解决时可能留下空文件、编辑器异常退出、或
+// 用户手动清空了文件但不想删除它。
 func LoadOrCreateConfig(path string) (*Config, error) {
 	cfg := DefaultConfig()
 
@@ -113,6 +117,15 @@ func LoadOrCreateConfig(path string) (*Config, error) {
 		// File missing: write defaults.
 		if err := writeConfig(path, cfg); err != nil {
 			return nil, fmt.Errorf("write default config %s: %w", path, err)
+		}
+		return cfg, nil
+	}
+
+	// 空文件（0 字节）视为"文件缺失"：直接写入默认配置，而非报错。
+	// 这避免了 git rebase 冲突、编辑器异常等场景下空文件导致启动失败。
+	if len(raw) == 0 {
+		if err := writeConfig(path, cfg); err != nil {
+			return nil, fmt.Errorf("rewrite empty config %s with defaults: %w", path, err)
 		}
 		return cfg, nil
 	}
