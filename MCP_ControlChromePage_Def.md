@@ -49,7 +49,7 @@ Content-Type: application/json
 | `forward` | — | 前进一步 |
 | `reload` | `ignore_cache` (bool, 默认 `false`) | 重载页面 |
 | `wait` | `selector` (可选), `timeout_ms` (int, 默认 `page_timeout_seconds * 1000`), `state` (可选: `"visible"` / `"hidden"` / `"attached"`), `duration_ms` (可选, 无 `selector` 时) | 等待元素或超时；无 `selector` 时等 `duration_ms` 毫秒 |
-| `eval_js` | `expression` (string, 优先), `expression_b64` (string, base64, 长表达式/含特殊字符时用), `script` (string, 兼容旧版), `script_b64` (string, base64, 兼容旧版的 b64 入口), `await_promise` (bool, 默认 `false`) | 在页面上下文执行 JS，返回结果序列化为 JSON。<br>1. 优先级：`expression` > `expression_b64` > `script` > `script_b64`，四种互斥，同时只会取一个。<br>2. `expression` 与 `script` 等价，支持以兼容旧调用；`expression_b64` / `script_b64` 是服务端 base64 解码后的等价路径，**长 payload / 含反斜杠/引号/换行/控制字符时强烈建议走 b64**，完全绕开 JSON body 转义歧义（base64 路径修复长 payload 的 JSON 转义歧义）。`b64` 字段同时支持标准 base64 和 `RawStdEncoding`（无 padding）。<br>3. `await_promise=true` 时使用 CDP `Runtime.evaluate` 的 `awaitPromise=true`，并按 `remoteObject.Type` 严格分支（string/number/boolean/object/...）。当使用 `script` / `script_b64` 字段且 `await_promise=true` 时，自动包装为 `(async()=>{ ... })()` 以支持 top-level await。<br>4. 返回值结构与 CDP 协议对齐；原始 object 会 `json.Unmarshal(remoteObject.Value)` 还原为嵌套 map/array。 |
+| `eval_js` | `expression` (string, 优先), `expression_b64` (string, base64, 长表达式/含特殊字符时用), `script` (string, 兼容旧版), `script_b64` (string, 兼容旧版的 b64 入口), `await_promise` (bool, 默认 `false`), `timeout_ms` (int, 可选) | 在页面上下文执行 JS，返回结果序列化为 JSON。<br>1. 优先级：`expression` > `expression_b64` > `script` > `script_b64`，四种互斥，同时只会取一个。<br>2. `expression` 与 `script` 等价，支持以兼容旧调用；`expression_b64` / `script_b64` 是服务端 base64 解码后的等价路径，**长 payload / 含反斜杠/引号/换行/控制字符时强烈建议走 b64**，完全绕开 JSON body 转义歧义（base64 路径修复长 payload 的 JSON 转义歧义）。`b64` 字段同时支持标准 base64 和 `RawStdEncoding`（无 padding）。<br>3. `await_promise=true` 时使用 CDP `Runtime.evaluate` 的 `awaitPromise=true`，并按 `remoteObject.Type` 严格分支（string/number/boolean/object/...）。当使用 `script` / `script_b64` 字段且 `await_promise=true` 时，自动包装为 `(async()=>{ ... })()` 以支持 top-level await。<br>4. `timeout_ms`（int, 可选，默认沿用 `page_timeout_seconds`）：覆盖本次 `Runtime.evaluate` 的子预算。**典型场景：driver 端轮询等待（如每 200ms 调一次 eval_js 检查按钮 disabled 状态）的累计耗时经常超过默认 60s**，显式传 `timeout_ms=120000`（120s）即可拉长单次 eval 的 CDP ctx；超时返回 `2002`，与 `click`/`wait` 的 `timeout_ms` 行为一致。`>0` 生效，`<=0` 或缺省走 `page_timeout_seconds` 软超时。<br>5. 返回值结构与 CDP 协议对齐；原始 object 会 `json.Unmarshal(remoteObject.Value)` 还原为嵌套 map/array。 |
 | `add_script` | `script` (string) | 通过 `Page.addScriptToEvaluateOnNewDocument` 在每个新文档创建前注入脚本（一次注入，对所有后续导航生效），返回 `{"script_id": "..."}`。常用于反检测场景：覆盖 `navigator.webdriver`、`navigator.languages`、`window.chrome.runtime` 等；与 `eval_js` 的区别是 `eval_js` 只对当前帧执行一次，`add_script` 跨导航持续生效。 |
 | `remove_script` | `script_id` (string) | 通过 `Page.removeScriptToEvaluateOnNewDocument` 按 identifier 移除先前注入的脚本，使其不再对后续导航生效；已注入窗口的副作用需 `reload` 才能清掉（CDP 协议层面无法做到无刷新移除）。返回 `{"removed": "<script_id>"}`。未知 id 返回 2003。 |
 | `set_cookie` | `name`, `value`, `domain` (可选), `path` (可选), `expires` (可选, RFC3339) | 设置 Cookie |
@@ -236,6 +236,21 @@ Content-Type: application/json
 > `expression_b64` 解码后等价于 `const s="\\\" \n"; return s;`。完全绕开 JSON
 > body 转义对反斜杠/换行的歧义；客户端可先 `base64(JS)` 再发请求。
 > 同理 `script_b64` 走 script 字段语义，`await_promise=true` 时会被包成 `(async()=>{...})()`。
+
+**长轮询场景显式拉长 `timeout_ms`**：driver 端轮询等待某状态（如按钮 disabled 翻转）时，单次 eval_js 经常因 React/异步渲染被排队；显式传 `timeout_ms` 拉长本子预算，与 `click`/`wait` 一致：
+
+```json
+{
+  "page_id": "p_8f2a3c91",
+  "action": "eval_js",
+  "params": {
+    "expression": "document.querySelector('#chatBtnOK').disabled === false",
+    "timeout_ms": 120000
+  }
+}
+```
+
+> 上述示例把单次 eval 的 CDP ctx 上限拉到 120s；超过仍返回 `2002 context deadline exceeded`，与 click/wait 行为对齐。
 
 ### 8.5 上传文件
 

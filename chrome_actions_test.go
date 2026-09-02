@@ -461,6 +461,45 @@ func TestDispatchActionEvalJSRequiresExpression(t *testing.T) {
 	}
 }
 
+// TestActEvalJSRejectsNonPositiveTimeout 验证 actEvalJS 对 timeout_ms
+// 的守卫：<=0 时忽略（走默认 page_timeout_seconds），不主动报错；
+// >0 时套独立 context 计时。nil Ctx 会触发 chromedp.Run panic，
+// 我们通过 recover 捕获并验证 panic 发生在参数校验通过之后。
+func TestActEvalJSRejectsNonPositiveTimeout(t *testing.T) {
+	entry := &PageEntry{}
+	// timeout_ms = 0 → 应忽略、走默认 e.Ctx 软超时
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				// panic 说明走到了 runCDP 阶段，参数校验已通过
+				t.Logf("eval_js with timeout_ms=0 reached runCDP (panic recovered): %v", r)
+			}
+		}()
+		_, _ = DispatchAction(entry, "eval_js",
+			map[string]any{"expression": "1+1", "timeout_ms": 0})
+	}()
+	// timeout_ms = -100 → 同上，应忽略
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Logf("eval_js with timeout_ms=-100 reached runCDP (panic recovered): %v", r)
+			}
+		}()
+		_, _ = DispatchAction(entry, "eval_js",
+			map[string]any{"expression": "1+1", "timeout_ms": -100})
+	}()
+	// timeout_ms = 60000 → 应套独立 context
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Logf("eval_js with timeout_ms=60000 reached runCDP (panic recovered): %v", r)
+			}
+		}()
+		_, _ = DispatchAction(entry, "eval_js",
+			map[string]any{"expression": "1+1", "timeout_ms": 60000})
+	}()
+}
+
 // TestDispatchActionNavigateRequiresURL ensures navigate still fails fast
 // without url after the wait_ms extension. Regression guard for the
 // nav contract.

@@ -61,6 +61,8 @@ func DispatchInspect(e *PageEntry, info string, params map[string]any) (any, err
 		return inspectURL(e)
 	case "title":
 		return inspectTitle(e)
+	case "ping":
+		return inspectPing(e, params)
 	}
 	return nil, fmt.Errorf("%w: unknown info kind %q", ErrInvalidParam, info)
 }
@@ -571,6 +573,69 @@ func inspectMetrics(e *PageEntry) (any, error) {
 		return nil, wrapAction(err)
 	}
 	return out, nil
+}
+
+// inspectPing 轻量级 CDP+页面健康度探活。
+//
+// 报告（2026-09-02 UseReport/测试工具使用报告）中期策略："驱动在批次开始前
+// 先调用 ListChromePages + 一次 eval_js 探活"。原方案每次走 eval_js 表达
+// 式（如 "document.title"）有两个问题：(1) 30s 默认超时让探活本身成
+// 为单点失败源，(2) eval_js 抛 JS 异常（如 React 受控组件挂载期间
+// document.title 未就绪）会让 2002 误报"页面崩溃"。info=ping 走独立
+// 短超时（默认 5s，timeout_ms 可覆盖）+ 单次只读 Runtime.evaluate，
+// 失败也返回 ok=false 而非错误码，让 caller 区分"CDP 通道死了"和
+// "页面 JS 一时报错"。
+//
+// 返回结构：
+//   {
+//     "ok":          bool,    // CDP+JS 都成功为 true
+//     "latency_ms":  int,     // 本次探活总耗时（含独立 timeout 计时）
+//     "ready_state": string,  // document.readyState ("loading"/"interactive"/"complete")
+//     "title":       string,  // 当前 title
+//     "error":       string,  // 失败原因（ok=false 时有值）
+//     "timed_out":   bool,    // 是否命中独立超时
+//   }
+//
+// 注意：本接口即使"不健康"也不会返回 2001/2002，由 caller 自己读 ok/error
+// 字段决策后续动作；handler 入口处的 LastUsedAt 刷新仍生效，探活成功也
+// 等于一次轻量心跳。
+func inspectPing(e *PageEntry, p map[string]any) (any, error) {
+	// 默认 5s 独立预算；显式 timeout_ms 可覆盖（如 1000=1s 快速失败）。
+	timeout := 5 * time.Second
+	if v, ok := pNum(p, "timeout_ms"); ok && v > 0 {
+		timeout = time.Duration(v) * time.Millisecond
+	}
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(e.Ctx, timeout)
+	defer cancel()
+
+	var probe map[string]any
+	err := chromedp.Run(ctx, chromedp.Evaluate(
+		`(()=>({readyState:document.readyState,title:document.title}))()`,
+		&probe,
+	))
+	latencyMs := time.Since(start).Milliseconds()
+
+	result := map[string]any{
+		"ok":         false,
+		"latency_ms": latencyMs,
+	}
+	if err != nil {
+		result["error"] = err.Error()
+		result["timed_out"] = isCtxExpiry(err)
+		return result, nil
+	}
+	if probe == nil {
+		result["error"] = "empty probe result"
+		return result, nil
+	}
+	rs, _ := probe["readyState"].(string)
+	title, _ := probe["title"].(string)
+	result["ready_state"] = rs
+	result["title"] = title
+	result["ok"] = true
+	return result, nil
 }
 
 // wsStateSnapshotJS 读取 wsHookScript 维护的 window.__gwdt_ws 注册表。

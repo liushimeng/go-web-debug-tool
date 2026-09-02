@@ -26,6 +26,7 @@
 | `handler_look_page.go` | 72 | `POST /LookChromePageInfo` 分派器 | `LookPageHandler()`, `lookReq`, `lookResp` |
 | `handler_close_page.go` | 35 | `POST /CloseChromePage` 处理器 | `ClosePageHandler()` |
 | `handler_list_pages.go` | 33 | `POST /ListChromePages` 处理器，列表前自动 SyncWithBrowser | `ListPagesHandler()` |
+| `handler_batch_eval.go` | 165 | `POST /BatchEval` 批量 eval_js 处理器：串行执行、单条失败不影响后续、fail_fast 支持 | `BatchEvalHandler()`, `batchEvalReq`, `batchEvalItem`, `batchEvalItemResult`, `batchEvalResp` |
 
 ---
 
@@ -41,7 +42,7 @@
 
 | 文件 | 行数 | 职责 | 关键符号 |
 |------|------|------|----------|
-| `chrome_actions.go` | 1667 | 所有 `action` 的具体实现：DOM 交互、导航、JS 执行、Cookie/Storage 管理等 | `DispatchAction()`, `DispatchActionWithCtx()`, `actClick()`, `actInputText()`, `actEvalJS()`, `actNavigate()`, `actWait()`, `actScreenshot()`, `actHeartbeat()`, `wrapAction()`, 参数辅助 `pStr()/pStrReq()/pNum()` |
+| `chrome_actions.go` | 1799 | 所有 `action` 的具体实现：DOM 交互、导航、JS 执行、Cookie/Storage 管理等 | `DispatchAction()`, `DispatchActionWithCtx()`, `actClick()`, `actInputText()`, `actEvalJS()`（含 timeout_ms 覆盖）, `actNavigate()`, `actWait()`, `actScreenshot()`, `actHeartbeat()`, `wrapAction()`, 参数辅助 `pStr()/pStrReq()/pNum()` |
 | `chrome_actions_helpers.go` | 285 | 人类行为模拟辅助：Bezier 曲线鼠标移动 + 随机延迟打字 | `actHumanClick()`, `actHumanInput()`, `cubicBezier()` |
 
 ### Action 完整列表 (30 个)
@@ -70,7 +71,7 @@
 | `forward` | 导航 | history.forward() |
 | `reload` | 导航 | 刷新页面 |
 | `wait` | 等待 | 等待 selector 可见 或 等待固定时长 |
-| `eval_js` | JS | 执行 JS，支持 expression/expression_b64/script/script_b64 + await_promise |
+| `eval_js` | JS | 执行 JS，支持 expression/expression_b64/script/script_b64 + await_promise + timeout_ms（覆盖 page_timeout_seconds 软超时） |
 | `add_script` | JS | Page.addScriptToEvaluateOnNewDocument，返回 script_id |
 | `remove_script` | JS | 按 script_id 移除注入脚本 |
 | `set_cookie` | Cookie | 设置 cookie (name/value/domain/path/expires) |
@@ -87,9 +88,9 @@
 
 | 文件 | 行数 | 职责 | 关键符号 |
 |------|------|------|----------|
-| `chrome_inspect.go` | 872 | 所有 `info` 的具体实现：DOM 查询、事件缓冲、存储、截图、性能 | `DispatchInspect()`, `inspectConsole()`, `inspectNetwork()`, `inspectElements()`, `inspectDOM()`, `inspectStorage()`, `inspectCookies()`, `inspectScreenshot()`, `inspectPerformance()`, `inspectMetrics()`, `inspectPageMeta()`, `inspectFrameTree()`, `inspectViewport()`, `inspectURL()`, `inspectTitle()` |
+| `chrome_inspect.go` | 988 | 所有 `info` 的具体实现：DOM 查询、事件缓冲、存储、截图、性能、探活 | `DispatchInspect()`, `inspectConsole()`, `inspectNetwork()`, `inspectElements()`, `inspectDOM()`, `inspectStorage()`, `inspectCookies()`, `inspectScreenshot()`, `inspectPerformance()`, `inspectMetrics()`, `inspectPageMeta()`, `inspectFrameTree()`, `inspectViewport()`, `inspectURL()`, `inspectTitle()`, `inspectPing()` |
 
-### Info 完整列表 (14 个)
+### Info 完整列表 (15 个)
 
 | Info | 说明 |
 |------|------|
@@ -109,6 +110,7 @@
 | `viewport` | 视口尺寸 + scroll 信息 |
 | `url` | 轻量：仅当前 URL |
 | `title` | 轻量：仅当前 title |
+| `ping` | 轻量级 CDP+页面健康度探活：独立短超时、单次只读 Runtime.evaluate，失败返回 `ok=false` 而非错误码 |
 
 ---
 
@@ -157,7 +159,8 @@ main.go
         ├── handler_control_page.go → chrome_actions.go (DispatchAction)
         ├── handler_look_page.go    → chrome_inspect.go (DispatchInspect)
         ├── handler_close_page.go   → page_manager.Close()
-        └── handler_list_pages.go   → page_manager.List()
+        ├── handler_list_pages.go   → page_manager.List()
+        └── handler_batch_eval.go   → chrome_actions.go (actEvalJS)
 ```
 
 ---

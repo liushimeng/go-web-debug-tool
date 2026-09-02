@@ -24,7 +24,7 @@
 ### 核心特性
 - 单进程常驻、本地监听 (默认 `localhost:28999`)，零外部依赖。
 - **端口自动探测**：当配置的 `listen_port` 被占用时，程序自动递增寻找可用端口，并回写到 `GoWebDebugTool.conf` 中供下次复用。支持多实例同机运行。
-- 五个 RESTful 风格的接口，全部 `POST + application/json`，统一信封 `{code,message,data}`。
+- 六个 RESTful 风格的接口，全部 `POST + application/json`，统一信封 `{code,message,data}`。
 - 内置 PID 文件 + 守护进程模式，支持热重启 (`-d`)、优雅停止 (`-u`)。
 - 自动追踪新开标签页 (`target.Created`)，把新页面的 `page_id` 通过 `spawned_page_id` 字段回传。
 - Console / Network 环形缓冲 (各 500 条)，供 Agent 按需拉取。
@@ -143,7 +143,7 @@ cd /path/to/project-b/go-web-debug-tool
 
 ---
 
-## 5. 五个接口一览
+## 5. 六个接口一览
 
 | 接口 | URL | 用途 | 详细文档 |
 |------|-----|------|----------|
@@ -152,6 +152,7 @@ cd /path/to/project-b/go-web-debug-tool
 | 查询页面 | `POST /LookChromePageInfo` | 读取页面信息 (Console / Network / DOM / 截图等) | [`MCP_LookChromePageInfo_Def.md`](./MCP_LookChromePageInfo_Def.md) |
 | 关闭页面 | `POST /CloseChromePage` | 关闭页面并释放 CDP 上下文 | [`MCP_CloseChromePage_Def.md`](./MCP_CloseChromePage_Def.md) |
 | 列出页面 | `POST /ListChromePages` | 枚举当前所有受管页面 | [`MCP_ListChromePages_Def.md`](./MCP_ListChromePages_Def.md) |
+| 批量 eval | `POST /BatchEval` | 串行批量执行多条 `eval_js`，N 次 HTTP 往返折叠成一次 | [`MCP_BatchEval_Def.md`](./MCP_BatchEval_Def.md) |
 
 > 所有 `page_id` 形如 `p_xxxxxxxx`，8 位以上随机后缀，由服务端生成，Agent 必须把它视为不透明字符串。
 

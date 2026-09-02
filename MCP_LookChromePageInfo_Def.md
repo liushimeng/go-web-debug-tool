@@ -44,6 +44,7 @@ Content-Type: application/json
 | `frame_tree` | — | 当前 page 的 frame 树（含子 iframe） |
 | `url` | — | `{ url }` 当前页面 URL（轻量便捷接口，等价于 `page_meta` 中的 url 字段） |
 | `title` | — | `{ title }` 当前页面 title（轻量便捷接口，等价于 `page_meta` 中的 title 字段） |
+| `ping` | `timeout_ms` (int, 可选, 默认 5000) | **轻量级 CDP+页面健康度探活**。返回 `{ ok, latency_ms, ready_state, title, error?, timed_out? }`。走独立短超时（默认 5s，可覆盖），单次只读 Runtime.evaluate，**即使不健康也始终返回 `code=0`**——`ok=false` 表示 CDP/JS 链路有问题，caller 自行决策重试或重建页面，不再因 JS 报错误报 `2002` 页面崩溃。失败字段：`error`（错误描述）、`timed_out`（是否命中独立超时）。典型用法：driver 批次开始前调用一次 `ping` 替代 `eval_js` 探活，避免 30s 默认超时让探活本身成为单点失败源。 |
 
 ### 4.1 `performance` — Performance Trace
 
@@ -129,6 +130,7 @@ Content-Type: application/json
 3. `dom`/`elements`/`localstorage` 等通过 CDP 现场查询，受 `page_timeout_seconds` 控制。
 4. `performance start/stop` 必须成对调用；若 Agent 中途崩溃未 stop，下次 `start` 会自动收尾旧 trace。
 5. `lighthouse` 为长耗时操作 (10-60 秒)，Agent 应放宽客户端 HTTP 超时。
+6. `ping` 为**轻量级探活**：走独立短超时（默认 5s，`timeout_ms` 可覆盖），单次只读 `Runtime.evaluate`；**即使 CDP/JS 失败也始终返回 `code=0`**，caller 用 `data.data.ok` 字段判断健康度，避免探活本身成为单点失败源。
 
 ## 7. 错误码示例
 
@@ -444,3 +446,65 @@ Agent 反复抓多张大图时,base64 字符串动辄数 MB,使用 `save_path` �
   }
 }
 ```
+
+### 8.12 ping 探活（轻量级页面健康检查）
+
+> 对应 UseReport/测试工具使用报告_20260902_141143 中期策略：
+> "驱动在批次开始前先调用 ListChromePages + 一次 eval_js 探活"。
+> 改为用 `info=ping` 替代 eval_js 探活：独立短超时 + 不抛 2002，
+> 失败时返回 `ok=false` 而不是错误码，避免探活本身成为单点失败源。
+
+请求：
+
+```json
+{ "page_id": "p_8f2a3c91", "info": "ping" }
+```
+
+响应（健康）：
+
+```json
+{
+  "code": 0,
+  "message": "ok",
+  "data": {
+    "info": "ping",
+    "data": {
+      "ok": true,
+      "latency_ms": 3,
+      "ready_state": "complete",
+      "title": "Sample Room"
+    }
+  }
+}
+```
+
+响应（超时，注意 `code` 仍为 0，靠 `ok` 字段判断）：
+
+```json
+{
+  "code": 0,
+  "message": "ok",
+  "data": {
+    "info": "ping",
+    "data": {
+      "ok": false,
+      "latency_ms": 5001,
+      "error": "context deadline exceeded",
+      "timed_out": true
+    }
+  }
+}
+```
+
+**字段说明**：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `ok` | bool | `true`=CDP 通道 + 页面 JS 都健康；`false`=链路异常 |
+| `latency_ms` | int | 本次探活总耗时（含独立超时计时） |
+| `ready_state` | string | `document.readyState`，仅 `ok=true` 时有值 |
+| `title` | string | 当前 title，仅 `ok=true` 时有值 |
+| `error` | string | 失败原因描述，仅 `ok=false` 时有值 |
+| `timed_out` | bool | 是否命中独立超时（`ok=false` 时有值） |
+
+**参数**：可选 `timeout_ms`（int，默认 5000）。`>0` 生效，覆盖默认 5s 独立预算；适合高频探活场景（如 1s 内快速失败）。

@@ -51,6 +51,7 @@ func NewHTTPServer(cfg *Config, logger *Logger, pm *PageManager) *HTTPServer {
 	mux.Handle("/LookChromePageInfo", s.wrap(LookPageHandler(s)))
 	mux.Handle("/CloseChromePage", s.wrap(ClosePageHandler(s)))
 	mux.Handle("/ListChromePages", s.wrap(ListPagesHandler(s)))
+	mux.Handle("/BatchEval", s.wrap(BatchEvalHandler(s)))
 
 	addr := net.JoinHostPort(cfg.ListenHost, fmt.Sprintf("%d", cfg.ListenPort))
 	s.srv = &http.Server{

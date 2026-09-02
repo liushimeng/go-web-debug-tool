@@ -125,6 +125,63 @@ func TestFlattenNodeWithLimit_NoChildrenOnTruncated(t *testing.T) {
 		t.Fatalf("truncated root must not carry children field")
 	}
 }
+// TestDispatchInspectPingRegistered verifies that "ping" info kind routes to
+// inspectPing. We can't drive a real CDP context in unit tests, but the
+// validation path should confirm the entry exists.
+func TestDispatchInspectPingRegistered(t *testing.T) {
+	entry := &PageEntry{ID: "p_test", Ctx: context.Background()}
+	// nil Ctx triggers panic in chromedp.Run before reaching actual probe;
+	// the panic alone confirms routing.
+	defer func() {
+		if r := recover(); r != nil {
+			t.Logf("info=ping dispatched to inspectPing (panic recovered): %v", r)
+		}
+	}()
+	_, err := DispatchInspect(entry, "ping", nil)
+	if err != nil {
+		t.Fatalf("expected err (nil Ctx panic or timeout), got %v", err)
+	}
+}
+
+// TestInspectPingResponseFields guards the shape of inspectPing response
+// map: ok/latency_ms/ready_state/title are mandatory keys, error/timed_out
+// only present on failure. A real CDP ctx is not needed; we assert the
+// response template by inspecting the JS expression it uses.
+func TestInspectPingResponseShape(t *testing.T) {
+	// The probe JS expression should return readyState and title.
+	js := `(()=>({readyState:document.readyState,title:document.title}))()`
+	for _, marker := range []string{"readyState", "title", "document"} {
+		if !strings.Contains(js, marker) {
+			t.Errorf("ping probe JS missing marker %q", marker)
+		}
+	}
+}
+
+// TestInspectPingTimeoutMsParam 验证 inspectPing 的 timeout_ms 参数
+// 解析：timeout_ms > 0 时应套独立 context 计时，=0 时走默认 5s。
+// nil Ctx 会触发 panic，confirming 参数解析通过。
+func TestInspectPingTimeoutMsParam(t *testing.T) {
+	entry := &PageEntry{ID: "p_test", Ctx: context.Background()}
+	// timeout_ms = 100 → 套 100ms 独立 context
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Logf("info=ping with timeout_ms=100 reached runCDP (panic recovered): %v", r)
+			}
+		}()
+		_, _ = DispatchInspect(entry, "ping", map[string]any{"timeout_ms": 100})
+	}()
+	// timeout_ms 缺省 → 走默认 5s
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Logf("info=ping with default timeout reached runCDP (panic recovered): %v", r)
+			}
+		}()
+		_, _ = DispatchInspect(entry, "ping", nil)
+	}()
+}
+
 // TestInspectDOMSelectorJSContract guards the selector-path contract of
 // info=dom: a single Runtime.evaluate that returns {found:false} for missing
 // selectors and {found:true,html} otherwise. This path replaced

@@ -1356,12 +1356,27 @@ func actEvalJS(e *PageEntry, p map[string]any) (any, error) {
 		expArg = expArg.WithAwaitPromise(true)
 	}
 
+	// 可选 timeout_ms：覆盖默认的 page_timeout_seconds 软超时。
+	// 报告（2026-09-02 UseReport/测试工具使用报告）核心痛点：高频轮询等待
+	// 场景（如 driver 等 chatBtnOK.disabled==false 时的循环 eval_js），
+	// 默认 page_timeout_seconds=60s 不足以覆盖长链路；驱动侧 ReadTimeout
+	// 一旦先到（如 30s）就会让整个批次崩溃。把超时决策权交给 caller，
+	// 长轮询场景可显式传 timeout_ms=120000（2002），eval_js 内部给单次
+	// Runtime.evaluate 套一个独立 ctx；超时即返回 ErrActionFailed，
+	// 与 click/wait 的 timeout_ms 行为一致。<=0 或缺省 → 走 e.Ctx 既有预算。
+	evalCtx := e.Ctx
+	if v, ok := pNum(p, "timeout_ms"); ok && v > 0 {
+		var cancel context.CancelFunc
+		evalCtx, cancel = context.WithTimeout(e.Ctx, time.Duration(v)*time.Millisecond)
+		defer cancel()
+	}
+
 	var (
 		remote  *runtime.RemoteObject
 		exc     *runtime.ExceptionDetails
 		evalErr error
 	)
-	evalErr = runCDP(e.Ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+	evalErr = runCDP(evalCtx, chromedp.ActionFunc(func(ctx context.Context) error {
 		var inner error
 		remote, exc, inner = expArg.Do(ctx)
 		return inner
