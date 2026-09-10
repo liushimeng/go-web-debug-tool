@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/emulation"
 	"github.com/chromedp/cdproto/fetch"
 	"github.com/chromedp/cdproto/input"
@@ -988,47 +989,7 @@ func (pm *PageManager) attachListeners(e *PageEntry) {
 			e.lastNetworkPush = time.Now().UTC()
 			e.mu.Unlock()
 		case *fetch.EventRequestPaused:
-			// 资源拦截处理：如果启用了资源拦截，检查请求类型并决定是否拦截。
-			if len(e.blockResources) > 0 {
-				resourceType := string(v.ResourceType)
-				requestID := v.RequestID
-				url := v.Request.URL
-				if pm.logger != nil {
-					pm.logger.Infof("Fetch paused: url=%s type=%s block=%v", url, resourceType, e.blockResources[resourceType])
-				}
-				if e.blockResources[resourceType] {
-					err := chromedp.Run(e.Ctx,
-						chromedp.ActionFunc(func(ctx context.Context) error {
-							return fetch.FailRequest(requestID, network.ErrorReasonBlockedByClient).Do(ctx)
-						}),
-					)
-					if pm.logger != nil {
-						pm.logger.Infof("FailRequest returned: %v", err)
-					}
-					if err == nil {
-						e.mu.Lock()
-						e.network.push(NetworkEvent{
-							Timestamp: time.Now().UTC(),
-							RequestID: string(requestID),
-							Phase:     "blocked",
-							URL:       url,
-							Method:    "",
-							MimeType:  resourceType,
-						})
-						e.lastNetworkPush = time.Now().UTC()
-						e.mu.Unlock()
-					}
-				} else {
-					err := chromedp.Run(e.Ctx,
-						chromedp.ActionFunc(func(ctx context.Context) error {
-							return fetch.ContinueRequest(requestID).Do(ctx)
-						}),
-					)
-					if pm.logger != nil {
-						pm.logger.Infof("ContinueRequest returned: %v", err)
-					}
-				}
-			}
+			pm.handleRequestPaused(e, v)
 		case *target.EventTargetCreated:
 			if pm.logger != nil {
 				pm.logger.Debugf("target.Created type=%s url=%s", v.TargetInfo.Type, v.TargetInfo.URL)
@@ -1041,6 +1002,78 @@ func (pm *PageManager) attachListeners(e *PageEntry) {
 			}
 		}
 	})
+}
+
+// handleRequestPaused 处理被 Fetch 域暂停的请求。
+//
+// §20260910-01 关键约束：本函数运行在 chromedp 连接读循环（ListenTarget 回调）
+// 上。Continue/Fail 命令必须**异步**发出——若同步执行（旧实现用
+// chromedp.Run(e.Ctx, ...)），命令会等待响应，而响应的分发依赖同一个读循环，
+// 回调不返回读循环就无法分发，形成互等死锁：主文档（Document）请求被
+// fetch.Enable()（无 patterns = 拦截全部）第一个 pause 后导航永远无法完成，
+// NewChromePage 以 2001 + 60s 超时收场。本函数因此只做纯决策与日志，
+// 实际派发给 dispatchFetchCommand（独立 goroutine）。
+func (pm *PageManager) handleRequestPaused(e *PageEntry, v *fetch.EventRequestPaused) {
+	if len(e.blockResources) == 0 {
+		return
+	}
+	resourceType := string(v.ResourceType)
+	dispatchFetchCommand(pm, e, e.blockResources[resourceType], v.RequestID, v.Request.URL, resourceType)
+}
+
+// dispatchFetchCommand 在独立 goroutine 中发送 ContinueRequest / FailRequest。
+// 包级 var 形式便于单测替换（避免依赖真实 CDP 连接，参见
+// TestDispatchFetchCommandNonBlocking）。
+var dispatchFetchCommand = func(pm *PageManager, e *PageEntry, blocked bool, requestID fetch.RequestID, url, resourceType string) {
+	if pm.logger != nil {
+		pm.logger.Infof("Fetch paused: url=%s type=%s block=%v", url, resourceType, blocked)
+	}
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				// 非 chromedp context（单测桩）调用 .Do 可能 panic，兜底避免拖垮进程。
+				if pm.logger != nil {
+					pm.logger.Warnf("fetch command dispatch panic: %v", r)
+				}
+			}
+		}()
+		// chromedp 的 executor（c.Target）只在 chromedp.Run 执行 Action 时通过
+		// cdp.WithExecutor 绑定，裸页面 context 不带 executor（直接 .Do 会得到
+		// "invalid context"）。此处在 goroutine 内自行解析 Session/Target 并绑定。
+		c := chromedp.FromContext(e.Ctx)
+		if c == nil || c.Target == nil {
+			if pm.logger != nil {
+				pm.logger.Warnf("fetch dispatch: page %s has no chromedp target, skip paused request %s", e.ID, requestID)
+			}
+			return
+		}
+		cctx := cdp.WithExecutor(e.Ctx, c.Target)
+		var err error
+		var name string
+		if blocked {
+			name = "FailRequest"
+			err = fetch.FailRequest(requestID, network.ErrorReasonBlockedByClient).Do(cctx)
+		} else {
+			name = "ContinueRequest"
+			err = fetch.ContinueRequest(requestID).Do(cctx)
+		}
+		if pm.logger != nil {
+			pm.logger.Infof("%s returned: %v", name, err)
+		}
+		if err == nil && blocked {
+			e.mu.Lock()
+			e.network.push(NetworkEvent{
+				Timestamp: time.Now().UTC(),
+				RequestID: string(requestID),
+				Phase:     "blocked",
+				URL:       url,
+				Method:    "",
+				MimeType:  resourceType,
+			})
+			e.lastNetworkPush = time.Now().UTC()
+			e.mu.Unlock()
+		}
+	}()
 }
 
 // ConsoleSnapshot returns the buffered console events.

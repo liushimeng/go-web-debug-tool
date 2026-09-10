@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/chromedp/cdproto/fetch"
+	"github.com/chromedp/cdproto/network"
 )
 
 // fakeCreateCtx returns a benign context.Background-derived ctx with no real
@@ -437,5 +441,107 @@ func TestStartJanitorIdempotent(t *testing.T) {
 	pm.mu.RUnlock()
 	if stops != 1 {
 		t.Errorf("expected single janitorStop channel, got %d", stops)
+	}
+}
+
+// TestDispatchFetchCommandNonBlocking 验证 §20260910-01 修复：
+// ListenTarget 回调运行在 CDP 连接读循环上，资源拦截的 Continue/Fail 派发
+// 必须异步进行；handleRequestPaused 若同步等待派发完成（旧 bug：
+// chromedp.Run 在回调内执行 → 互等死锁 → 主文档永远 paused），本测试会失败。
+func TestDispatchFetchCommandNonBlocking(t *testing.T) {
+	pm := newTestPM(t)
+	defer pm.Shutdown()
+
+	id, _, _, err := pm.New(NewPageParams{URL: "", BlockResources: []string{"image"}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e, err := pm.Get(id)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if e.blockResources["Image"] != true {
+		t.Fatalf("blockResources map not populated: %v", e.blockResources)
+	}
+
+	// 用会阻塞的桩 hook 模拟「命令响应迟迟不返回」的场景。
+	orig := dispatchFetchCommand
+	defer func() { dispatchFetchCommand = orig }()
+	release := make(chan struct{})
+	called := make(chan struct{}, 1)
+	dispatchFetchCommand = func(pm *PageManager, e *PageEntry, blocked bool, requestID fetch.RequestID, url, resourceType string) {
+		called <- struct{}{}
+		<-release
+	}
+
+	done := make(chan struct{})
+	go func() {
+		pm.handleRequestPaused(e, &fetch.EventRequestPaused{
+			RequestID:   "req-test-1",
+			Request:     &network.Request{URL: "https://example.com/a.png"},
+			ResourceType: network.ResourceType("Image"),
+		})
+		close(done)
+	}()
+
+	select {
+	case <-called:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dispatchFetchCommand not called")
+	}
+	select {
+	case <-done:
+		t.Fatal("handleRequestPaused blocked on dispatch (deadlock regression)")
+	case <-time.After(300 * time.Millisecond):
+		// 300ms 未完成 → 回调未被派发阻塞，符合预期
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleRequestPaused never returned after release")
+	}
+}
+
+// TestHandleRequestPausedBlockDecision 验证拦截决策矩阵：
+// 命中 blockResources 的类型派发 blocked=true，其余（含主文档 Document）blocked=false。
+func TestHandleRequestPausedBlockDecision(t *testing.T) {
+	pm := newTestPM(t)
+	defer pm.Shutdown()
+
+	id, _, _, err := pm.New(NewPageParams{URL: "", BlockResources: []string{"image", "font"}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e, err := pm.Get(id)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+
+	orig := dispatchFetchCommand
+	defer func() { dispatchFetchCommand = orig }()
+	var mu sync.Mutex
+	got := map[string]bool{}
+	dispatchFetchCommand = func(pm *PageManager, e *PageEntry, blocked bool, requestID fetch.RequestID, url, resourceType string) {
+		mu.Lock()
+		got[resourceType] = blocked
+		mu.Unlock()
+	}
+
+	for _, rt := range []network.ResourceType{"Image", "Font", "Document", "Script"} {
+		pm.handleRequestPaused(e, &fetch.EventRequestPaused{
+			RequestID:   fetch.RequestID("req-" + string(rt)),
+			Request:     &network.Request{URL: "https://example.com/x"},
+			ResourceType: rt,
+		})
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := map[string]bool{"Image": true, "Font": true, "Document": false, "Script": false}
+	for rt, blocked := range want {
+		if got[rt] != blocked {
+			t.Errorf("resourceType %s: blocked=%v, want %v", rt, got[rt], blocked)
+		}
 	}
 }
