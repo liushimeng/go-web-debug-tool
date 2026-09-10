@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -114,6 +115,35 @@ func TestPageMaxPages(t *testing.T) {
 	}
 	if _, _, _, err := pm.New(NewPageParams{URL: ""}); err == nil {
 		t.Error("expected ErrMaxPages on 5th mint")
+	}
+}
+
+// TestNewCleansPageAfterNavigateFailure 回归验证：导航失败的页面会被立即清理，
+// 不会以 disconnected 状态占用 max_pages 配额或残留在 List 响应中。
+func TestNewCleansPageAfterNavigateFailure(t *testing.T) {
+	pm := newTestPM(t)
+	defer pm.Shutdown()
+
+	orig := pm.createCtx
+	pm.createCtx = func(root context.Context, opts CreatePageOpts) (context.Context, context.CancelFunc, context.CancelFunc, error) {
+		ctx, cancel := context.WithCancel(root)
+		cancel()
+		return ctx, cancel, func() {}, nil
+	}
+	defer func() { pm.createCtx = orig }()
+
+	id, _, _, err := pm.New(NewPageParams{URL: "https://example.invalid/"})
+	if !errors.Is(err, ErrCDPDisconnected) {
+		t.Fatalf("New error = %v, want ErrCDPDisconnected", err)
+	}
+	if id == "" {
+		t.Fatal("New should return the generated id even when navigation fails")
+	}
+	if _, err := pm.Get(id); err == nil {
+		t.Fatal("Get after navigate failure should error")
+	}
+	if pages := pm.List(); len(pages) != 0 {
+		t.Fatalf("List after navigate failure = %d pages, want 0", len(pages))
 	}
 }
 
@@ -477,8 +507,8 @@ func TestDispatchFetchCommandNonBlocking(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		pm.handleRequestPaused(e, &fetch.EventRequestPaused{
-			RequestID:   "req-test-1",
-			Request:     &network.Request{URL: "https://example.com/a.png"},
+			RequestID:    "req-test-1",
+			Request:      &network.Request{URL: "https://example.com/a.png"},
 			ResourceType: network.ResourceType("Image"),
 		})
 		close(done)
@@ -530,8 +560,8 @@ func TestHandleRequestPausedBlockDecision(t *testing.T) {
 
 	for _, rt := range []network.ResourceType{"Image", "Font", "Document", "Script"} {
 		pm.handleRequestPaused(e, &fetch.EventRequestPaused{
-			RequestID:   fetch.RequestID("req-" + string(rt)),
-			Request:     &network.Request{URL: "https://example.com/x"},
+			RequestID:    fetch.RequestID("req-" + string(rt)),
+			Request:      &network.Request{URL: "https://example.com/x"},
 			ResourceType: rt,
 		})
 	}

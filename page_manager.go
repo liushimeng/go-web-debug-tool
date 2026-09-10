@@ -105,6 +105,7 @@ const antiDetectChromeRuntimeScript = `
 // 每个条目: {url, protocol, ready_state, ready_state_name, created_at, updated_at}
 //   - ready_state: 原生 0-3 (CONNECTING/OPEN/CLOSING/CLOSED)
 //   - updated_at: 最近一次 open/close/error 事件时间 (RFC3339-ish)
+//
 // 条数封顶 20,超出后丢弃最旧条目,避免长会话页面内存膨胀。
 // 幂等守卫: 重复注入(SPA 内 add_script 补装)不会二次包装。
 const wsHookScript = `(function(){
@@ -196,6 +197,8 @@ const (
 	closeReasonIdle closeReason = "idle_timeout"
 	// closeReasonLifetime: janitor 因超过 chrome_max_lifetime_seconds 而强制清理。
 	closeReasonLifetime closeReason = "max_lifetime"
+	// closeReasonNavigateFailed: 新建页面时导航超时 / 网络错误 / 页面加载失败。
+	closeReasonNavigateFailed closeReason = "navigate_failed"
 )
 
 // ConsoleEvent captures a runtime.consoleAPICalled payload.
@@ -251,9 +254,9 @@ func (r *ringBuf[T]) snapshot() []T {
 
 // PageEntry is a registered tab.
 type PageEntry struct {
-	ID        string
-	Ctx       context.Context
-	Cancel    context.CancelFunc
+	ID     string
+	Ctx    context.Context
+	Cancel context.CancelFunc
 	// AllocCancel closes the browser-level allocator context. Called only when
 	// this is the last live entry sharing the allocator (see allocRefCount);
 	// detaching a single entry from a shared Chrome must NOT close the
@@ -264,10 +267,10 @@ type PageEntry struct {
 	// LastUsedAt is refreshed on every HTTP entry point (NewChromePage,
 	// ControlChromePage, LookChromePageInfo). Used by the janitor to detect
 	// idle entries that exceed chrome_idle_timeout_seconds.
-	LastUsedAt  time.Time
-	LastURL     string
-	Title       string
-	State       PageState
+	LastUsedAt time.Time
+	LastURL    string
+	Title      string
+	State      PageState
 
 	mu      sync.Mutex
 	console *ringBuf[ConsoleEvent]
@@ -323,28 +326,28 @@ type NewPageParams struct {
 
 // CreatePageOpts feeds CreateCtxFunc.
 type CreatePageOpts struct {
-	URL              string
-	Headless         bool
-	UserDataDir      string
-	RemoteDebugURL   string
-	UseRemote        bool
-	WaitUntil        string
-	PageTimeout      time.Duration
-	Width            int
-	Height           int
+	URL            string
+	Headless       bool
+	UserDataDir    string
+	RemoteDebugURL string
+	UseRemote      bool
+	WaitUntil      string
+	PageTimeout    time.Duration
+	Width          int
+	Height         int
 	// AntiDetect propagates Config.AntiDetect. When true the freshly-spawned
 	// Chrome receives --disable-blink-features=AutomationControlled +
 	// --enable-automation=false and the navigator.webdriver shim. When false
 	// the original chromedp default flags stay in effect.
-	AntiDetect       bool
+	AntiDetect bool
 	// UserAgent overrides the browser's User-Agent string via CDP
 	// emulation.SetUserAgentOverride when non-empty.
-	UserAgent        string
+	UserAgent string
 	// BlockResources lists resource types to intercept and fail (e.g.
 	// "Image", "Stylesheet", "Font"). Empty slice means no blocking.
-	BlockResources   []string
+	BlockResources []string
 	// HumanLike enables human-like behavior simulation.
-	HumanLike        bool
+	HumanLike bool
 }
 
 // PageManager keeps the live registry of chromedp contexts.
@@ -400,9 +403,10 @@ func (pm *PageManager) StartJanitor() {
 }
 
 // runJanitor 周期扫描 entries，按三类规则触发回收：
-//   1. 闲置：time.Since(e.LastUsedAt) > ChromeIdleTimeoutSeconds
-//   2. 寿命：time.Since(e.CreatedAt) > ChromeMaxLifetimeSeconds
-//   3. 僵尸：e.Ctx.Err() != nil（CDP 连接断开 / Chrome 进程已死）
+//  1. 闲置：time.Since(e.LastUsedAt) > ChromeIdleTimeoutSeconds
+//  2. 寿命：time.Since(e.CreatedAt) > ChromeMaxLifetimeSeconds
+//  3. 僵尸：e.Ctx.Err() != nil（CDP 连接断开 / Chrome 进程已死）
+//
 // 任一类规则 <= 0 视为禁用。整体 ChromeZombieScanIntervalSeconds <= 0 时
 // 立即退出（外部已禁用 janitor）。
 func (pm *PageManager) runJanitor(stop <-chan struct{}, done chan<- struct{}) {
@@ -646,6 +650,9 @@ func (pm *PageManager) New(params NewPageParams) (string, string, string, error)
 	pm.mu.Unlock()
 
 	if entry.State == PageStateDisconnected {
+		// 失败页面不能继续占用 max_pages 配额；立即幂等清理，避免调用方
+		// 还要额外调用 /CloseChromePage，也避免断开页残留在 List 中。
+		pm.handlePageClosed(entry, closeReasonNavigateFailed)
 		// Surface a navigate failure as ErrCDPDisconnected so callers can map.
 		return id, title, finalURL, fmt.Errorf("%w: navigation failed", ErrCDPDisconnected)
 	}
@@ -684,8 +691,9 @@ func (pm *PageManager) Close(id string) error {
 // Browser-level AllocCancel 的触发采用引用计数语义：
 //   - 把 entry 从 pm.entries 中删除后，扫描剩余 entry，看是否还有别的
 //     entry 持有同一个 AllocCancel 函数指针（即共享同一个 Chrome 实例）。
-//     - 还有：只调 e.Cancel()（关闭 page-level session），让 Chrome 继续存活。
-//     - 没有：调 e.Cancel() + e.AllocCancel()（真正杀掉本地 Chrome）。
+//   - 还有：只调 e.Cancel()（关闭 page-level session），让 Chrome 继续存活。
+//   - 没有：调 e.Cancel() + e.AllocCancel()（真正杀掉本地 Chrome）。
+//
 // allocCancelByIdentity 通过函数指针地址做等价比较，避免引入 alloc id 字段。
 func (pm *PageManager) cleanupEntry(e *PageEntry, reason closeReason) {
 	// 停止鼠标抖动 goroutine（如果启用）
