@@ -24,6 +24,110 @@ import (
 	"github.com/chromedp/chromedp"
 )
 
+// ── 共享浏览器分配器注册表（Chrome 进程复用）──────────────────────────────
+//
+// 问题背景：chromedp v0.15 中，对"原始 allocator 上下文"（NewExecAllocator
+// 的返回值，Browser==nil）调用 NewContext 时，每次 Run 都会 Allocate 一个
+// 全新的 Chrome 进程——即"一个页面一个 Chrome 进程"。Chrome 的
+// ProcessSingleton 机制禁止同一 UserDataDir（profile）下同时运行两个进程：
+// 当第二个 NewChromePage 在首个 Chrome 存活期到达时（并发或连续建页），
+// 二次启动 Chrome 会因 "SingletonLock: File exists" 直接失败，对外表现为
+// CDP 2001 且报错信息晦涩难懂。
+//
+// 修复方案：按 allocKey（exec:<UserDataDir> / remote:<RemoteDebugURL>）维护
+// 进程内共享注册表，每个注册表条目持有一个"锚点页面上下文"（anchorCtx：
+// 对原始 allocator NewContext 后 Run 一次，真正拉起 Chrome 并持有 Browser）。
+// 所有页面都通过 chromedp.NewContext(anchorCtx) 创建——父上下文 Browser
+// 已非 nil，chromedp 会在同一 Chrome 上开新 tab，不再二次启动进程。并发建页
+// 由注册表互斥锁串行化（Chrome 首次启动在锁内完成）。
+//
+// 生命周期：最后一个引用该 allocator 的 page entry 关闭时，cleanupEntry 会
+// 调用共享的 teardown 函数（同一 func value，hasAllocSibling 因此能正确识别
+// 兄弟页面）：取消原始 allocator 上下文杀掉 Chrome 并等待进程退出
+// （ExecAllocator 的 cancelWait 会 a.wg.Wait()），再从注册表移除条目；
+// 下一次建页重新拉起。不同实例（不同 UserDataDir）天然隔离。
+var (
+	allocRegMu sync.Mutex
+	allocReg   = map[string]*sharedAllocEntry{}
+)
+
+// anchorInternalURL 是共享浏览器"锚点 tab"的内部专用 URL 标记。
+// SyncWithBrowser 采纳新 tab 时跳过该 URL，使内部锚点对页面清单不可见。
+const anchorInternalURL = "about:blank#gwdt-anchor"
+
+// sharedAllocEntry 是注册表中的一个共享浏览器分配器。
+type sharedAllocEntry struct {
+	rawAllocCtx context.Context // NewExecAllocator 原始 allocator 上下文
+	anchorCtx   context.Context // 锚点页面上下文：持有 Browser，所有页面复用它开新 tab
+	cancel      context.CancelFunc
+	// cancel 是"包装后的共享 teardown 函数"（同一 func value 存于注册表并返回
+	// 给所有页面），这样 cleanupEntry 的 hasAllocSibling 能用 funcPtr 相等判断
+	// 兄弟页面，也能在杀掉 Chrome 后同步清理注册表。
+}
+
+// allocKey 计算共享分配器的注册表 key。
+func allocKey(opts CreatePageOpts) string {
+	if opts.UseRemote {
+		return "remote:" + opts.RemoteDebugURL
+	}
+	return "exec:" + opts.UserDataDir
+}
+
+// getOrCreateSharedAlloc 返回共享锚点上下文。created=true 表示本次调用新建了
+// 分配器（含首次拉起 Chrome）；否则复用既有条目。create 为惰性工厂：
+// NewExecAllocator 本身不启动 Chrome，真正启动由本函数在锁内通过
+// chromedp.Run(anchorCtx) 完成，保证并发调用看不到半初始化的锚点。
+func getOrCreateSharedAlloc(key string, create func() (context.Context, context.CancelFunc, error)) (anchorCtx context.Context, cancel context.CancelFunc, created bool, err error) {
+	allocRegMu.Lock()
+	defer allocRegMu.Unlock()
+
+	if e, ok := allocReg[key]; ok &&
+		e.rawAllocCtx != nil && e.rawAllocCtx.Err() == nil &&
+		e.anchorCtx != nil && e.anchorCtx.Err() == nil {
+		return e.anchorCtx, e.cancel, false, nil
+	}
+
+	rawAllocCtx, rawCancel, err := create()
+	if err != nil {
+		return nil, nil, false, err
+	}
+	// 锚点页面上下文：持有 Browser（Run 后 Chrome 真正启动）。所有页面以此为父。
+	anchorCtx, anchorCancel := chromedp.NewContext(rawAllocCtx)
+	if err := chromedp.Run(anchorCtx); err != nil {
+		anchorCancel()
+		rawCancel()
+		return nil, nil, false, fmt.Errorf("start shared chrome: %w", err)
+	}
+	// 把锚点 tab 标记为内部页（best-effort）：导航到内部专用 URL。该 tab 用于
+	// 持有 Browser 句柄、供所有页面继承开新 tab，不对外暴露——SyncWithBrowser
+	// 采纳新 tab 时会跳过该 URL，避免内部页污染 ListChromePages 与 max_pages。
+	// 注意：不要尝试 CloseTarget 关闭锚点 tab——经 browser executor 关闭会
+	// 破坏共享 Browser 连接，导致后续页面 newTarget 报 "no browser is open"。
+	_ = chromedp.Run(anchorCtx, chromedp.Navigate(anchorInternalURL))
+	// 包装 teardown：取消原始 allocator 上下文（杀 Chrome 并等待进程退出，
+	// chromedp 的 cancelWait 内部 a.wg.Wait()），随后移除注册表条目。
+	// wrapped 存于注册表并返回给所有页面，funcPtr 比较基于 wrapped 自身。
+	var wrapped func()
+	wrapped = func() {
+		rawCancel()
+		dropSharedAlloc(key, wrapped)
+	}
+	allocReg[key] = &sharedAllocEntry{rawAllocCtx: rawAllocCtx, anchorCtx: anchorCtx, cancel: wrapped}
+	return anchorCtx, wrapped, true, nil
+}
+
+// dropSharedAlloc 幂等移除注册表条目。cancel 非 nil 时仅当函数值一致才移除，
+// 防止误删复用期间新注册的条目。
+func dropSharedAlloc(key string, cancel context.CancelFunc) {
+	allocRegMu.Lock()
+	defer allocRegMu.Unlock()
+	if e, ok := allocReg[key]; ok {
+		if cancel == nil || funcPtr(e.cancel) == funcPtr(cancel) {
+			delete(allocReg, key)
+		}
+	}
+}
+
 // antiDetectWebdriverScript is injected into every new document via
 // Page.addScriptToEvaluateOnNewDocument. It hides the WebDriver fingerprint
 // (`navigator.webdriver`) and the related blink feature flag — even if a
@@ -762,8 +866,10 @@ func hasAllocSibling(pm *PageManager, e *PageEntry) bool {
 
 // funcPtr 通过 reflect 取函数指针地址（Go 1.18+ runtime.FuncForPC 替代路径）。
 // 注意：相同源码位置的 cancel 函数可能由编译器内联后共享同一个 func value
-// 指针；这里关心的是"是否同一个 allocator 实例"——而我们每次 createCtx 都
-// 重新 NewExecAllocator，所以每个 AllocCancel 都是独立闭包，地址不会撞。
+// 指针；这里关心的是"是否同一个 allocator 实例"。本地 Exec 路径已改为
+// 共享 allocator（同一注册表条目返回同一个 wrapped 闭包），故所有共享该
+// Chrome 的 entry 的 AllocCancel 函数值相等；远程路径每次新建独立闭包，
+// 地址不会撞。
 func funcPtr(f any) uintptr {
 	defer func() { recover() }()
 	v := reflect.ValueOf(f)
@@ -1144,13 +1250,16 @@ func (e *PageEntry) NetworkHealth() (healthy bool, lastPush time.Time) {
 // alone won't re-expose the fingerprint.
 func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Context, context.CancelFunc, context.CancelFunc, error) {
 	var (
-		allocCtx    context.Context
-		allocCancel context.CancelFunc
+		anchorCtx    context.Context
+		allocCancel  context.CancelFunc
+		createdAlloc bool
 	)
 
 	if opts.UseRemote {
 		// Connect to an already-running Chrome that exposes a CDP endpoint.
-		allocCtx, allocCancel = chromedp.NewRemoteAllocator(parent, opts.RemoteDebugURL)
+		// 远程浏览器自身管理多 tab，每次建页建立独立 CDP 连接即可。
+		anchorCtx, allocCancel = chromedp.NewRemoteAllocator(parent, opts.RemoteDebugURL)
+		createdAlloc = true
 	} else {
 		execOpts := append(chromedp.DefaultExecAllocatorOptions[:],
 			chromedp.Flag("headless", opts.Headless),
@@ -1175,10 +1284,21 @@ func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Cont
 		if opts.UserDataDir != "" {
 			execOpts = append(execOpts, chromedp.UserDataDir(opts.UserDataDir))
 		}
-		allocCtx, allocCancel = chromedp.NewExecAllocator(parent, execOpts...)
+		// 共享锚点：同一 profile 内所有页面复用同一 Chrome 进程（详见文件头
+		// 注册表说明），彻底消除并发/连续建页二次启动 Chrome 的 SingletonLock。
+		var err error
+		anchorCtx, allocCancel, createdAlloc, err = getOrCreateSharedAlloc(allocKey(opts), func() (context.Context, context.CancelFunc, error) {
+			allocCtx2, allocCancel2 := chromedp.NewExecAllocator(parent, execOpts...)
+			return allocCtx2, allocCancel2, nil
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
 	}
 
-	ctx, cancel := chromedp.NewContext(allocCtx)
+	// 页面上下文：父为锚点（本地 Exec 路径 Browser 已非 nil，chromedp 在同一
+	// Chrome 上开新 tab；远程路径独立连接）。
+	ctx, cancel := chromedp.NewContext(anchorCtx)
 	// pageCancel 关闭 page-level ctx：detaches target 与所有 session，
 	// 是"关闭单个 tab"的语义。
 	// allocCancel 关闭 browser-level allocator：仅在最后一个引用此 allocator
@@ -1187,7 +1307,11 @@ func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Cont
 	// Ensure the allocator is actually started (NewContext is lazy).
 	if err := chromedp.Run(ctx); err != nil {
 		pageCancel()
-		allocCancel()
+		// 仅当本调用新建了 allocator（或远程连接）时才 teardown；
+		// 复用路径失败属于页面级问题，不能连累其它页面的共享 Chrome。
+		if createdAlloc {
+			allocCancel()
+		}
 		return nil, nil, nil, err
 	}
 	// Enable runtime+network for the listeners.
@@ -1196,7 +1320,9 @@ func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Cont
 		network.Enable(),
 	); err != nil {
 		pageCancel()
-		allocCancel()
+		if createdAlloc {
+			allocCancel()
+		}
 		return nil, nil, nil, err
 	}
 	// Page-level shim: runs before any of the page's own scripts on every
@@ -1313,6 +1439,11 @@ func (pm *PageManager) SyncWithBrowser(anchor *PageEntry) []string {
 	var newIDs []string
 	for _, info := range infos {
 		if info.Type != "page" {
+			continue
+		}
+		// 跳过内部锚点 tab：共享浏览器注册表维护的 about:blank#gwdt-anchor
+		// 是内部页，不对外暴露（参见 getOrCreateSharedAlloc）。
+		if info.URL == anchorInternalURL {
 			continue
 		}
 		if _, ok := known[info.TargetID]; ok {
