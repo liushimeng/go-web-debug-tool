@@ -1248,6 +1248,23 @@ func (e *PageEntry) NetworkHealth() (healthy bool, lastPush time.Time) {
 // later nav sees navigator.webdriver === false. Three independent layers
 // (startup flag, blink feature, page-level shim) so that a flag regression
 // alone won't re-expose the fingerprint.
+// isSingletonLockError 判断 Chrome 启动失败是否因 ProcessSingleton 单例锁冲突：
+// 同一 UserDataDir（profile）下已有另一个 Chrome 进程持有 SingletonLock 时，
+// Chrome 为避免 profile 损坏会直接中止启动，stderr 形如
+// "Failed to create .../SingletonLock: File exists" 与
+// "Failed to create a ProcessSingleton for your profile directory"。
+// 该 stderr 会被 chromedp 打包进 CDP 错误信息（对外表现为 2001）。
+// 命中即说明"跨进程共用同一 profile"，应切换独立 profile 重试而非报错。
+func isSingletonLockError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "singletonlock") ||
+		strings.Contains(msg, "processsingleton") ||
+		strings.Contains(msg, "profile directory")
+}
+
 func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Context, context.CancelFunc, context.CancelFunc, error) {
 	var (
 		anchorCtx    context.Context
@@ -1291,6 +1308,21 @@ func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Cont
 			allocCtx2, allocCancel2 := chromedp.NewExecAllocator(parent, execOpts...)
 			return allocCtx2, allocCancel2, nil
 		})
+		if err != nil && opts.UserDataDir != "" && isSingletonLockError(err) {
+			// 多实例共享同一 conf 的 chrome_user_data_dir 时（各实例独立进程），
+			// 另一 GWDT 实例的 Chrome 正持有该 profile 的 SingletonLock，本实例
+			// Chrome 为避免 profile 损坏直接中止启动（CDP 2001，错误文本晦涩）。
+			// 进程内共享注册表只隔离"同一进程"，跨进程必须靠不同 UserDataDir。
+			// 此处回退到"本进程独立 profile"重试一次（幂等：仍失败则返回原始
+			// 错误），落实文件头设计注释"不同实例（不同 UserDataDir）天然隔离"。
+			fallbackDir := fmt.Sprintf("%s-gwdt-pid-%d", opts.UserDataDir, os.Getpid())
+			opts.UserDataDir = fallbackDir
+			execOpts = append(execOpts, chromedp.UserDataDir(fallbackDir))
+			anchorCtx, allocCancel, createdAlloc, err = getOrCreateSharedAlloc(allocKey(opts), func() (context.Context, context.CancelFunc, error) {
+				allocCtx2, allocCancel2 := chromedp.NewExecAllocator(parent, execOpts...)
+				return allocCtx2, allocCancel2, nil
+			})
+		}
 		if err != nil {
 			return nil, nil, nil, err
 		}
