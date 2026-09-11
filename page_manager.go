@@ -1155,6 +1155,13 @@ func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Cont
 		execOpts := append(chromedp.DefaultExecAllocatorOptions[:],
 			chromedp.Flag("headless", opts.Headless),
 			chromedp.WindowSize(opts.Width, opts.Height),
+			// 禁用 Crashpad/Breakpad 崩溃报告：在 macOS 等受限环境下，
+			// Crashpad 尝试访问 ~/Library/Application Support/Google/Chrome/
+			// 时会因权限不足导致 Chrome 启动失败（CDP 2001）。
+			// 这些标志对 Linux 平台无害，故在通用路径中统一添加。
+			chromedp.Flag("disable-crashpad", true),
+			chromedp.Flag("disable-breakpad", true),
+			chromedp.Flag("disable-crash-reporter", true),
 		)
 		if opts.AntiDetect {
 			// Override the chromedp default (--enable-automation=true) and
