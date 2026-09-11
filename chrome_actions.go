@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -111,6 +112,8 @@ func DispatchActionWithCtx(ctx context.Context, e *PageEntry, action string, par
 		return actScreenshot(e, params)
 	case "heartbeat":
 		return actHeartbeat(e, params)
+	case "search_web":
+		return actSearchWeb(e, params)
 	}
 	return nil, fmt.Errorf("%w: unknown action %q", ErrInvalidParam, action)
 }
@@ -1265,6 +1268,149 @@ func actNavigate(e *PageEntry, p map[string]any) (any, error) {
 		return nil, wrapAction(err)
 	}
 	return map[string]any{"url": url}, nil
+}
+
+// actSearchWeb 执行搜索引擎检索，返回结构化结果（标题/URL/摘要）。
+//
+// 2026-09-11 工具使用报告（UseReport/工具使用问题报告_20260911_搜索能力内聚与结果提取质量.md）：
+// 原 gwdt_search.sh 检索方案存在三个问题——(1) bing 对长中文查询返回泛化词条、
+// 且按整页文本截取导致结果漂移；(2) baidu 触发安全验证时无检测、直接返回空结果；
+// (3) 导航/等待/提取链路由调用方脚本维护，脆弱且重复。本 action 将检索链路内聚到
+// 工具内部：构造 URL → 导航(wait_ms) → 结构化提取(#b_results / #content_left)
+// → 验证码检测(安全验证/robot 关键词) → 返回 JSON。
+//
+// params:
+//   engine:      "bing"(默认) | "baidu"
+//   query:       必填，搜索关键词
+//   wait_ms:     导航等待毫秒，默认 10000
+//   max_results: 最多返回条数，默认 8，上限 20
+//
+// 返回:
+//   {engine, query, status:"ok"|"verify"|"no_results", verify_text, results:[{title,url,snippet}]}
+func actSearchWeb(e *PageEntry, p map[string]any) (any, error) {
+	query, err := pStrReq(p, "query")
+	if err != nil {
+		return nil, err
+	}
+	engine := "bing"
+	if v, ok := pStr(p, "engine"); ok && v != "" {
+		engine = strings.ToLower(v)
+	}
+	if engine != "bing" && engine != "baidu" {
+		return nil, fmt.Errorf("%w: params.engine must be bing or baidu", ErrInvalidParam)
+	}
+	waitMS := 10000.0
+	if v, ok := pNum(p, "wait_ms"); ok && v > 0 {
+		waitMS = v
+	}
+	maxResults := 8
+	if v, ok := pNum(p, "max_results"); ok && v > 0 {
+		maxResults = int(v)
+		if maxResults > 20 {
+			maxResults = 20
+		}
+	}
+
+	q := url.QueryEscape(query)
+	var target string
+	if engine == "baidu" {
+		target = "https://www.baidu.com/s?wd=" + q + "&ie=utf-8"
+	} else {
+		target = "https://cn.bing.com/search?q=" + q + "&mkt=zh-CN&setlang=zh-CN"
+	}
+
+	// 1) 导航（wait_ms 控制 CDP 上下文预算）
+	cdpCtx := e.Ctx
+	var cancel context.CancelFunc
+	cdpCtx, cancel = context.WithTimeout(e.Ctx, time.Duration(waitMS)*time.Millisecond)
+	defer cancel()
+	if err := runCDP(cdpCtx, chromedp.Navigate(target)); err != nil {
+		return nil, wrapAction(err)
+	}
+
+	// 2) 等待渲染稳定后再提取
+	time.Sleep(1500 * time.Millisecond)
+
+	// 3) 结构化提取 + 验证码检测（JS 一次性完成，返回 JSON 字符串）
+	extractJS := `(()=>{
+	  const bodyTxt=(document.body&&document.body.innerText)||'';
+	  const isVerify=/安全验证|请完成下方验证|输入验证码|验证失败|unusual traffic|robot/i.test(bodyTxt.slice(0,800));
+	  const out=[];
+	  const host=location.hostname;
+	  if(host.indexOf('bing')>=0){
+	    document.querySelectorAll('#b_results > li.b_algo').forEach(li=>{
+	      const a=li.querySelector('h2 a');
+	      if(!a) return;
+	      const s=li.querySelector('.b_caption p, .b_lineclamp2, p');
+	      out.push({title:(a.innerText||'').trim().slice(0,150),url:a.href,snippet:(s?s.innerText:'').trim().slice(0,240)});
+	    });
+	  } else if(host.indexOf('baidu')>=0){
+	    document.querySelectorAll('#content_left .result, #content_left .c-container').forEach(el=>{
+	      const a=el.querySelector('h3 a');
+	      if(!a) return;
+	      const s=el.querySelector('.c-abstract, .content-right_8Zs40');
+	      out.push({title:(a.innerText||'').trim().slice(0,150),url:a.href,snippet:(s?s.innerText:'').trim().slice(0,240)});
+	    });
+	  } else {
+	    document.querySelectorAll('a').forEach(a=>{
+	      if(out.length>=30) return;
+	      const t=(a.innerText||'').trim();
+	      if(t.length>=10) out.push({title:t.slice(0,150),url:a.href,snippet:''});
+	    });
+	  }
+	  return JSON.stringify({status:isVerify?'verify':'ok',results:out});
+	})()`
+
+	var raw *runtime.RemoteObject
+	var exc *runtime.ExceptionDetails
+	evalErr := runCDP(e.Ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		var inner error
+		raw, exc, inner = runtime.Evaluate(extractJS).WithReturnByValue(true).Do(ctx)
+		return inner
+	}))
+	if evalErr != nil {
+		return nil, wrapAction(evalErr)
+	}
+	if exc != nil {
+		return nil, fmt.Errorf("%w: %s", ErrActionFailed, exc.Exception.Description)
+	}
+	if raw == nil {
+		return nil, fmt.Errorf("%w: empty remote object", ErrActionFailed)
+	}
+	strVal := convertRemoteObject(raw)
+	jsonStr, ok := strVal.(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: unexpected extract result type %T", ErrActionFailed, strVal)
+	}
+
+	var parsed struct {
+		Status  string `json:"status"`
+		Results []struct {
+			Title   string `json:"title"`
+			URL     string `json:"url"`
+			Snippet string `json:"snippet"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(jsonStr), &parsed); err != nil {
+		return nil, fmt.Errorf("%w: parse extract result: %v", ErrActionFailed, err)
+	}
+	if len(parsed.Results) > maxResults {
+		parsed.Results = parsed.Results[:maxResults]
+	}
+	if parsed.Status != "verify" && len(parsed.Results) == 0 {
+		parsed.Status = "no_results"
+	}
+	verifyText := ""
+	if parsed.Status == "verify" {
+		verifyText = "搜索引擎安全验证页（滑块/验证码），建议稍后重试或更换引擎"
+	}
+	return map[string]any{
+		"engine":      engine,
+		"query":       query,
+		"status":      parsed.Status,
+		"verify_text": verifyText,
+		"results":     parsed.Results,
+	}, nil
 }
 
 func actHistory(e *PageEntry, delta int) (any, error) {
