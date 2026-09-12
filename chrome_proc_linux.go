@@ -13,6 +13,13 @@ import (
 	"time"
 )
 
+// detachedProcAttr returns the SysProcAttr used when relaunching the daemon
+// detached from the parent session. On Linux this creates a new session so
+// the child survives the parent's exit.
+func detachedProcAttr() *syscall.SysProcAttr {
+	return &syscall.SysProcAttr{Setsid: true}
+}
+
 // DescendantPIDs returns the set of all descendant PIDs of rootPID reachable
 // via /proc/<pid>/task/<tid>/children. The set includes rootPID itself.
 //

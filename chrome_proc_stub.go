@@ -4,8 +4,14 @@ package main
 
 import (
 	"os"
+	"syscall"
 	"time"
 )
+
+// detachedProcAttr returns the SysProcAttr used when relaunching the daemon
+// detached from the parent session. On non-Linux platforms (e.g. Windows)
+// the field Setsid does not exist, so a nil attr is used.
+func detachedProcAttr() *syscall.SysProcAttr { return nil }
 
 // DescendantPIDs is a no-op on non-Linux platforms. Returns an empty map.
 func DescendantPIDs(rootPID int) map[int]struct{} {
