@@ -26,3 +26,6 @@ web-debug-tool
 GoWebDebugTool.*.log
 GoWebDebugTool.*.pid
 GoWebDebugTool.conf
+
+# 本地编译产物（多个实例共享同一源码）
+debug-tool
