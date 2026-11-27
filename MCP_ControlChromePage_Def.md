@@ -44,7 +44,7 @@ Content-Type: application/json
 | `drag` | `from` (source selector), `to` (target selector), `data` (可选 `{mime: payload}`), `drop_effect` (可选: `"copy"`/`"move"`/`"link"`, 默认 `"move"`) | 触发 HTML5 拖拽事件序列 (dragstart→dragenter→dragover→drop→dragend) |
 | `new_tab` | `url` (string), `wait_until` (可选) | 在当前浏览器内打开新标签，返回 `spawned_page_id` |
 | `close_tab` | — | 主动关闭当前标签页（CDP 层级），调用方应在收到响应后从索引中移除该 page_id |
-| `navigate` | `url` (string), `wait_until` (可选), `wait_ms` (int, 可选) | 在当前页面跳转 URL。`wait_ms > 0` 时给该次跳转套一层独立超时(默认仍走 `page_timeout_seconds`);首次加载长 URL / React 路由超时场景下可显式延长。 |
+| `navigate` | `url` (string), `wait_until` (可选), `wait_ms` (int, 可选) | 在当前页面跳转 URL。`wait_ms > 0` 时给该次跳转套一层独立超时(默认仍走 `page_timeout_seconds`);首次加载长 URL / React 路由超时场景下可显式延长。**容错**：等待 `load` 事件超时后会自动回落到「文档是否已提交」探测——文档已提交(地址已切换且 `documentElement` 存在)时按成功返回 `{"url":..., "load_timeout": true, "ready_state": "..."}`，不再直接报 `2002`；文档没提交才返回 `2002`。 |
 | `back` | — | 后退一步 |
 | `forward` | — | 前进一步 |
 | `reload` | `ignore_cache` (bool, 默认 `false`) | 重载页面 |

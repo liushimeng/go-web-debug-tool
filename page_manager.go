@@ -376,6 +376,11 @@ type PageEntry struct {
 	Title      string
 	State      PageState
 
+	// LoadTimeout 为 true 表示：主文档已提交、页面可用，但页面的 load 事件
+	// 在 page_timeout 内没有等到（通常是某个第三方资源连接挂起）。
+	// 调用方据此判断是否需要额外等待资源再取 DOM。
+	LoadTimeout bool
+
 	mu      sync.Mutex
 	console *ringBuf[ConsoleEvent]
 	network *ringBuf[NetworkEvent]
@@ -721,13 +726,10 @@ func (pm *PageManager) New(params NewPageParams) (string, string, string, error)
 	title := ""
 	finalURL := params.URL
 	if params.URL != "" {
-		runCtx, cancelRun := context.WithTimeout(ctx, opts.PageTimeout)
-		defer cancelRun()
-		err := chromedp.Run(runCtx,
-			chromedp.Navigate(params.URL),
-			chromedp.Title(&title),
-			chromedp.Location(&finalURL),
-		)
+		// 容错导航：load 事件超时但主文档已提交时，按「可用」处理并置
+		// LoadTimeout，避免第三方资源挂起就把已经打开的页面丢掉。
+		loadTimeout, err := pm.navigateResilient(ctx, id, params.URL, opts.PageTimeout, &title, &finalURL)
+		entry.LoadTimeout = loadTimeout
 		if err != nil {
 			// Best-effort: still register, but tag state.
 			entry.State = PageStateDisconnected

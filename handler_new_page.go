@@ -18,6 +18,10 @@ type newPageResp struct {
 	PageID   string `json:"page_id"`
 	Title    string `json:"title"`
 	FinalURL string `json:"final_url"`
+	// LoadTimeout 为 true 表示：主文档已提交、页面可用，但页面的 load 事件
+	// 在 page_timeout 内没等到（通常是某个第三方资源连接挂起）。此时页面
+	// 仍可操作，但 DOM 可能还没完全解析，建议先 WaitReady / 轮询再取内容。
+	LoadTimeout bool `json:"load_timeout,omitempty"`
 }
 
 // NewPageHandler implements POST /NewChromePage.
@@ -54,6 +58,10 @@ func NewPageHandler(s *HTTPServer) http.HandlerFunc {
 			WriteErr(w, CodeInternal, err.Error())
 			return
 		}
-		WriteOK(w, newPageResp{PageID: id, Title: title, FinalURL: final})
+		resp := newPageResp{PageID: id, Title: title, FinalURL: final}
+		if e, gerr := s.pm.Get(id); gerr == nil {
+			resp.LoadTimeout = e.LoadTimeout
+		}
+		WriteOK(w, resp)
 	}
 }

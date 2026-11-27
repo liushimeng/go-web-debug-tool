@@ -136,7 +136,7 @@ cd /path/to/project-b/go-web-debug-tool
 | 1001 | Missing/invalid parameter | 校对参数表，不要重试 |
 | 1002 | Unauthorized | 检查 `auth_token` 与请求头 |
 | 2000 | page_id not found | 先调用 `/ListChromePages` 恢复页面索引 |
-| 2001 | CDP disconnected / browser unreachable（**仅**在 websocket 真的断开 / 连接被拒 / 进程消失时返回） | 等待重连或重新调用 `/NewChromePage` |
+| 2001 | CDP disconnected / browser unreachable（**仅**在 websocket 真的断开 / 连接被拒 / 进程消失时返回）；或导航超时且**文档未提交**（地址仍是 `about:blank` / 根节点缺失） | 等待重连或重新调用 `/NewChromePage` |
 | 2003 | Page crashed | 关闭该 page，重新打开 |
 | 2002 | Action execution failed（含 **per-action 超时** `context.DeadlineExceeded` —— 即 chromedp.SendKeys / Click 在 React 受控组件上的 stable-wait 死循环直到 `page_timeout_seconds` 到期；**页面状态保持 active**，可直接重试或切到 `input_text use_js=true` 绕过） | 检查 selector / 参数，可有限重试 |
 | 3000 | Internal server error | 查看服务日志，必要时上报 |
@@ -201,6 +201,7 @@ cd /path/to/project-b/go-web-debug-tool
 | Chrome 进程崩溃 / CDP socket 关闭 | `2001` | 服务端会自动重试一次重建 allocator；Agent 收到 `2001` 后建议等待 1-3 秒，再调用 `/ListChromePages` 看页面是否仍存活；若不在，则重新 `/NewChromePage`。 |
 | 单页崩溃 (Tab `Aw, Snap!`) | `2003` | 该 `page_id` 已失效；Agent 必须调用 `/CloseChromePage` 清理，再开新页。 |
 | `2000` | `page_id` 已不存在 | 大多由本端缓存过期导致；调用 `/ListChromePages` 同步真实状态。 |
+| 页面能开但 `load` 事件超时 | `2001`（旧行为）/ `load_timeout: true`（新行为） | 典型场景：某个第三方资源（CDN / 字体 / 埋点）连接挂起，主文档其实已渲染。新版工具会回落到「文档是否已提交」探测：文档已提交就返回 `code:0` + `load_timeout:true`，页面继续可用；此时建议先 `WaitReady` / 轮询 `eval_js` 再取 DOM。 |
 
 > 主 Agent **不应**对 `2001/2003` 无限重试；建议 3 次重连失败后将错误上抛给用户。
 

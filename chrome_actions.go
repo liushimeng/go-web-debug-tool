@@ -1264,7 +1264,25 @@ func actNavigate(e *PageEntry, p map[string]any) (any, error) {
 		cdpCtx, cancel = context.WithTimeout(e.Ctx, time.Duration(v)*time.Millisecond)
 		defer cancel()
 	}
+	// 记录导航前的地址：用于判断「导航是否真的提交了」。
+	prevURL := ""
+	_ = runCDP(e.Ctx, chromedp.Location(&prevURL))
 	if err := runCDP(cdpCtx, chromedp.Navigate(url)); err != nil {
+		// load 事件超时 ≠ 页面打不开：主文档可能早已提交（某个第三方资源
+		// 连接挂起）。回落探测一次，文档已提交就按成功返回。
+		if isCtxExpiry(err) {
+			probeCtx, cancelProbe := context.WithTimeout(e.Ctx, navigateProbeTimeout)
+			defer cancelProbe()
+			var title, current string
+			readyState, currentURL, hasRoot, probeErr := probeDocumentState(probeCtx, &title, &current)
+			if probeErr == nil && navCommitted(readyState, hasRoot, currentURL) && currentURL != prevURL {
+				return map[string]any{
+					"url":          url,
+					"load_timeout": true,
+					"ready_state":  readyState,
+				}, nil
+			}
+		}
 		return nil, wrapAction(err)
 	}
 	return map[string]any{"url": url}, nil

@@ -46,11 +46,28 @@ Content-Type: application/json
 }
 ```
 
+若主文档已提交、但页面的 `load` 事件在 `page_timeout_seconds` 内没等到（典型场景：
+某个第三方资源 CDN / 字体 / 埋点连接挂起），响应会额外带 `load_timeout: true`：
+
+```json
+{
+  "code": 0,
+  "message": "ok",
+  "data": {
+    "page_id": "p_8f2a3c91",
+    "title": "Antibot",
+    "final_url": "https://bot.sannysoft.com/",
+    "load_timeout": true
+  }
+}
+```
+
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `page_id` | string | 形如 `p_xxxxxxxx`，Agent 应作为不透明字符串保存。 |
 | `title` | string | 页面 `document.title`，等待条件命中后采集。 |
 | `final_url` | string | 重定向后的最终 URL；可能与请求的 `url` 不同。 |
+| `load_timeout` | bool | 可选，仅在「文档已提交但 load 事件超时」时出现。此时页面**可用**，但 DOM 可能尚未解析完，建议先 `WaitReady` / 轮询再取内容。 |
 
 ## 5. 行为说明
 
@@ -59,6 +76,10 @@ Content-Type: application/json
 3. 将新页面注册到 `page_manager`，同时绑定 Console / Network 环形缓冲 (各 500 条)。
 4. 订阅 `target.Created` 事件：若该页面之后弹出新 Tab，会自动登记并在后续接口的 `spawned_page_id` 字段回传。
 5. 若 CDP 在创建过程中断开，服务端会重试一次重建 allocator；仍失败则返回 `2001`。
+6. **容错导航**：等待 `load` 事件超时后，服务端会回落到「文档是否已提交」的探测
+   （`document.readyState` + `document.documentElement` + 当前地址）。文档确实已经提交
+   （地址不再是 `about:blank` 且根节点存在）时，按**成功**返回并置 `load_timeout: true`，
+   不再丢弃已经打开的页面；文档根本没提交时才按导航失败处理（`2001`）。
 
 ## 6. 错误码示例
 
@@ -67,7 +88,7 @@ Content-Type: application/json
 | 1000 | 请求体不是合法 JSON |
 | 1001 | `url` 缺失或不包含 scheme，或 `wait_until` 取值非法 |
 | 1002 | 启用了 `auth_token` 但请求头缺失/不匹配 |
-| 2001 | Chrome 不可达 / CDP 连接失败 |
+| 2001 | Chrome 不可达 / CDP 连接失败；或导航超时且**文档没有提交**（地址仍是 `about:blank` / 根节点缺失） |
 | 2002 | 已达 `max_pages` 上限，或 `wait_until` 超时 |
 | 3000 | 服务端内部异常 |
 
