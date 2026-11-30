@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -129,7 +130,18 @@ func captureScreenshotRaw(e *PageEntry, p map[string]any) (*ScreenshotCapture, e
 				return innerErr
 			}))
 		} else {
-			err = runCDP(e.Ctx, chromedp.FullScreenshot(&buf, quality))
+			// chromedp.FullScreenshot 仅在 quality==100 时输出 PNG,其余取值一律
+			// 编码为 JPEG。这里显式指定 CDP 格式,避免返回 JPEG 字节却对外声明 PNG
+			// (浏览器在 nosniff 下会拒绝渲染)。
+			err = runCDP(e.Ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+				var innerErr error
+				buf, innerErr = page.CaptureScreenshot().
+					WithCaptureBeyondViewport(true).
+					WithFromSurface(true).
+					WithFormat(page.CaptureScreenshotFormatPng).
+					Do(ctx)
+				return innerErr
+			}))
 		}
 	default:
 		if format == "jpeg" {
@@ -151,8 +163,26 @@ func captureScreenshotRaw(e *PageEntry, p map[string]any) (*ScreenshotCapture, e
 
 	return &ScreenshotCapture{
 		Bytes:    buf,
-		Format:   format,
+		Format:   detectImageFormat(buf, format),
 		FullPage: full,
 		Selector: sel,
 	}, nil
+}
+
+// detectImageFormat inspects the magic bytes of an encoded image and reports
+// the format that is actually present ("png" or "jpeg").
+//
+// The declared format is only a fallback: CDP may answer with a different
+// encoding than requested (for example chromedp.FullScreenshot encodes JPEG
+// unless the quality is exactly 100). Reporting the bytes that really came
+// back keeps the HTTP Content-Type and the base64 payload in agreement, which
+// matters because the browser endpoints send X-Content-Type-Options: nosniff.
+func detectImageFormat(data []byte, fallback string) string {
+	switch {
+	case len(data) >= 8 && bytes.HasPrefix(data, []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}):
+		return "png"
+	case len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF:
+		return "jpeg"
+	}
+	return fallback
 }
