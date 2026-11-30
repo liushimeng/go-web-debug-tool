@@ -155,6 +155,61 @@ async function pageOperation(request) {
         viewport: { width: innerWidth, height: innerHeight, scroll_x: scrollX, scroll_y: scrollY },
         text_preview: (document.body?.innerText || "").slice(0, maxInt(params.max_chars, 1000, 10000)),
       };
+    case "page_geometry": {
+      // Layout facts used by the full-page screenshot stitcher: total content
+      // height, viewport size, scroll offset and device pixel ratio.
+      const root = document.documentElement;
+      const bodyHeight = document.body ? document.body.scrollHeight : 0;
+      const scrollHeight = Math.max(root ? root.scrollHeight : 0, bodyHeight);
+      let pendingImages = 0;
+      const images = document.images ? Array.from(document.images) : [];
+      for (const image of images) {
+        if (image.complete) continue;
+        const rect = image.getBoundingClientRect();
+        // Only images inside the viewport matter: lazy images far below the fold
+        // are expected to stay incomplete until the page is scrolled to them.
+        if (rect.bottom > 0 && rect.top < innerHeight) pendingImages += 1;
+      }
+      return {
+        scroll_height: scrollHeight,
+        viewport_height: innerHeight,
+        viewport_width: innerWidth,
+        scroll_x: scrollX,
+        scroll_y: scrollY,
+        device_pixel_ratio: devicePixelRatio,
+        pending_images: pendingImages,
+      };
+    }
+    case "scroll_page": {
+      // Absolute scroll used by the full-page screenshot stitcher. The instant
+      // scrollTo is primary; the scrolling element assignment is only a
+      // fallback for pages that neutralise scrollTo.
+      const requested = Math.max(0, Number(params.y) || 0);
+      try {
+        window.scrollTo({ left: 0, top: requested, behavior: "instant" });
+      } catch {
+        // A page may forbid programmatic scrolling; the caller detects the
+        // unchanged scroll offset and degrades to a single visible capture.
+      }
+      if (Math.abs(scrollY - requested) > 1) {
+        const scroller = document.scrollingElement || document.documentElement;
+        try {
+          if (scroller) scroller.scrollTop = requested;
+        } catch {
+          // Ignored on purpose: the caller degrades to a single capture.
+        }
+      }
+      const root = document.documentElement;
+      const bodyHeight = document.body ? document.body.scrollHeight : 0;
+      return {
+        requested_y: requested,
+        scroll_x: scrollX,
+        scroll_y: scrollY,
+        scroll_height: Math.max(root ? root.scrollHeight : 0, bodyHeight),
+        viewport_height: innerHeight,
+        device_pixel_ratio: devicePixelRatio,
+      };
+    }
     case "url":
       return { url: location.href };
     case "title":

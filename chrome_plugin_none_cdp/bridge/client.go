@@ -37,7 +37,9 @@ func (c *Client) Call(ctx context.Context, path string, payload any) (Envelope, 
 		return Envelope{}, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	// A full-page screenshot answers with one stitched PNG in base64, so the
+	// response body can be much larger than a normal command result.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxExtensionMessageBytes))
 	if err != nil {
 		return Envelope{}, err
 	}
@@ -59,5 +61,21 @@ func ToolTimeout(tool string, args map[string]any) time.Duration {
 			timeout = time.Duration(value)*time.Millisecond + 20*time.Second
 		}
 	}
+	if tool == "plugin_look_page" && args["info"] == "screenshot" && fullPageRequested(args) {
+		// The bridge scrolls the tab and captures every segment before it
+		// answers, which takes longer than a single visible-window capture.
+		timeout = 200 * time.Second
+	}
 	return timeout
+}
+
+// fullPageRequested reports whether a look request asks for a full-page
+// screenshot.
+func fullPageRequested(args map[string]any) bool {
+	params, ok := args["params"].(map[string]any)
+	if !ok {
+		return false
+	}
+	full, ok := params["full_page"].(bool)
+	return ok && full
 }

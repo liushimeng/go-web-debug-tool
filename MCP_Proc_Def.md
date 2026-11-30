@@ -110,12 +110,15 @@ cd /path/to/project-b/go-web-debug-tool
 
 - 监听地址：`http://<listen_host>:<listen_port>`。默认 `http://localhost:28999`，多实例场景下端口会被自动递增分配（见 §2.1）。
   > **Agent 注意**：端口不固定，请从 `GoWebDebugTool.conf` 的 `listen_port` 字段读取实际端口，或从启动日志中获取。
-- 所有接口均为 `POST`，`Content-Type: application/json`。
+- 所有接口均为 `POST`，`Content-Type: application/json`（人类向的 `GET /Screenshot`、`GET /Screenshots` 除外，见 §5.1）。
 - 若配置文件中 `auth_token` 非空，则每个请求必须在 HTTP 头中携带其中之一：
   - `Authorization: Bearer <token>`
   - `X-Auth-Token: <token>`
   否则返回错误码 `1002 Unauthorized`。
-- CORS 行为遵循配置 `allow_origins`，默认为 `["*"]`。
+  - 例外：`GET /Screenshot` 与 `GET /Screenshots` 额外接受 `?token=<token>` 查询参数和
+    `SameSite=Strict` 会话 Cookie，因为浏览器无法给链接 / `<img>` 附加请求头。
+- CORS 行为遵循配置 `allow_origins`，默认为 `["*"]`。`GET /Screenshot` 与 `GET /Screenshots`
+  **不返回 CORS 头**，第三方网页无法跨源取图。
 
 ---
 
@@ -134,6 +137,9 @@ cd /path/to/project-b/go-web-debug-tool
 - `code`：整数，`0` 表示成功，非零见下方错误码表。
 - `message`：人类可读的描述，调试用。
 - `data`：接口语义数据，错误时通常为 `null` 或附带诊断信息。
+
+> 例外：`GET /Screenshot` 成功时直接返回图片字节（`Content-Type: image/png` 或 `image/jpeg`），
+> 只有失败时才回到本节的 JSON 信封。见 [`docs/SCREENSHOT_WEB.md`](./docs/SCREENSHOT_WEB.md)。
 
 ### 错误码表 (与 spec 完全一致)
 
@@ -163,6 +169,24 @@ cd /path/to/project-b/go-web-debug-tool
 | 批量 eval | `POST /BatchEval` | 串行批量执行多条 `eval_js`，N 次 HTTP 往返折叠成一次 | [`MCP_BatchEval_Def.md`](./MCP_BatchEval_Def.md) |
 
 > 所有 `page_id` 形如 `p_xxxxxxxx`，8 位以上随机后缀，由服务端生成，Agent 必须把它视为不透明字符串。
+
+### 5.1 人类向的浏览器直开接口（GET）
+
+除上表 6 个 Agent 接口外，服务另有两个 **GET** 接口，供人用浏览器直接看图：
+
+| 接口 | URL | 用途 | 详细文档 |
+|------|-----|------|----------|
+| 截图直开 | `GET /Screenshot?page_id=<id>&full_page=1&format=png&quality=80&token=<auth_token>` | 返回**原始图片字节**（`image/png` / `image/jpeg`），浏览器可直接渲染 | [`docs/SCREENSHOT_WEB.md`](./docs/SCREENSHOT_WEB.md) |
+| 截图画廊 | `GET /Screenshots?token=<auth_token>` | 返回自包含 HTML，列出全部受管页面并内嵌实时缩略图 | [`docs/SCREENSHOT_WEB.md`](./docs/SCREENSHOT_WEB.md) |
+
+要点：
+
+- 两个接口复用 `POST /LookChromePageInfo info=screenshot` 的同一份捕获逻辑，行为一致。
+- 认证除请求头外，还接受 `?token=` 查询参数与 `SameSite=Strict` 会话 Cookie（浏览器无法给
+  链接 / `<img>` 加请求头）；**页面标记中永远不出现 token**。
+- 这两个接口**不走 CORS 中间件**，并带 `X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、
+  `Cache-Control: no-store`，避免被第三方站点跨源取图或被嵌套进恶意页面。
+- 失败时返回标准 JSON 信封（`1001` / `1002` / `2000` / `2001` / `2002`），错误码语义与 §4 表格一致。
 
 ---
 

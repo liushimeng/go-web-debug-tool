@@ -41,7 +41,7 @@ func TestManifestMatchesNonCDPAndManagedTabContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(worker)
-	for _, required := range []string{"managedTabs.has", "GoWebDebugTool", "chrome.storage.local", `params.world || "MAIN"`} {
+	for _, required := range []string{"managedTabs.has", "GoWebDebugTool", "chrome.storage.local", `params.world || "MAIN"`, "captureVisibleTab", "page_geometry", "scroll_page"} {
 		if !strings.Contains(text, required) {
 			t.Errorf("service worker missing contract marker %q", required)
 		}

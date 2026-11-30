@@ -52,6 +52,11 @@ func NewHTTPServer(cfg *Config, logger *Logger, pm *PageManager) *HTTPServer {
 	mux.Handle("/CloseChromePage", s.wrap(ClosePageHandler(s)))
 	mux.Handle("/ListChromePages", s.wrap(ListPagesHandler(s)))
 	mux.Handle("/BatchEval", s.wrap(BatchEvalHandler(s)))
+	// Browser facing screenshot endpoints. They are deliberately kept out of
+	// the CORS aware wrapper: a plain <img> or a browser address bar must not
+	// be able to pull screenshots cross origin.
+	mux.Handle("/Screenshot", s.wrapWeb(ScreenshotWebHandler(s)))
+	mux.Handle("/Screenshots", s.wrapWeb(ScreenshotsGalleryHandler(s)))
 
 	addr := net.JoinHostPort(cfg.ListenHost, fmt.Sprintf("%d", cfg.ListenPort))
 	s.srv = &http.Server{
@@ -80,6 +85,36 @@ func (s *HTTPServer) Shutdown(ctx context.Context) error {
 // wrap composes CORS → auth → request-log → recover around a handler.
 func (s *HTTPServer) wrap(h http.HandlerFunc) http.Handler {
 	return s.corsMiddleware(s.authMiddleware(s.logMiddleware(recoverMiddleware(h))))
+}
+
+// wrapWeb composes web-auth → request-log → recover around a handler.
+//
+// The browser facing GET endpoints skip the CORS middleware on purpose: they
+// return image bytes and an HTML gallery that must only be reachable from the
+// loopback origin, never from a third party page.
+func (s *HTTPServer) wrapWeb(h http.HandlerFunc) http.Handler {
+	return s.webAuthMiddleware(s.logMiddleware(recoverMiddleware(h)))
+}
+
+// webAuthMiddleware authenticates the browser facing endpoints.
+//
+// The regular header based tokens keep working; a query parameter and a
+// SameSite=Strict session cookie are accepted as well because a browser
+// cannot attach an Authorization header to a plain link or to an <img>
+// request.
+func (s *HTTPServer) webAuthMiddleware(next http.Handler) http.Handler {
+	token := s.cfg.AuthToken
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if token == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if webRequestToken(r) != token {
+			WriteErr(w, CodeUnauthorized, "unauthorized")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // recoverMiddleware catches panics and writes a 500 envelope.

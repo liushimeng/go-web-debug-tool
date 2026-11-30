@@ -90,6 +90,13 @@ RESTful 接口,完成页面浏览、调试与自动化采集。
 若配置了 `auth_token`,所有请求需要带 `Authorization: Bearer <token>`
 或 `X-Auth-Token: <token>`。
 
+另外提供两个**人类向**的 GET 接口,便于用浏览器直接看图:
+
+| 接口 | 用途 | 文档 |
+|------|------|------|
+| `GET /Screenshot?page_id=<id>&full_page=1&format=png&token=<token>` | 返回原始图片字节,浏览器直接渲染 | [`docs/SCREENSHOT_WEB.md`](./docs/SCREENSHOT_WEB.md) |
+| `GET /Screenshots?token=<token>` | 截图画廊:列出全部受管页面并内嵌实时缩略图 | [`docs/SCREENSHOT_WEB.md`](./docs/SCREENSHOT_WEB.md) |
+
 ---
 
 ## ⚙️ 技术栈
@@ -205,6 +212,7 @@ Chrome 子进程组完全隔离(详见 [`docs/MULTI_INSTANCE.md`](./docs/MULTI_I
 | [`CLAUDE.md`](./CLAUDE.md) | 开发者 SOP:目录结构、命名规则、修改 API 的强制流程 |
 | [`AGENTS.md`](./AGENTS.md) | SubAgent 拆分策略(Orchestrator 必读) |
 | [`docs/INDEX.md`](./docs/INDEX.md) | 知识库总目录(架构 / 生命周期 / 反检测 / 重连 / 多实例) |
+| [`docs/SCREENSHOT_WEB.md`](./docs/SCREENSHOT_WEB.md) | 浏览器直开截图与截图画廊(`GET /Screenshot`、`GET /Screenshots`) |
 | [`chrome_plugin_none_cdp/README.md`](./chrome_plugin_none_cdp/README.md) | **非 CDP 插件模式**：日常 Chrome、受管 Tab、独立 MCP、人工等待 |
 
 ---
@@ -236,12 +244,14 @@ CDP 真实端到端请自行准备一台带 Chrome 的环境,然后通过 `/NewC
 ├── handler_look_page.go          POST /LookChromePageInfo 分派器
 ├── handler_close_page.go         POST /CloseChromePage
 ├── handler_list_pages.go         POST /ListChromePages
+├── handler_screenshot_web.go     GET /Screenshot 与 GET /Screenshots(浏览器直开截图 / 画廊)
 ├── chrome_actions.go             所有 action 的具体实现 (click/input/eval_js/...)
 ├── chrome_inspect.go             所有 info 的具体实现 (console/network/dom/...)
+├── chrome_inspect_screenshot.go  截图捕获实现(POST base64 与原始字节共用)
 ├── chrome_plugin_none_cdp/       非 CDP MV3 插件、独立 Go 桥接与 stdio MCP
 ├── reconnect.go                  CDP 断线重连、target.Created 订阅
 ├── errors.go                     错误码常量与构造函数
-├── docs/                         知识库:架构 / 生命周期 / Action / Inspect / 反检测 / 重连 / 多实例
+├── docs/                         知识库:架构 / 生命周期 / Action / Inspect / 反检测 / 重连 / 多实例 / 截图直开
 └── rebuild_restart_app.sh        一键重建并重启脚本
 ```
 

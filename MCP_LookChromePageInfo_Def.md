@@ -37,7 +37,7 @@ Content-Type: application/json
 | `cookies` | `name` (string, 可选), `domain` (string, 可选) | Cookie 数组 (含 same_site) |
 | `performance` | `action` (string, 必填: `"start"`/`"stop"`/`"snapshot"`), `categories` (string[], 可选) | 见下 4.1 |
 | `lighthouse` | `categories` (string[], 默认全部), `form_factor` (`"mobile"`/`"desktop"`, 默认 `"desktop"`) | 见下 4.2 |
-| `screenshot` | `full_page` (bool, 默认 `true`), `selector` (string, 可选, 节点截图), `format` (`"png"`/`"jpeg"`, 默认 `"png"`), `quality` (int 1-100, 仅 jpeg), `save_path` (string, **绝对路径**, 可选) | `{ image_base64, format, byte_size, full_page, selector, saved_path }`。**`save_path` 非空时直接落盘**(自动创建父目录),响应里 `image_base64` 为空串、`saved_path` 为绝对路径;Agent 在反复抓大尺寸截图时用落盘模式可避免数 MB 的 base64 字符串在 HTTP 响应中来回传递。 |
+| `screenshot` | `full_page` (bool, 默认 `true`), `selector` (string, 可选, 节点截图), `format` (`"png"`/`"jpeg"`, 默认 `"png"`), `quality` (int 1-100, 仅 jpeg), `save_path` (string, **绝对路径**, 可选) | `{ image_base64, format, byte_size, full_page, selector, saved_path }`。**`save_path` 非空时直接落盘**(自动创建父目录),响应里 `image_base64` 为空串、`saved_path` 为绝对路径;Agent 在反复抓大尺寸截图时用落盘模式可避免数 MB 的 base64 字符串在 HTTP 响应中来回传递。人工排错时可用 `GET /Screenshot` / `GET /Screenshots` 直接在浏览器看图,见 [`docs/SCREENSHOT_WEB.md`](./docs/SCREENSHOT_WEB.md)。 |
 | `metrics` | — | 浏览器即时指标 (`navigation`, `paint`) |
 | `page_meta` | — | `{ page_id, url, title, ready_state, viewport, user_agent, languages, created_at, ws_state }`（`ws_state` 见 4.3） |
 | `viewport` | — | `{ width, height, devicePixelRatio, scrollX, scrollY, scrollWidth, scrollHeight }` |
@@ -242,6 +242,10 @@ Content-Type: application/json
 ```
 
 ### 8.5 截图 (full page)
+
+> **人工直开截图**：需要用浏览器直接看图时，用 `GET /Screenshot?page_id=<id>&full_page=1&format=png&token=<auth_token>`
+> 返回原始图片字节；`GET /Screenshots?token=<auth_token>` 是列出全部受管页面的截图画廊。
+> 两个接口与本节的 `info=screenshot` **共用同一份捕获逻辑**。详见 [`docs/SCREENSHOT_WEB.md`](./docs/SCREENSHOT_WEB.md)。
 
 请求：
 

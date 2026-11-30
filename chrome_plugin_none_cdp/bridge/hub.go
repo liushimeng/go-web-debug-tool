@@ -13,6 +13,11 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// maxExtensionMessageBytes is the websocket read limit for one extension
+// message. A full-page screenshot answers with one base64 PNG per viewport
+// slice, so the limit is far above the size of a normal command result.
+const maxExtensionMessageBytes = 64 << 20
+
 // Hub owns the single controlling extension and all in-flight command waiters.
 type Hub struct {
 	mu               sync.RWMutex
@@ -38,7 +43,7 @@ type extensionHello struct {
 
 // Run performs post-upgrade authentication and owns the websocket read loop.
 func (h *Hub) Run(conn *websocket.Conn, expectedToken string) error {
-	conn.SetReadLimit(8 << 20)
+	conn.SetReadLimit(maxExtensionMessageBytes)
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	var hello extensionHello
 	if err := conn.ReadJSON(&hello); err != nil {

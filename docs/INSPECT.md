@@ -143,6 +143,20 @@ func DispatchInspect(e *PageEntry, info string, params map[string]any) (any, err
 
 返回 `{format, image_base64, byte_size, full_page, selector}`。
 
+实现位于 `chrome_inspect_screenshot.go`：`inspectScreenshot` (POST 语义，返回 base64)
+与 `captureScreenshotRaw` (返回原始字节) 共用同一份 CDP 捕获逻辑。
+
+### 5.2 浏览器直开截图与截图画廊（人类向 GET 接口）
+
+| 接口 | 说明 |
+|------|------|
+| `GET /Screenshot?page_id=<id>&full_page=1&format=png&quality=80&token=<auth_token>` | 返回**原始图片字节**（`image/png` / `image/jpeg`），浏览器地址栏或 `<img>` 直接渲染；失败时回落到标准 JSON 信封 |
+| `GET /Screenshots?token=<auth_token>` | 自包含 HTML 画廊：列出全部受管页面并内嵌实时缩略图 |
+
+两个接口复用 `captureScreenshotRaw`，行为与本节的 `info=screenshot` 一致；
+认证额外接受 `?token=` 与 `SameSite=Strict` 会话 Cookie，且页面标记中不会出现 token。
+完整说明见 [`SCREENSHOT_WEB.md`](./SCREENSHOT_WEB.md)。
+
 ---
 
 ## 6. 性能类

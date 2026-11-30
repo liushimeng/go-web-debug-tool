@@ -77,8 +77,10 @@ OpenCode / pi / OpenClaw / MCP 等) 完成页面浏览、调试与自动化采�
 ├── handler_look_page.go          POST /LookChromePageInfo 分派器
 ├── handler_close_page.go         POST /CloseChromePage
 ├── handler_list_pages.go         POST /ListChromePages
+├── handler_screenshot_web.go     GET /Screenshot 与 GET /Screenshots（浏览器直开截图 / 截图画廊）
 ├── chrome_actions.go             所有 action 的具体实现 (click/input/eval_js/...)
 ├── chrome_inspect.go             所有 info 的具体实现 (console/network/dom/...)
+├── chrome_inspect_screenshot.go  截图捕获实现（POST base64 与原始字节共用同一逻辑）
 ├── chrome_plugin_none_cdp/       非 CDP MV3 插件、独立桥接与 MCP（详见目录内 README）
 ├── reconnect.go                  CDP 断线重连、target.Created 订阅
 ├── errors.go                     错误码常量与构造函数

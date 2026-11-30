@@ -27,6 +27,7 @@
 | `handler_close_page.go` | 35 | `POST /CloseChromePage` 处理器 | `ClosePageHandler()` |
 | `handler_list_pages.go` | 33 | `POST /ListChromePages` 处理器，列表前自动 SyncWithBrowser | `ListPagesHandler()` |
 | `handler_batch_eval.go` | 165 | `POST /BatchEval` 批量 eval_js 处理器：串行执行、单条失败不影响后续、fail_fast 支持 | `BatchEvalHandler()`, `batchEvalReq`, `batchEvalItem`, `batchEvalItemResult`, `batchEvalResp` |
+| `handler_screenshot_web.go` | 260 | **人类向** GET 接口：`GET /Screenshot`（返回原始图片字节）与 `GET /Screenshots`（截图画廊）；Cookie/查询参数认证、安全响应头、HTML 转义 | `ScreenshotWebHandler()`, `ScreenshotsGalleryHandler()`, `webRequestToken()`, `writeImageBytes()`, `parseQueryBool()`, `screenshotPageURL()` |
 
 ---
 
@@ -88,7 +89,8 @@
 
 | 文件 | 行数 | 职责 | 关键符号 |
 |------|------|------|----------|
-| `chrome_inspect.go` | 988 | 所有 `info` 的具体实现：DOM 查询、事件缓冲、存储、截图、性能、探活 | `DispatchInspect()`, `inspectConsole()`, `inspectNetwork()`, `inspectElements()`, `inspectDOM()`, `inspectStorage()`, `inspectCookies()`, `inspectScreenshot()`, `inspectPerformance()`, `inspectMetrics()`, `inspectPageMeta()`, `inspectFrameTree()`, `inspectViewport()`, `inspectURL()`, `inspectTitle()`, `inspectPing()` |
+| `chrome_inspect.go` | 893 | 所有 `info` 的具体实现：DOM 查询、事件缓冲、存储、性能、探活 | `DispatchInspect()`, `inspectConsole()`, `inspectNetwork()`, `inspectElements()`, `inspectDOM()`, `inspectStorage()`, `inspectCookies()`, `inspectPerformance()`, `inspectMetrics()`, `inspectPageMeta()`, `inspectFrameTree()`, `inspectViewport()`, `inspectURL()`, `inspectTitle()`, `inspectPing()` |
+| `chrome_inspect_screenshot.go` | 158 | 截图实现：POST 语义（base64）与原始字节捕获共用同一逻辑 | `ScreenshotCapture`, `inspectScreenshot()`, `captureScreenshotRaw()` |
 
 ### Info 完整列表 (15 个)
 
@@ -141,6 +143,7 @@
 | `config_test.go` | 171 | 配置加载/默认值/校验/JSON 语法错误定位 |
 | `reconnect_test.go` | 146 | runCDP 重试语义、ctx 超时 vs transport 断开分类 |
 | `http_envelope_test.go` | 71 | WriteOK/WriteErr 信封编码 |
+| `handler_screenshot_web_test.go` | 190 | 截图画廊 HTML 转义 / 不泄露 token、会话 Cookie、GET 认证与错误码、query 参数校验 |
 
 ---
 
@@ -160,7 +163,8 @@ main.go
         ├── handler_look_page.go    → chrome_inspect.go (DispatchInspect)
         ├── handler_close_page.go   → page_manager.Close()
         ├── handler_list_pages.go   → page_manager.List()
-        └── handler_batch_eval.go   → chrome_actions.go (actEvalJS)
+        ├── handler_batch_eval.go   → chrome_actions.go (actEvalJS)
+        └── handler_screenshot_web.go → chrome_inspect_screenshot.go (captureScreenshotRaw)
 ```
 
 ---
@@ -170,6 +174,7 @@ main.go
 | 文件 | 说明 |
 |------|------|
 | [`MULTI_INSTANCE.md`](./MULTI_INSTANCE.md) | 多实例运行指南：端口自动分配、PID 隔离、Agent 接入多实例 |
+| [`SCREENSHOT_WEB.md`](./SCREENSHOT_WEB.md) | 浏览器直开截图与截图画廊：`GET /Screenshot`、`GET /Screenshots`、Cookie 认证模型 |
 | [`rebuild_restart_app.sh`](../rebuild_restart_app.sh) | 一键重建并重启脚本，支持多实例端口自动分配 |
 
 ---

@@ -17,6 +17,10 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// fullPageLookTimeoutMS is the command timeout used for a full-page
+// screenshot: every viewport slice is captured separately.
+const fullPageLookTimeoutMS = 180000
+
 // Server exposes the local REST API and the extension-only websocket endpoint.
 type Server struct {
 	cfg    *Config
@@ -155,7 +159,22 @@ func (s *Server) handleLook(w http.ResponseWriter, r *http.Request) {
 		params = make(map[string]any)
 	}
 	params["info"] = req.Info
-	s.call(w, r, "look", req.PageID, params)
+	result, ok := s.callResult(w, r, "look", req.PageID, params)
+	if !ok {
+		return
+	}
+	data := result.Data
+	if req.Info == "screenshot" {
+		// A full-page capture arrives as scroll-and-stitch segments; the
+		// bridge composes them into a single PNG before answering.
+		stitched, err := StitchScreenshot(data)
+		if err != nil {
+			writeErr(w, CodeCaptureFailed, err.Error())
+			return
+		}
+		data = stitched
+	}
+	writeOK(w, data)
 }
 
 func (s *Server) handleClose(w http.ResponseWriter, r *http.Request) {
@@ -236,10 +255,20 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) call(w http.ResponseWriter, r *http.Request, action, pageID string, params map[string]any) {
+	result, ok := s.callResult(w, r, action, pageID, params)
+	if !ok {
+		return
+	}
+	writeOK(w, result.Data)
+}
+
+// callResult runs one extension command. It writes the error envelope itself
+// when the command fails, in which case ok is false and the result is empty.
+func (s *Server) callResult(w http.ResponseWriter, r *http.Request, action, pageID string, params map[string]any) (CommandResult, bool) {
 	normalized, err := normalizeParams(params)
 	if err != nil {
 		writeErr(w, CodeInvalidParam, "params must be JSON serializable")
-		return
+		return CommandResult{}, false
 	}
 	timeout := s.commandTimeout(action, normalized)
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
@@ -255,9 +284,9 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request, action, pageID str
 			message = "extension command failed"
 		}
 		writeErr(w, code, message)
-		return
+		return CommandResult{}, false
 	}
-	writeOK(w, result.Data)
+	return result, true
 }
 
 func (s *Server) commandTimeout(action string, params map[string]any) time.Duration {
@@ -273,6 +302,13 @@ func (s *Server) commandTimeout(action string, params map[string]any) time.Durat
 	}
 	if ms > s.cfg.MaxHumanWaitMS {
 		ms = s.cfg.MaxHumanWaitMS
+	}
+	if action == "look" {
+		// A full-page screenshot scrolls the tab and captures every segment,
+		// which takes far longer than a single visible-window capture.
+		if full, ok := params["full_page"].(bool); ok && full && ms < fullPageLookTimeoutMS {
+			ms = fullPageLookTimeoutMS
+		}
 	}
 	if action == "wait_human" || action == "wait_for" || action == "wait" || action == "new" || action == "navigate" {
 		ms += 10000

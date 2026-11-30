@@ -11,7 +11,7 @@
 - 只用于用户有权访问的页面。登录、短信、验证码和人工核验必须由人完成，不提供绕过。
 - 降低 CDP 特征不等于“不可检测”；站点仍可根据行为、频率、账号、IP 和页面副作用进行识别。
 
-深度 Console、Network 响应体、Performance Trace、可信输入和全页截图仍属于根工程的 CDP 调试模式，本插件不宣称替代 DevTools。
+深度 Console、Network 响应体、Performance Trace、可信输入仍属于根工程的 CDP 调试模式，本插件不宣称替代 DevTools。全页截图通过「滚动 + 分段拼接」实现（见 §4.4），效果等价但不等同于 CDP 的 `captureBeyondViewport`。
 
 ## 1. 组成
 
@@ -74,7 +74,7 @@ curl -X POST http://127.0.0.1:29100/v1/status \
   "data": {
     "extension_connected": true,
     "extension_id": "dmjbeokdnjmfaijgcalbplhceclaepgd",
-    "extension_version": "0.3.0",
+    "extension_version": "0.4.0",
     "mode": "chrome_extension_none_cdp"
   }
 }
@@ -133,6 +133,7 @@ curl -X POST http://127.0.0.1:29100/v1/status \
 - `text`、`dom`、`elements`、`attributes`。
 - `local_storage`、`session_storage`：可能包含敏感信息，只按需读取。
 - `screenshot`：当前可见窗口 PNG；目标 Tab 必须 active，或传 `params.activate=true` 显式切换焦点。
+  - `params.full_page=true` 时改为**全页截图**（滚动 + 分段拼接），参数见 §4.4。
 
 `elements` 的 `count`/`returned_count` 是实际返回条数；`truncated=true` 表示被 `max_items` 截断。`index` 越界会报错，不会静默点击最后一个元素。
 
@@ -153,6 +154,84 @@ curl -X POST http://127.0.0.1:29100/v1/status \
 ```
 
 `value_json` 是 JSON 字符串；`undefined`、Promise、BigInt、函数和循环引用有显式标记，最大保留 1 MiB。`await_promise` 默认 `false`；`script` 按 async IIFE 执行并等待。桥接超时不会谎称已终止页面中的死循环，也不会自动重放可能非幂等的 JS。
+
+### 4.4 全页截图（`info=screenshot` + `full_page`）
+
+MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 `captureVisibleTab` → Go 桥接拼接」实现全页截图。
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `full_page` | bool | `false` | 置 `true` 走全页流程；默认仍是可见窗口截图。 |
+| `max_height` | int | `20000` | 整页高度上限（CSS px），硬上限 `200000`。 |
+| `scroll_step` | int | 视口高度 | 每次滚动的步长（CSS px）。小于视口高度会产生重叠，重叠部分按上报的滚动偏移裁掉。 |
+| `activate` | bool | `false` | 为 `true` 时先激活 Tab 并聚焦窗口。 |
+
+请求：
+
+```json
+{
+  "page_id": "ext_693290908",
+  "info": "screenshot",
+  "params": { "full_page": true, "max_height": 12000 }
+}
+```
+
+响应 `data`：
+
+```json
+{
+  "mime_type": "image/png",
+  "encoding": "base64",
+  "data": "iVBORw0KGgo...",
+  "url": "https://www.liepin.com/zhaopin/",
+  "full_page": true,
+  "page_height": 8420,
+  "content_height": 8420,
+  "viewport_height": 900,
+  "viewport_width": 1440,
+  "device_pixel_ratio": 2,
+  "segment_count": 10,
+  "segment_bytes": 7340032,
+  "truncated": false,
+  "truncated_reason": "",
+  "segments": [
+    { "index": 0, "scroll_y": 0, "viewport_height": 900, "width": 2880, "height": 1800, "offset_y": 0 }
+  ]
+}
+```
+
+- `data` 是**拼接后的整页 PNG** 的 base64（由 Go 桥接用标准库 `image/png` 合成，无新增依赖）。
+- `segments` 是各分段的**几何信息**（不含 base64），便于调用方校验拼接是否正确。
+- `page_height` 是最终图片对应的 CSS 高度；`content_height` 是页面真实内容高度。
+- `truncated=true` 表示没有拍全，`truncated_reason` 取值：`max_height`（被 `max_height` 截断）、`byte_budget`（分段 base64 总量达到 48 MiB 上限）、`scroll_blocked`（页面无法滚动）。
+- `device_pixel_ratio` / `viewport_*` 用于核对缩放。
+
+限制与降级：
+
+- 页面**无法滚动**（`overflow:hidden` 或滚动被拦截）时，退化为单张可见窗口截图，`page_height` 等于视口高度，`truncated_reason="scroll_blocked"`。
+- 页面已经在视口内（一屏放下）时，同样只返回一张分段。
+- 每段截图前会等待滚动稳定并等待视口内图片加载完成（懒加载内容），页面高度停止增长即结束拼接。
+- 拼接画布超过 **4000 万像素**（`MaxStitchedPixels`）时返回错误码 `2103`，请调小 `max_height`。
+- `sticky` / `fixed` 定位的页头页脚会在每一段中重复出现，这是滚动拼接方案的固有限制；需要严格整页请用根工程的 CDP 模式。
+- 全页截图期间 Tab 必须是可见窗口的当前标签页，且请勿在采集过程中切换标签页。
+
+### 4.5 错误码
+
+统一信封 `{code,message,data}`，`code=0` 为成功。
+
+| Code | 含义 |
+| --- | --- |
+| 0 | Success |
+| 1000 | Invalid JSON body |
+| 1001 | Missing/invalid parameter |
+| 1002 | Unauthorized（Token 缺失或不匹配、Host/Origin 不合法） |
+| 2000 | page_id 不存在，或该 Tab 未被受管 |
+| 2002 | Action execution failed（动作执行失败） |
+| 2100 | Chrome extension disconnected |
+| 2101 | Command timeout |
+| 2102 | Human wait timeout |
+| 2103 | **Capture failed**：可见窗口截图失败，或全页拼接画布超过像素上限 |
+| 3000 | Internal server error |
 
 ## 5. 人工等待
 
@@ -202,7 +281,7 @@ MCP 工具调用并发执行，长人工等待不阻塞 `ping` 或 `notification
 - `<all_urls>` 仅用于页面注入和可见窗口截图；代码仍强制受管 HTTP/HTTPS Tab，不支持 `chrome://`、Chrome Web Store、受保护页面和跨源 iframe，首版只操作顶层 frame。
 - DOM 合成事件不是 CDP 可信输入；系统文件选择器等控件需要人工操作。
 - Service Worker 使用应用层 WebSocket 心跳和指数退避重连；断连后不会自动重放点击或 eval。
-- Console、Network 响应体、Performance Trace、Lighthouse、可信输入和全页截图请使用 CDP 模式。
+- Console、Network 响应体、Performance Trace、Lighthouse 和可信输入请使用 CDP 模式。
 
 ## 8. 测试
 

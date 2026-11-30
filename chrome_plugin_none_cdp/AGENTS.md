@@ -38,13 +38,14 @@ MCP Client ──stdio JSON-RPC┤
 | 文件 | 职责 |
 |------|------|
 | `manifest.json` | MV3 清单。权限 `tabs/scripting/storage/tabGroups`；**无 `debugger`、无常驻 content scripts、无 web_accessible_resources** |
-| `service_worker.js` | WebSocket、受管标签集合、红色标签组、按需注入、导航与取消 |
-| `page_operation.js` | 自包含 DOM 操作函数（`chrome.scripting.executeScript` 序列化注入） |
+| `service_worker.js` | WebSocket、受管标签集合、红色标签组、按需注入、导航与取消、全页截图的滚动分段采集 |
+| `page_operation.js` | 自包含 DOM 操作函数（`chrome.scripting.executeScript` 序列化注入）；全页截图用 `page_geometry` / `scroll_page` |
 | `options.html` / `options.js` | 桥接地址设置与连接状态 |
 | `bridge/config.go` | 配置、256 bit 随机 Token、loopback / Origin / Host 校验 |
 | `bridge/types.go` | 统一信封、错误码、扩展版本常量 |
 | `bridge/hub.go` | 单扩展连接、请求 ID 路由、超时、取消、心跳 |
-| `bridge/server.go` | REST 路由、POST 配对、WebSocket 升级 |
+| `bridge/server.go` | REST 路由、POST 配对、WebSocket 升级；`look` 返回全页分段时调用 `StitchScreenshot` 合成 |
+| `bridge/screenshot.go` | 全页截图分段拼接（标准库 `image/png`，无新增依赖）与像素上限 |
 | `bridge/client.go` | MCP 到桥接的 HTTP 客户端 |
 | `bridge/mcp.go` | 并发 stdio MCP（initialize / tools / call / cancel） |
 | `cmd/gowebplugin/main.go` | 默认桥接服务；`-mcp` 为独立 MCP 进程 |
@@ -76,6 +77,8 @@ go test -race ./chrome_plugin_none_cdp/...      # 单元测试，不依赖真实
 
 REST：`/v1/status`、`/v1/pages/list`、`/v1/pages/new`、`/v1/pages/control`、`/v1/pages/look`、`/v1/pages/close`、`/v1/pages/wait-human`。统一信封 `{code,message,data}`，Token 见配置。
 
+`look` 的 `info=screenshot` 默认只返回当前可见窗口 PNG；传 `params.full_page=true` 时走**滚动 + 分段拼接**的全页截图（可选 `max_height` 默认 20000 CSS px、`scroll_step` 默认视口高度），最终 `data` 是拼接后的整页 PNG base64，并附带 `page_height` / `segments` 等几何信息。详见 [`README.md`](./README.md) §4.4。
+
 MCP 工具：`plugin_status`、`plugin_list_pages`、`plugin_new_page`、`plugin_control_page`、`plugin_look_page`、`plugin_close_page`、`plugin_wait_human`。
 
 人工等待：`wait-human` 阻塞到条件成立或超时（上限 1 小时）；取消会通知扩展停止轮询。**不得自动绕过登录、短信、验证码或人工核验。**
@@ -95,5 +98,6 @@ curl -X POST http://127.0.0.1:29100/v1/pages/new \
 
 - 扩展版本必须与 `bridge/types.go` 的 `ExtensionVersion` 一致（`bridge/manifest_test.go` 会断言）。
 - `eval_js` 仅支持 MAIN world 且受页面 CSP 限制；固定 DOM 操作默认隔离世界。
+- 全页截图靠滚动 + 分段拼接：`sticky` / `fixed` 页头页脚会在每段重复；拼接画布超过 `MaxStitchedPixels` 返回 `2103`，需调小 `max_height`。
 - 测试用例、测试配置、Token、截图和采集结果**不得**放进本目录，放子工程外。
 - 不得在代码或文档中加入 CDP、远程调试端口或 `chrome.debugger`。

@@ -262,14 +262,180 @@ async function activateTab(id) {
   return { activated: true, page_id: pageID(tab.id) };
 }
 
+// ---------------------------------------------------------------------------
+// Full-page screenshot (scroll-and-stitch)
+//
+// MV3 has no captureBeyondViewport, so a full-page image is produced by
+// scrolling the managed tab and capturing the visible window repeatedly.
+// The Go bridge stitches the segments into a single PNG using the reported
+// scroll offsets. No CDP, no chrome.debugger, no persistent content script.
+// ---------------------------------------------------------------------------
+
+const FULL_PAGE_MAX_HEIGHT_DEFAULT = 20000;
+const FULL_PAGE_MAX_HEIGHT_LIMIT = 200000;
+const FULL_PAGE_MIN_HEIGHT = 1000;
+const FULL_PAGE_SETTLE_ROUNDS = 8;
+const FULL_PAGE_SETTLE_INTERVAL_MS = 120;
+const FULL_PAGE_MIN_STEP = 64;
+// Full-page segments travel in one websocket message, so the accumulated
+// base64 payload is capped well below the bridge read limit.
+const FULL_PAGE_MAX_SEGMENT_BYTES = 48 * 1024 * 1024;
+const CODE_CAPTURE_FAILED = 2103;
+
+function clampInt(value, fallback, min, max) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(Math.floor(parsed), max));
+}
+
+function fullPageRequested(params) {
+  return params.full_page === true || params.full_page === "true" || params.full_page === 1;
+}
+
+async function captureVisiblePng(windowId) {
+  let dataURL;
+  try {
+    dataURL = await chrome.tabs.captureVisibleTab(windowId, { format: "png" });
+  } catch (error) {
+    const wrapped = new Error(`visible tab capture failed: ${error.message || String(error)}`);
+    wrapped.code = CODE_CAPTURE_FAILED;
+    throw wrapped;
+  }
+  const base64 = (dataURL || "").split(",", 2)[1] || "";
+  if (!base64) {
+    const error = new Error("visible tab capture returned an empty image");
+    error.code = CODE_CAPTURE_FAILED;
+    throw error;
+  }
+  return base64;
+}
+
+// settleFullPageScroll waits until the scrolled page stops growing and the
+// images inside the viewport finished loading (lazy-loaded content).
+async function settleFullPageScroll(id) {
+  let stableHeight = -1;
+  for (let round = 0; round < FULL_PAGE_SETTLE_ROUNDS; round += 1) {
+    await sleep(FULL_PAGE_SETTLE_INTERVAL_MS);
+    let geometry;
+    try {
+      geometry = await executePage(id, "page_geometry", {});
+    } catch {
+      return;
+    }
+    const height = Number(geometry.scroll_height) || 0;
+    const pending = Number(geometry.pending_images) || 0;
+    if (height === stableHeight && pending === 0) return;
+    stableHeight = height;
+  }
+}
+
+// ensureTabActive keeps the managed tab selected: captureVisibleTab always
+// shoots the active tab of the given window.
+async function ensureTabActive(id) {
+  const tab = await chrome.tabs.get(id);
+  if (!tab.active) await chrome.tabs.update(id, { active: true });
+}
+
+async function captureFullPage(tab, params) {
+  const maxHeight = clampInt(params.max_height, FULL_PAGE_MAX_HEIGHT_DEFAULT, FULL_PAGE_MIN_HEIGHT, FULL_PAGE_MAX_HEIGHT_LIMIT);
+  const first = await executePage(tab.id, "page_geometry", {});
+  const viewportHeight = Math.max(1, Number(first.viewport_height) || 1);
+  const viewportWidth = Math.max(1, Number(first.viewport_width) || 1);
+  const devicePixelRatio = Number(first.device_pixel_ratio) || 1;
+  const originalScrollY = Math.max(0, Number(first.scroll_y) || 0);
+  // Prefer a step of exactly one viewport so consecutive segments do not
+  // overlap; a smaller caller supplied step is honoured (overlaps are trimmed
+  // by the reported scroll offsets during stitching) but never degenerates
+  // into hundreds of tiny captures.
+  const requestedStep = clampInt(params.scroll_step, viewportHeight, 1, viewportHeight * 4);
+  const step = Math.max(Math.min(viewportHeight, FULL_PAGE_MIN_STEP), Math.min(requestedStep, viewportHeight));
+
+  let contentHeight = Math.max(Number(first.scroll_height) || viewportHeight, viewportHeight);
+  let scrollBlocked = false;
+  let byteBudgetHit = false;
+  let segmentBytes = 0;
+  let lastActualY = 0;
+  const segments = [];
+  let offset = 0;
+  try {
+    for (;;) {
+      const maxScroll = Math.max(0, contentHeight - viewportHeight);
+      const capturedLimit = Math.min(maxScroll, Math.max(0, maxHeight - viewportHeight));
+      const target = Math.min(offset, capturedLimit);
+      const scrolled = await executePage(tab.id, "scroll_page", { y: target });
+      const actualY = Math.max(0, Number(scrolled.scroll_y) || 0);
+      await settleFullPageScroll(tab.id);
+      const geometry = await executePage(tab.id, "page_geometry", {});
+      const grown = Math.max(Number(geometry.scroll_height) || 0, viewportHeight);
+      if (grown > contentHeight) contentHeight = grown;
+      await ensureTabActive(tab.id);
+      const data = await captureVisiblePng(tab.windowId);
+      segments.push({
+        index: segments.length,
+        scroll_y: actualY,
+        viewport_height: viewportHeight,
+        device_pixel_ratio: devicePixelRatio,
+        data,
+      });
+      segmentBytes += data.length;
+      lastActualY = actualY;
+      const limit = Math.min(Math.max(0, contentHeight - viewportHeight), Math.max(0, maxHeight - viewportHeight));
+      if (target >= limit - 1) break;         // bottom of the page or the height cap
+      if (actualY < target - 2) {             // the page refused to scroll further
+        scrollBlocked = true;
+        break;
+      }
+      if (segmentBytes >= FULL_PAGE_MAX_SEGMENT_BYTES) {
+        byteBudgetHit = true;
+        break;
+      }
+      const next = target + step;
+      if (next <= target) break;
+      offset = next;
+    }
+  } finally {
+    try {
+      await executePage(tab.id, "scroll_page", { y: originalScrollY });
+    } catch {
+      // Restoring the original scroll offset is best effort only.
+    }
+  }
+
+  // The stitched image covers exactly the captured area: the last segment
+  // starts at lastActualY and spans one viewport.
+  const capturedHeight = Math.max(viewportHeight, Math.min(lastActualY + viewportHeight, maxHeight));
+  let truncatedReason = "";
+  if (contentHeight > capturedHeight) {
+    truncatedReason = byteBudgetHit ? "byte_budget" : (contentHeight > maxHeight ? "max_height" : "scroll_blocked");
+  }
+  return {
+    mime_type: "image/png",
+    encoding: "base64",
+    data: "",
+    url: tab.url,
+    full_page: true,
+    page_height: capturedHeight,
+    content_height: contentHeight,
+    viewport_height: viewportHeight,
+    viewport_width: viewportWidth,
+    device_pixel_ratio: devicePixelRatio,
+    segment_count: segments.length,
+    segment_bytes: segmentBytes,
+    truncated: truncatedReason !== "",
+    truncated_reason: truncatedReason,
+    segments,
+  };
+}
+
 async function lookPage(id, params) {
   const info = params.info;
   if (info === "screenshot") {
     if (params.activate) await activateTab(id);
     const tab = await getTab(id);
     if (!tab.active) throw new Error("screenshot requires an active tab; set params.activate=true to switch focus explicitly");
+    if (fullPageRequested(params)) return captureFullPage(tab, params);
     const dataURL = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
-    return { mime_type: "image/png", encoding: "base64", data: dataURL.split(",", 2)[1], url: tab.url };
+    return { mime_type: "image/png", encoding: "base64", data: dataURL.split(",", 2)[1], url: tab.url, full_page: false };
   }
   const supported = new Set(["page_meta", "url", "title", "ping", "text", "dom", "elements", "attributes", "local_storage", "session_storage"]);
   if (!supported.has(info)) throw new Error(`unsupported non-CDP inspection: ${info}`);

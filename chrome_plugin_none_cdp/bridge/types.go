@@ -1,6 +1,6 @@
 package bridge
 
-const ExtensionVersion = "0.3.0"
+const ExtensionVersion = "0.4.0"
 
 const (
 	CodeOK                    = 0
@@ -12,7 +12,11 @@ const (
 	CodeExtensionDisconnected = 2100
 	CodeCommandTimeout        = 2101
 	CodeHumanWaitTimeout      = 2102
-	CodeInternal              = 3000
+	// CodeCaptureFailed reports a screenshot that could not be captured or
+	// composed: the visible window capture failed or the stitched full-page
+	// image exceeded the pixel budget.
+	CodeCaptureFailed = 2103
+	CodeInternal      = 3000
 )
 
 // Envelope is shared by the REST API and the MCP HTTP client.
