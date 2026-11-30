@@ -1,0 +1,267 @@
+// chrome_plugin_none_cdp — 由 Service Worker 通过 chrome.scripting.executeScript 序列化注入。
+// 本函数必须保持自包含：无法引用 Service Worker 的导入或闭包变量。
+// badge 操作负责 GoWebDebugTool 标题前缀、favicon 与受管文档内的标题监听。
+// This function is serialized by chrome.scripting.executeScript. It must remain
+// self-contained: imports and variables from the Service Worker are unavailable.
+async function pageOperation(request) {
+  const { op, params = {} } = request;
+  const maxInt = (value, fallback, maximum) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.min(Math.floor(parsed), maximum) : fallback;
+  };
+  const visible = (element) => {
+    if (!(element instanceof Element)) return false;
+    const style = getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+    return style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
+  };
+  const queryAll = (selector, limit = 10000) => {
+    if (!selector || typeof selector !== "string") throw new Error("selector is required");
+    const results = [];
+    const roots = [document];
+    const visited = new Set();
+    while (roots.length && results.length < limit) {
+      const root = roots.shift();
+      if (!root || visited.has(root)) continue;
+      visited.add(root);
+      for (const element of root.querySelectorAll(selector)) {
+        results.push(element);
+        if (results.length >= limit) break;
+      }
+      for (const element of root.querySelectorAll("*")) {
+        if (element.shadowRoot && !visited.has(element.shadowRoot)) roots.push(element.shadowRoot);
+      }
+    }
+    return results;
+  };
+  const locate = (options = {}) => {
+    const matches = queryAll(options.selector);
+    const index = options.index === undefined ? 0 : Number(options.index);
+    if (!Number.isInteger(index) || index < 0 || index >= matches.length) {
+      throw new Error(`element index ${options.index ?? 0} is out of range for ${options.selector}; matches=${matches.length}`);
+    }
+    return matches[index];
+  };
+  const event = (type, options = {}) => new Event(type, { bubbles: true, cancelable: true, ...options });
+  const inputEvent = (type, value, inputType) => new InputEvent(type, { bubbles: true, cancelable: type === "beforeinput", data: value, inputType });
+  const setValue = (element, value) => {
+    element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    element.focus();
+    const inputType = value ? "insertText" : "deleteContentBackward";
+    element.dispatchEvent(inputEvent("beforeinput", value, inputType));
+    if (element.isContentEditable) {
+      element.textContent = value;
+    } else if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
+      const prototype = element instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+      const descriptor = Object.getOwnPropertyDescriptor(prototype, "value");
+      if (descriptor && descriptor.set) descriptor.set.call(element, value);
+      else element.value = value;
+    } else {
+      throw new Error("input_text requires an input, textarea or contenteditable element");
+    }
+    element.dispatchEvent(inputEvent("input", value, inputType));
+    element.dispatchEvent(event("change"));
+  };
+  const elementData = (element, options) => {
+    const maxChars = maxInt(options.max_chars, 20000, 200000);
+    const attributes = {};
+    for (const attribute of element.attributes || []) attributes[attribute.name] = attribute.value;
+    const rect = element.getBoundingClientRect();
+    const text = element.innerText ?? element.textContent ?? "";
+    const html = element.outerHTML || "";
+    const data = {
+      tag: element.tagName.toLowerCase(),
+      text: text.slice(0, maxChars),
+      text_truncated: text.length > maxChars,
+      attributes,
+      value: "value" in element ? element.value : undefined,
+      href: element.href || undefined,
+      visible: visible(element),
+      rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+    };
+    if (options.outer_html) {
+      data.outer_html = html.slice(0, maxChars);
+      data.html_truncated = html.length > maxChars;
+    }
+    return data;
+  };
+  const check = (condition = {}) => {
+    const failures = [];
+    if (condition.ready_state && document.readyState !== condition.ready_state) {
+      failures.push(`ready_state=${document.readyState}`);
+    }
+    if (condition.url_contains && !location.href.includes(condition.url_contains)) {
+      failures.push(`url=${location.href}`);
+    }
+    if (condition.text && !(document.body?.innerText || "").includes(condition.text)) {
+      failures.push("required text is absent");
+    }
+    if (condition.selector && queryAll(condition.selector).length === 0) {
+      failures.push(`selector not found: ${condition.selector}`);
+    }
+    if (condition.selector_visible && !queryAll(condition.selector_visible).some(visible)) {
+      failures.push(`visible selector not found: ${condition.selector_visible}`);
+    }
+    return { matched: failures.length === 0, failures, url: location.href, title: document.title, ready_state: document.readyState };
+  };
+
+  switch (op) {
+    case "badge": {
+      const prefix = "GoWebDebugTool | ";
+      const iconSelector = 'link[data-gowebdebugtool-icon="1"]';
+      const iconHref = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#d4380d"/><text x="32" y="45" text-anchor="middle" font-family="Arial,sans-serif" font-size="42" font-weight="700" fill="#fff">G</text></svg>');
+      if (params.remove) {
+        const controller = window.__gwdtBadgeController;
+        if (controller) controller.disconnect();
+        delete window.__gwdtBadgeController;
+        if (document.title.startsWith(prefix)) document.title = document.title.slice(prefix.length);
+        document.querySelector(iconSelector)?.remove();
+        return { title: document.title, managed: false, observing: false };
+      }
+      const apply = () => {
+        let titleElement = document.querySelector("title");
+        if (!titleElement) {
+          titleElement = document.createElement("title");
+          (document.head || document.documentElement).appendChild(titleElement);
+        }
+        const current = titleElement.textContent || "";
+        if (!current.startsWith(prefix)) titleElement.textContent = prefix + current;
+        let icon = document.querySelector(iconSelector);
+        if (!icon) {
+          icon = document.createElement("link");
+          icon.setAttribute("data-gowebdebugtool-icon", "1");
+          icon.rel = "icon";
+          (document.head || document.documentElement).appendChild(icon);
+        }
+        if (icon.href !== iconHref) icon.href = iconHref;
+      };
+      apply();
+      if (!window.__gwdtBadgeController) {
+        const observer = new MutationObserver(apply);
+        observer.observe(document.head || document.documentElement, { childList: true, subtree: true, characterData: true });
+        window.__gwdtBadgeController = observer;
+      }
+      return { title: document.title, managed: true, observing: true, icon: document.querySelector(iconSelector).href };
+    }
+    case "check":
+      return check(params.ready || params);
+    case "page_meta":
+      return {
+        url: location.href,
+        title: document.title,
+        ready_state: document.readyState,
+        user_agent: navigator.userAgent,
+        webdriver: navigator.webdriver,
+        viewport: { width: innerWidth, height: innerHeight, scroll_x: scrollX, scroll_y: scrollY },
+        text_preview: (document.body?.innerText || "").slice(0, maxInt(params.max_chars, 1000, 10000)),
+      };
+    case "url":
+      return { url: location.href };
+    case "title":
+      return { title: document.title };
+    case "ping":
+      return { ok: true, url: location.href, ready_state: document.readyState };
+    case "text": {
+      const element = params.selector ? locate(params) : document.body;
+      if (!element) throw new Error("document body is not available");
+      const text = element.innerText ?? element.textContent ?? "";
+      const maxChars = maxInt(params.max_chars, 100000, 1000000);
+      return { text: text.slice(0, maxChars), truncated: text.length > maxChars, url: location.href };
+    }
+    case "dom": {
+      const element = params.selector ? locate(params) : document.documentElement;
+      const html = element?.outerHTML || "";
+      const maxChars = maxInt(params.max_chars, 200000, 2000000);
+      return { html: html.slice(0, maxChars), truncated: html.length > maxChars, url: location.href };
+    }
+    case "elements": {
+      const limit = Math.max(1, maxInt(params.max_items, 50, 500));
+      const matches = queryAll(params.selector, limit + 1);
+      const truncated = matches.length > limit;
+      const returned = matches.slice(0, limit);
+      const result = { count: returned.length, returned_count: returned.length, truncated, elements: returned.map((element) => elementData(element, params)), url: location.href };
+      if (!truncated) result.total_count = returned.length;
+      return result;
+    }
+    case "attributes": {
+      const element = locate(params);
+      const names = Array.isArray(params.names) ? params.names : null;
+      const attributes = {};
+      for (const attribute of element.attributes || []) {
+        if (!names || names.includes(attribute.name)) attributes[attribute.name] = attribute.value;
+      }
+      return { attributes, tag: element.tagName.toLowerCase() };
+    }
+    case "local_storage":
+    case "session_storage": {
+      const storage = op === "local_storage" ? localStorage : sessionStorage;
+      const keys = Array.isArray(params.keys) ? new Set(params.keys) : null;
+      const prefix = params.prefix || "";
+      const values = {};
+      let count = 0;
+      for (let index = 0; index < storage.length && count < 1000; index += 1) {
+        const key = storage.key(index);
+        if (key && (!keys || keys.has(key)) && key.startsWith(prefix)) {
+          values[key] = storage.getItem(key);
+          count += 1;
+        }
+      }
+      return { values, count };
+    }
+    case "click": {
+      const element = locate(params);
+      element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      if (element instanceof HTMLElement) element.focus({ preventScroll: true });
+      for (const type of ["pointerover", "mouseover", "pointermove", "mousemove", "pointerdown", "mousedown", "pointerup", "mouseup"]) {
+        const EventClass = type.startsWith("pointer") ? PointerEvent : MouseEvent;
+        element.dispatchEvent(new EventClass(type, { bubbles: true, cancelable: true, view: window, button: 0 }));
+      }
+      element.click();
+      return { clicked: true, tag: element.tagName.toLowerCase(), text: (element.innerText || element.value || "").slice(0, 500) };
+    }
+    case "input_text":
+    case "clear_input": {
+      const element = locate(params);
+      const value = op === "clear_input" ? "" : String(params.text ?? "");
+      setValue(element, value);
+      return { value, tag: element.tagName.toLowerCase() };
+    }
+    case "select_option": {
+      const element = locate(params);
+      if (!(element instanceof HTMLSelectElement)) throw new Error("select_option requires a select element");
+      const wanted = params.values || [params.value ?? params.text ?? params.index];
+      const values = new Set(wanted.map(String));
+      for (const [index, option] of [...element.options].entries()) {
+        option.selected = values.has(option.value) || values.has(option.text) || values.has(String(index));
+      }
+      element.dispatchEvent(event("input"));
+      element.dispatchEvent(event("change"));
+      return { selected: [...element.selectedOptions].map((option) => option.value) };
+    }
+    case "key_press": {
+      const element = params.selector ? locate(params) : document.activeElement || document.body;
+      const key = String(params.key || "");
+      if (!key) throw new Error("key is required");
+      const init = { key, code: params.code || key, bubbles: true, cancelable: true, ctrlKey: !!params.ctrl, altKey: !!params.alt, shiftKey: !!params.shift, metaKey: !!params.meta };
+      element.dispatchEvent(new KeyboardEvent("keydown", init));
+      if (key.length === 1) element.dispatchEvent(new KeyboardEvent("keypress", init));
+      element.dispatchEvent(new KeyboardEvent("keyup", init));
+      if (key === "Enter" && params.submit && element.form) element.form.requestSubmit();
+      return { pressed: key };
+    }
+    case "scroll": {
+      if (params.selector) {
+        locate(params).scrollIntoView({ block: params.block || "center", inline: "center", behavior: "instant" });
+      } else {
+        window.scrollBy({ left: Number(params.x || 0), top: Number(params.y ?? params.delta_y ?? 500), behavior: "instant" });
+      }
+      return { scroll_x: scrollX, scroll_y: scrollY };
+    }
+    case "scroll_to": {
+      locate(params).scrollIntoView({ block: params.block || "center", inline: "center", behavior: "instant" });
+      return { scrolled: true };
+    }
+    default:
+      throw new Error(`unsupported page operation: ${op}`);
+  }
+}

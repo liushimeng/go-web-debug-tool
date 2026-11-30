@@ -1,0 +1,251 @@
+package bridge
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+func testConfig() *Config {
+	cfg := DefaultConfig()
+	cfg.AuthToken = strings.Repeat("t", 64)
+	cfg.CommandTimeoutMS = 1000
+	return cfg
+}
+
+func testHTTPServer(t *testing.T) (*Server, *httptest.Server) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig()
+	cfg.ListenPort = listener.Addr().(*net.TCPAddr).Port
+	s := NewServer(cfg, nil)
+	ts := httptest.NewUnstartedServer(s.http.Handler)
+	ts.Listener = listener
+	ts.Start()
+	t.Cleanup(func() {
+		s.hub.Close()
+		ts.Close()
+	})
+	return s, ts
+}
+
+func requestEnvelope(t *testing.T, ts *httptest.Server, path, token string, payload any, origin string) Envelope {
+	t.Helper()
+	raw, _ := json.Marshal(payload)
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+path, bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var envelope Envelope
+	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
+		t.Fatal(err)
+	}
+	return envelope
+}
+
+func TestRESTAuthenticationAndOrigin(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	envelope := requestEnvelope(t, ts, "/v1/status", "", map[string]any{}, "")
+	if envelope.Code != CodeUnauthorized {
+		t.Fatalf("missing token code = %d", envelope.Code)
+	}
+	envelope = requestEnvelope(t, ts, "/v1/status", s.cfg.AuthToken, map[string]any{}, "https://attacker.example")
+	if envelope.Code != CodeUnauthorized {
+		t.Fatalf("hostile origin code = %d", envelope.Code)
+	}
+	envelope = requestEnvelope(t, ts, "/v1/status", s.cfg.AuthToken, map[string]any{}, "")
+	if envelope.Code != CodeOK || envelope.Data.(map[string]any)["extension_connected"] != false {
+		t.Fatalf("authenticated status = %#v", envelope)
+	}
+}
+
+func TestBootstrapIsExtensionOnly(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	for _, origin := range []string{"", "https://attacker.example", "chrome-extension://wrong"} {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/extension/bootstrap", nil)
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var envelope Envelope
+		_ = json.NewDecoder(resp.Body).Decode(&envelope)
+		resp.Body.Close()
+		if envelope.Code != CodeUnauthorized {
+			t.Errorf("origin %q code = %d", origin, envelope.Code)
+		}
+	}
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/extension/bootstrap", nil)
+	req.Header.Set("Origin", s.cfg.ExtensionOrigin)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var envelope Envelope
+	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
+		t.Fatal(err)
+	}
+	data := envelope.Data.(map[string]any)
+	if envelope.Code != CodeOK || data["token"] != s.cfg.AuthToken {
+		t.Fatalf("bootstrap = %#v", envelope)
+	}
+}
+
+func dialExtension(t *testing.T, s *Server, ts *httptest.Server, token string) *websocket.Conn {
+	t.Helper()
+	url := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/extension/ws"
+	header := http.Header{"Origin": []string{s.cfg.ExtensionOrigin}}
+	conn, _, err := websocket.DefaultDialer.Dial(url, header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.WriteJSON(extensionHello{Type: "hello", Token: token, ExtensionID: strings.TrimPrefix(s.cfg.ExtensionOrigin, "chrome-extension://")}); err != nil {
+		t.Fatal(err)
+	}
+	var reply map[string]any
+	if err := conn.ReadJSON(&reply); err != nil {
+		t.Fatal(err)
+	}
+	if reply["type"] != "hello_ok" {
+		t.Fatalf("hello reply = %#v", reply)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+func TestWebSocketCommandRoundTrip(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	conn := dialExtension(t, s, ts, s.cfg.AuthToken)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	resultCh := make(chan CommandResult, 1)
+	go func() { resultCh <- s.hub.Call(ctx, "list", "", nil) }()
+	var command Command
+	if err := conn.ReadJSON(&command); err != nil {
+		t.Fatal(err)
+	}
+	if command.Action != "list" || command.ID == "" {
+		t.Fatalf("command = %#v", command)
+	}
+	if err := conn.WriteJSON(CommandResult{Type: "result", ID: command.ID, OK: true, Data: map[string]any{"pages": []any{}}}); err != nil {
+		t.Fatal(err)
+	}
+	result := <-resultCh
+	if !result.OK || result.Data.(map[string]any)["pages"] == nil {
+		t.Fatalf("result = %#v", result)
+	}
+}
+
+func TestWebSocketRejectsBadTokenAndOrigin(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	url := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/extension/ws"
+	header := http.Header{"Origin": []string{"https://attacker.example"}}
+	if _, _, err := websocket.DefaultDialer.Dial(url, header); err == nil {
+		t.Fatal("hostile websocket origin was accepted")
+	}
+	header.Set("Origin", s.cfg.ExtensionOrigin)
+	conn, _, err := websocket.DefaultDialer.Dial(url, header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.WriteJSON(extensionHello{Type: "hello", Token: "wrong"})
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, _, err := conn.ReadMessage(); err == nil {
+		t.Fatal("bad websocket token was accepted")
+	} else if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+		t.Fatal("server left the unauthenticated websocket open until the client deadline")
+	}
+}
+
+func TestHostGuardAndNavigationURLValidation(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	raw := []byte(`{"page_id":"ext_1","action":"navigate","params":{"url":"javascript:alert(1)"}}`)
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/pages/control", bytes.NewReader(raw))
+	req.Header.Set("Authorization", "Bearer "+s.cfg.AuthToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope Envelope
+	_ = json.NewDecoder(resp.Body).Decode(&envelope)
+	resp.Body.Close()
+	if envelope.Code != CodeInvalidParam {
+		t.Fatalf("unsafe navigation code = %d, response=%#v", envelope.Code, envelope)
+	}
+
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/v1/status", bytes.NewReader([]byte(`{}`)))
+	req.Host = "attacker.example"
+	req.Header.Set("Authorization", "Bearer "+s.cfg.AuthToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	envelope = Envelope{}
+	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
+		t.Fatal(err)
+	}
+	if envelope.Code != CodeUnauthorized {
+		t.Fatalf("hostile Host code = %d", envelope.Code)
+	}
+}
+
+func TestOldConnectionCannotFailReplacementCommands(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	oldConn := dialExtension(t, s, ts, s.cfg.AuthToken)
+	newConn := dialExtension(t, s, ts, s.cfg.AuthToken)
+	_ = oldConn.Close()
+	time.Sleep(20 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	resultCh := make(chan CommandResult, 1)
+	go func() { resultCh <- s.hub.Call(ctx, "list", "", nil) }()
+	var command Command
+	if err := newConn.ReadJSON(&command); err != nil {
+		t.Fatal(err)
+	}
+	_ = newConn.WriteJSON(CommandResult{Type: "result", ID: command.ID, OK: true, Data: map[string]any{"ok": true}})
+	if result := <-resultCh; !result.OK {
+		t.Fatalf("replacement command failed: %#v", result)
+	}
+}
+
+func TestHubTimeoutAndDisconnected(t *testing.T) {
+	h := NewHub()
+	result := h.Call(context.Background(), "list", "", nil)
+	if result.Code != CodeExtensionDisconnected {
+		t.Fatalf("disconnected code = %d", result.Code)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+	defer cancel()
+	result = h.Call(ctx, "wait_human", "ext_1", nil)
+	if result.Code != CodeExtensionDisconnected && result.Code != CodeHumanWaitTimeout {
+		t.Fatalf("unexpected code = %d", result.Code)
+	}
+}

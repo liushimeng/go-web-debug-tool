@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GoWebDebugTool 插件桥接</title>
+  <style>
+    body { font: 14px/1.6 system-ui, sans-serif; max-width: 680px; margin: 40px auto; padding: 0 20px; color: #202124; }
+    label { display: block; margin-bottom: 8px; font-weight: 600; }
+    input { box-sizing: border-box; width: 100%; padding: 10px; font: inherit; }
+    button { margin-top: 16px; padding: 8px 18px; cursor: pointer; }
+    #status { margin-top: 20px; padding: 12px; background: #f3f4f6; white-space: pre-wrap; }
+    .note { color: #5f6368; }
+  </style>
+</head>
+<body>
+  <h1>非 CDP 插件桥接</h1>
+  <p class="note">仅连接本机回环地址。Token 由受信任的扩展 Origin 自动获取，不会写入页面。</p>
+  <label for="bridge-url">桥接 HTTP 地址</label>
+  <input id="bridge-url" type="url" value="http://127.0.0.1:29100" required>
+  <button id="save" type="button">保存并重连</button>
+  <button id="refresh" type="button">刷新状态</button>
+  <div id="status" role="status">读取中…</div>
+  <script src="options.js"></script>
+</body>
+</html>

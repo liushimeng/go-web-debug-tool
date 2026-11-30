@@ -1,0 +1,341 @@
+package bridge
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+// Server exposes the local REST API and the extension-only websocket endpoint.
+type Server struct {
+	cfg    *Config
+	logger *log.Logger
+	hub    *Hub
+	http   *http.Server
+}
+
+func NewServer(cfg *Config, logger *log.Logger) *Server {
+	if logger == nil {
+		logger = log.New(io.Discard, "", 0)
+	}
+	s := &Server{cfg: cfg, logger: logger, hub: NewHub()}
+	mux := http.NewServeMux()
+	mux.Handle("POST /v1/status", s.authorized(s.handleStatus))
+	mux.Handle("POST /v1/pages/list", s.authorized(s.handleList))
+	mux.Handle("POST /v1/pages/new", s.authorized(s.handleNew))
+	mux.Handle("POST /v1/pages/control", s.authorized(s.handleControl))
+	mux.Handle("POST /v1/pages/look", s.authorized(s.handleLook))
+	mux.Handle("POST /v1/pages/close", s.authorized(s.handleClose))
+	mux.Handle("POST /v1/pages/wait-human", s.authorized(s.handleWaitHuman))
+	mux.HandleFunc("POST /v1/extension/bootstrap", s.handleBootstrap)
+	mux.HandleFunc("OPTIONS /v1/extension/bootstrap", s.handleBootstrapPreflight)
+	mux.HandleFunc("GET /v1/extension/ws", s.handleWebSocket)
+	addr := net.JoinHostPort(cfg.ListenHost, strconv.Itoa(cfg.ListenPort))
+	s.http = &http.Server{Addr: addr, Handler: s.hostGuard(mux), ReadHeaderTimeout: 10 * time.Second}
+	return s
+}
+
+func (s *Server) Start() error {
+	s.logger.Printf("Chrome plugin bridge listening on %s (non-CDP)", s.cfg.HTTPBaseURL())
+	if err := s.http.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		return err
+	}
+	return nil
+}
+
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.hub.Close()
+	return s.http.Shutdown(ctx)
+}
+
+func (s *Server) Hub() *Hub { return s.hub }
+
+func (s *Server) hostGuard(next http.Handler) http.Handler {
+	expected := net.JoinHostPort(s.cfg.ListenHost, strconv.Itoa(s.cfg.ListenPort))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != expected {
+			writeErr(w, CodeUnauthorized, "host header is not allowed")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func validHTTPURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https")
+}
+
+func (s *Server) authorized(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if origin := r.Header.Get("Origin"); origin != "" && origin != s.cfg.ExtensionOrigin {
+			writeErr(w, CodeUnauthorized, "browser origin is not allowed")
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin == s.cfg.ExtensionOrigin {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		}
+		if !tokenEqual(requestToken(r), s.cfg.AuthToken) {
+			writeErr(w, CodeUnauthorized, "unauthorized")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	data := s.hub.Status()
+	data["server_time"] = time.Now().UTC().Format(time.RFC3339)
+	writeOK(w, data)
+}
+
+func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
+	s.call(w, r, "list", "", nil)
+}
+
+func (s *Server) handleNew(w http.ResponseWriter, r *http.Request) {
+	var req newPageRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if !validHTTPURL(req.URL) {
+		writeErr(w, CodeInvalidParam, "url must be an HTTP or HTTPS URL")
+		return
+	}
+	params := map[string]any{"url": req.URL, "timeout_ms": req.TimeoutMS}
+	if req.Active != nil {
+		params["active"] = *req.Active
+	}
+	s.call(w, r, "new", "", params)
+}
+
+func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
+	var req controlRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.PageID == "" || req.Action == "" {
+		writeErr(w, CodeInvalidParam, "page_id and action are required")
+		return
+	}
+	if (req.Action == "navigate" || req.Action == "new_tab") && req.Params["url"] != nil {
+		target, _ := req.Params["url"].(string)
+		if !validHTTPURL(target) {
+			writeErr(w, CodeInvalidParam, "navigation url must be an HTTP or HTTPS URL")
+			return
+		}
+	}
+	s.call(w, r, req.Action, req.PageID, req.Params)
+}
+
+func (s *Server) handleLook(w http.ResponseWriter, r *http.Request) {
+	var req lookRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.PageID == "" || req.Info == "" {
+		writeErr(w, CodeInvalidParam, "page_id and info are required")
+		return
+	}
+	params := req.Params
+	if params == nil {
+		params = make(map[string]any)
+	}
+	params["info"] = req.Info
+	s.call(w, r, "look", req.PageID, params)
+}
+
+func (s *Server) handleClose(w http.ResponseWriter, r *http.Request) {
+	var req pageRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.PageID == "" {
+		writeErr(w, CodeInvalidParam, "page_id is required")
+		return
+	}
+	s.call(w, r, "close", req.PageID, nil)
+}
+
+func (s *Server) handleWaitHuman(w http.ResponseWriter, r *http.Request) {
+	var req waitHumanRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.PageID == "" || len(req.Ready) == 0 {
+		writeErr(w, CodeInvalidParam, "page_id and a non-empty ready condition are required")
+		return
+	}
+	s.call(w, r, "wait_human", req.PageID, map[string]any{
+		"timeout_ms": req.TimeoutMS,
+		"message":    req.Message,
+		"ready":      req.Ready,
+	})
+}
+
+func (s *Server) handleBootstrapPreflight(w http.ResponseWriter, r *http.Request) {
+	origin := r.Header.Get("Origin")
+	if origin != s.cfg.ExtensionOrigin || r.Header.Get("Access-Control-Request-Method") != http.MethodPost {
+		writeErr(w, CodeUnauthorized, "extension preflight is not allowed")
+		return
+	}
+	w.Header().Set("Access-Control-Allow-Origin", origin)
+	w.Header().Set("Access-Control-Allow-Methods", http.MethodPost)
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+	w.Header().Set("Access-Control-Max-Age", "600")
+	w.Header().Set("Vary", "Origin")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
+	origin := r.Header.Get("Origin")
+	if origin == "" || origin != s.cfg.ExtensionOrigin {
+		s.logger.Printf("bootstrap rejected Origin=%q", origin)
+		writeErr(w, CodeUnauthorized, "extension origin is not allowed")
+		return
+	}
+	w.Header().Set("Access-Control-Allow-Origin", origin)
+	w.Header().Set("Vary", "Origin")
+	w.Header().Set("Cache-Control", "no-store")
+	writeOK(w, map[string]any{
+		"ws_url":           s.cfg.WebSocketURL(),
+		"token":            s.cfg.AuthToken,
+		"extension_origin": s.cfg.ExtensionOrigin,
+	})
+}
+
+func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	upgrader := websocket.Upgrader{
+		ReadBufferSize:  4096,
+		WriteBufferSize: 4096,
+		CheckOrigin: func(r *http.Request) bool {
+			return r.Header.Get("Origin") == s.cfg.ExtensionOrigin
+		},
+	}
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	if err := s.hub.Run(conn, s.cfg.AuthToken); err != nil {
+		s.logger.Printf("extension websocket closed: %v", err)
+	}
+}
+
+func (s *Server) call(w http.ResponseWriter, r *http.Request, action, pageID string, params map[string]any) {
+	normalized, err := normalizeParams(params)
+	if err != nil {
+		writeErr(w, CodeInvalidParam, "params must be JSON serializable")
+		return
+	}
+	timeout := s.commandTimeout(action, normalized)
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	result := s.hub.Call(ctx, action, pageID, normalized)
+	if !result.OK {
+		code := result.Code
+		if code == 0 {
+			code = CodeActionFailed
+		}
+		message := result.Message
+		if message == "" {
+			message = "extension command failed"
+		}
+		writeErr(w, code, message)
+		return
+	}
+	writeOK(w, result.Data)
+}
+
+func (s *Server) commandTimeout(action string, params map[string]any) time.Duration {
+	ms := s.cfg.CommandTimeoutMS
+	if action == "wait_human" || action == "wait_for" || action == "wait" || action == "new" || action == "navigate" {
+		key := "timeout_ms"
+		if action == "wait" {
+			key = "wait_ms"
+		}
+		if value, ok := numberParam(params, key); ok && value > 0 {
+			ms = int(value)
+		}
+	}
+	if ms > s.cfg.MaxHumanWaitMS {
+		ms = s.cfg.MaxHumanWaitMS
+	}
+	if action == "wait_human" || action == "wait_for" || action == "wait" || action == "new" || action == "navigate" {
+		ms += 10000
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+func numberParam(params map[string]any, key string) (float64, bool) {
+	value, ok := params[key]
+	if !ok {
+		return 0, false
+	}
+	switch v := value.(type) {
+	case float64:
+		return v, true
+	case int:
+		return float64(v), true
+	case json.Number:
+		n, err := v.Float64()
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func requestToken(r *http.Request) string {
+	if header := r.Header.Get("Authorization"); strings.HasPrefix(header, "Bearer ") {
+		return strings.TrimPrefix(header, "Bearer ")
+	}
+	return r.Header.Get("X-Auth-Token")
+}
+
+func tokenEqual(got, expected string) bool {
+	return len(got) > 0 && subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, out any) bool {
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(out); err != nil {
+		writeErr(w, CodeInvalidJSON, "invalid JSON body: "+err.Error())
+		return false
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		writeErr(w, CodeInvalidJSON, "request body must contain exactly one JSON value")
+		return false
+	}
+	return true
+}
+
+func writeOK(w http.ResponseWriter, data any) {
+	writeJSON(w, Envelope{Code: CodeOK, Message: "ok", Data: data})
+}
+
+func writeErr(w http.ResponseWriter, code int, message string) {
+	writeJSON(w, Envelope{Code: code, Message: message})
+}
+
+func writeJSON(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func (s *Server) String() string {
+	return fmt.Sprintf("bridge(%s)", s.cfg.HTTPBaseURL())
+}

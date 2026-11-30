@@ -13,6 +13,13 @@
 真实 Chrome 浏览器，对外暴露 5 个 RESTful 接口，供 LLM Agent (Claude / Codex / Hermes /
 OpenCode / pi / OpenClaw / MCP 等) 完成页面浏览、调试与自动化采集。
 
+### 双模式产品定位
+
+- **CDP 调试模式**：现有根目录 Go 服务，负责 Web 调试、Console、Network、性能与可信输入。
+- **非 CDP 插件模式**：`chrome_plugin_none_cdp/`，MV3 扩展 + 独立 Go HTTP/WebSocket 桥接 + stdio MCP，负责日常 Chrome 中人工监督的数据采集与页面交互；不使用 `chrome.debugger` 或远程调试端口。
+- 插件只操作显式受管、标题带 `GoWebDebugTool | ` 前缀的 Tab；其他日常页面不注入、不列出、不标识。两种模式遇到登录/验证码/人工核验都只等待人工，不绕过。
+- 插件安装、构建与 API 唯一入口：[`chrome_plugin_none_cdp/README.md`](./chrome_plugin_none_cdp/README.md)；Agent Tools 自动加载入口：[`chrome_plugin_none_cdp/CLAUDE.md`](./chrome_plugin_none_cdp/CLAUDE.md) 与 [`chrome_plugin_none_cdp/AGENTS.md`](./chrome_plugin_none_cdp/AGENTS.md)（内容一致）。
+
 ### 技术栈
 
 - 语言：Go 1.22+
@@ -34,6 +41,8 @@ OpenCode / pi / OpenClaw / MCP 等) 完成页面浏览、调试与自动化采�
 | 停止 | `./GoWebDebugTool -u` |
 | 单元测试 | `go test ./...` (不依赖真实 Chrome) |
 | 一键重建并重启 | `./rebuild_restart_app.sh` (脚本内：`go build` → `./GoWebDebugTool -u` → `./GoWebDebugTool -d`) |
+| 插件桥接编译 | `go build -o /tmp/gowebplugin ./chrome_plugin_none_cdp/cmd/gowebplugin` |
+| 插件桥接 / MCP | `/tmp/gowebplugin -c /tmp/plugin.conf` / `/tmp/gowebplugin -mcp -c /tmp/plugin.conf` |
 
 > CI 与本地开发都禁止依赖真实 Chrome 跑测试；`page_manager` 测试通过 mock CDP context 完成。
 
@@ -70,6 +79,7 @@ OpenCode / pi / OpenClaw / MCP 等) 完成页面浏览、调试与自动化采�
 ├── handler_list_pages.go         POST /ListChromePages
 ├── chrome_actions.go             所有 action 的具体实现 (click/input/eval_js/...)
 ├── chrome_inspect.go             所有 info 的具体实现 (console/network/dom/...)
+├── chrome_plugin_none_cdp/       非 CDP MV3 插件、独立桥接与 MCP（详见目录内 README）
 ├── reconnect.go                  CDP 断线重连、target.Created 订阅
 ├── errors.go                     错误码常量与构造函数
 ├── go.mod / go.sum

@@ -58,6 +58,22 @@ RESTful 接口,完成页面浏览、调试与自动化采集。
 - **守护进程 + PID 互锁**:`-d` 后台保活,`--u` 优雅停止,自动清理残留 Chrome 子进程。
 - **多实例隔离**:同时跑 N 个 GoWebDebugTool,各自端口 + 配置目录 + 进程组完全隔离。
 
+### 两种明确分工的工作模式
+
+| 模式 | 产品定位 | 浏览器连接 | 主要用途 |
+| --- | --- | --- | --- |
+| **CDP 调试模式** | Web 页面调试与诊断 | `chromedp` / Chrome DevTools Protocol | DOM、可信输入、Console、Network、性能 Trace、Lighthouse |
+| **Chrome 插件模式** | 人工监督下的数据采集与页面交互 | MV3 扩展 + 本地 HTTP/WebSocket，**完全非 CDP** | 日常 Chrome 的受管 Tab、DOM、表单、导航、可见截图、人工等待 |
+
+插件模式使用正常、日常 Chrome，不使用独立沙盒；只操作显式受管且标题带
+`GoWebDebugTool | ` 前缀的 Tab，其他页面不注入、不列出、不标识。
+遇到登录、短信、验证码或人工核验时，两种模式都只等待人工完成，不绕过站点权限或风控。
+插件降低 CDP 与常驻页面痕迹，但不承诺不可检测。
+
+插件安装、独立 MCP 和接口文档见
+[`chrome_plugin_none_cdp/README.md`](./chrome_plugin_none_cdp/README.md)，完整设计见
+[`20261130_144451_chrome_plugin_none_cdp_solution.md`](./20261130_144451_chrome_plugin_none_cdp_solution.md)。
+
 ---
 
 ## 🛰️ 五个接口一览
@@ -189,6 +205,7 @@ Chrome 子进程组完全隔离(详见 [`docs/MULTI_INSTANCE.md`](./docs/MULTI_I
 | [`CLAUDE.md`](./CLAUDE.md) | 开发者 SOP:目录结构、命名规则、修改 API 的强制流程 |
 | [`AGENTS.md`](./AGENTS.md) | SubAgent 拆分策略(Orchestrator 必读) |
 | [`docs/INDEX.md`](./docs/INDEX.md) | 知识库总目录(架构 / 生命周期 / 反检测 / 重连 / 多实例) |
+| [`chrome_plugin_none_cdp/README.md`](./chrome_plugin_none_cdp/README.md) | **非 CDP 插件模式**：日常 Chrome、受管 Tab、独立 MCP、人工等待 |
 
 ---
 
@@ -221,6 +238,7 @@ CDP 真实端到端请自行准备一台带 Chrome 的环境,然后通过 `/NewC
 ├── handler_list_pages.go         POST /ListChromePages
 ├── chrome_actions.go             所有 action 的具体实现 (click/input/eval_js/...)
 ├── chrome_inspect.go             所有 info 的具体实现 (console/network/dom/...)
+├── chrome_plugin_none_cdp/       非 CDP MV3 插件、独立 Go 桥接与 stdio MCP
 ├── reconnect.go                  CDP 断线重连、target.Created 订阅
 ├── errors.go                     错误码常量与构造函数
 ├── docs/                         知识库:架构 / 生命周期 / Action / Inspect / 反检测 / 重连 / 多实例

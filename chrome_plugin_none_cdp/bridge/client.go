@@ -1,0 +1,63 @@
+package bridge
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+)
+
+// Client is used by the independent stdio MCP process.
+type Client struct {
+	baseURL string
+	token   string
+	http    *http.Client
+}
+
+func NewClient(baseURL, token string) *Client {
+	return &Client{baseURL: baseURL, token: token, http: &http.Client{}}
+}
+
+func (c *Client) Call(ctx context.Context, path string, payload any) (Envelope, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return Envelope{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(raw))
+	if err != nil {
+		return Envelope{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return Envelope{}, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if err != nil {
+		return Envelope{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return Envelope{}, fmt.Errorf("bridge returned HTTP %s", resp.Status)
+	}
+	var envelope Envelope
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return Envelope{}, fmt.Errorf("decode bridge response: %w", err)
+	}
+	return envelope, nil
+}
+
+func ToolTimeout(tool string, args map[string]any) time.Duration {
+	timeout := 90 * time.Second
+	if tool == "plugin_wait_human" {
+		timeout = time.Hour + 20*time.Second
+		if value, ok := numberParam(args, "timeout_ms"); ok && value > 0 {
+			timeout = time.Duration(value)*time.Millisecond + 20*time.Second
+		}
+	}
+	return timeout
+}

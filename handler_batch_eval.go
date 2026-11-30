@@ -37,7 +37,7 @@ type batchEvalReq struct {
 // batchEvalItemResult 是 batch 中单条 eval_js 的结果。
 //   - ok=true   → result 字段为表达式返回值(可空,null 表示 undefined)
 //   - ok=false  → code/message 对齐外部信封语义(2002/3000 等),caller
-//                 可直接当 ActionFailed 处理,无需再 switch。
+//     可直接当 ActionFailed 处理,无需再 switch。
 type batchEvalItemResult struct {
 	Index   int    `json:"index"`
 	Label   string `json:"label,omitempty"`
@@ -93,11 +93,11 @@ func BatchEvalHandler(s *HTTPServer) http.HandlerFunc {
 			WriteErr(w, CodePageNotFound, err.Error())
 			return
 		}
-		if entry.State == PageStateDisconnected {
+		if entry.pageState() == PageStateDisconnected {
 			WriteErr(w, CodeCDPDisconnected, "page is disconnected")
 			return
 		}
-		if entry.State == PageStateClosed {
+		if entry.pageState() == PageStateClosed {
 			WriteErr(w, CodeCDPDisconnected, "page is closed")
 			return
 		}

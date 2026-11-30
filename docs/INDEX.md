@@ -174,7 +174,19 @@ main.go
 
 ---
 
-## 11. 版本信息
+## 11. 非 CDP 插件模式
+
+| 入口 | 职责 |
+|------|------|
+| [`../chrome_plugin_none_cdp/README.md`](../chrome_plugin_none_cdp/README.md) | 日常 Chrome 安装、受管 Tab 标识、REST、独立 MCP、人工等待与安全边界 |
+| [`../chrome_plugin_none_cdp/manifest.json`](../chrome_plugin_none_cdp/manifest.json) | MV3 权限：无常驻 content scripts、无 debugger、无 web accessible resources |
+| `chrome_plugin_none_cdp/service_worker.js` | 受管 Tab 隔离、标题前缀、WebSocket、按需注入、导航与取消 |
+| `chrome_plugin_none_cdp/bridge/` | 回环 REST、Token/Origin/Host 校验、WebSocket Hub、并发 stdio MCP |
+| [`../20261130_144451_chrome_plugin_none_cdp_solution.md`](../20261130_144451_chrome_plugin_none_cdp_solution.md) | 双模式完整方案、能力边界与验收矩阵 |
+
+---
+
+## 12. 版本信息
 
 - **模块路径**: `github.com/liusm191/GoWebDebugTool`
 - **Go 版本**: 1.26+

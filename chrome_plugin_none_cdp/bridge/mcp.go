@@ -1,0 +1,241 @@
+package bridge
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"sync"
+)
+
+const mcpProtocolVersion = "2025-03-26"
+
+type mcpRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type mcpResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *mcpError       `json:"error,omitempty"`
+}
+
+type mcpError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type toolCallParams struct {
+	Name      string         `json:"name"`
+	Arguments map[string]any `json:"arguments,omitempty"`
+}
+
+// ServeMCP runs the newline-delimited JSON-RPC stdio transport. Tool calls run
+// concurrently so a long human wait does not block ping or cancellation.
+func ServeMCP(ctx context.Context, in io.Reader, out, logOut io.Writer, client *Client) error {
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 4096), 32<<20)
+	writer := bufio.NewWriter(out)
+	var writeMu sync.Mutex
+	write := func(response mcpResponse) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return writeMCP(writer, response)
+	}
+	pending := make(map[string]context.CancelFunc)
+	var pendingMu sync.Mutex
+	cancelAll := func() {
+		pendingMu.Lock()
+		defer pendingMu.Unlock()
+		for _, cancel := range pending {
+			cancel()
+		}
+	}
+	var calls sync.WaitGroup
+	defer func() {
+		cancelAll()
+		calls.Wait()
+	}()
+
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var req mcpRequest
+		if err := json.Unmarshal(line, &req); err != nil {
+			if err := write(mcpResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &mcpError{Code: -32700, Message: "parse error"}}); err != nil {
+				return err
+			}
+			continue
+		}
+		hasID := len(req.ID) > 0 && string(req.ID) != "null"
+		if !hasID {
+			if req.Method == "notifications/cancelled" {
+				var notification struct {
+					ID json.RawMessage `json:"id"`
+				}
+				if json.Unmarshal(req.Params, &notification) == nil {
+					pendingMu.Lock()
+					cancel := pending[string(notification.ID)]
+					pendingMu.Unlock()
+					if cancel != nil {
+						cancel()
+					}
+				}
+			}
+			continue
+		}
+		if req.Method == "exit" {
+			return nil
+		}
+		if req.Method == "tools/call" {
+			key := string(req.ID)
+			callCtx, cancel := context.WithCancel(ctx)
+			pendingMu.Lock()
+			pending[key] = cancel
+			pendingMu.Unlock()
+			calls.Add(1)
+			go func(request mcpRequest) {
+				defer calls.Done()
+				defer cancel()
+				defer func() {
+					pendingMu.Lock()
+					delete(pending, key)
+					pendingMu.Unlock()
+				}()
+				if err := write(handleMCPRequest(callCtx, client, request)); err != nil {
+					fmt.Fprintf(logOut, "MCP output error: %v\n", err)
+				}
+			}(req)
+			continue
+		}
+		if err := write(handleMCPRequest(ctx, client, req)); err != nil {
+			return err
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		fmt.Fprintf(logOut, "MCP input error: %v\n", err)
+		return err
+	}
+	return nil
+}
+
+func handleMCPRequest(ctx context.Context, client *Client, req mcpRequest) mcpResponse {
+	response := mcpResponse{JSONRPC: "2.0", ID: req.ID}
+	switch req.Method {
+	case "initialize":
+		response.Result = map[string]any{
+			"protocolVersion": mcpProtocolVersion,
+			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
+			"serverInfo":      map[string]any{"name": "gowebplugin-none-cdp", "version": ExtensionVersion},
+			"instructions":    "Controls a user-visible Chrome through the MV3 extension, without CDP. Login, CAPTCHA and identity checks require manual completion; use plugin_wait_human.",
+		}
+	case "ping":
+		response.Result = map[string]any{}
+	case "tools/list":
+		response.Result = map[string]any{"tools": toolDefinitions()}
+	case "tools/call":
+		var params toolCallParams
+		if err := json.Unmarshal(req.Params, &params); err != nil || params.Name == "" {
+			response.Error = &mcpError{Code: -32602, Message: "invalid tools/call params"}
+			break
+		}
+		path, ok := toolPaths[params.Name]
+		if !ok {
+			response.Error = &mcpError{Code: -32602, Message: "unknown tool: " + params.Name}
+			break
+		}
+		callCtx, cancel := context.WithTimeout(ctx, ToolTimeout(params.Name, params.Arguments))
+		defer cancel()
+		envelope, err := client.Call(callCtx, path, params.Arguments)
+		if err != nil {
+			envelope = Envelope{Code: CodeExtensionDisconnected, Message: err.Error()}
+		}
+		response.Result = map[string]any{
+			"content": mcpToolContent(params, envelope),
+			"isError": envelope.Code != CodeOK,
+		}
+	case "shutdown":
+		response.Result = nil
+	default:
+		response.Error = &mcpError{Code: -32601, Message: "method not found"}
+	}
+	return response
+}
+
+func mcpToolContent(params toolCallParams, envelope Envelope) []map[string]any {
+	if params.Name == "plugin_look_page" && params.Arguments["info"] == "screenshot" && envelope.Code == CodeOK {
+		if data, ok := envelope.Data.(map[string]any); ok {
+			encoded, hasImage := data["data"].(string)
+			mimeType, _ := data["mime_type"].(string)
+			if hasImage && encoded != "" && mimeType != "" {
+				metadata := make(map[string]any, len(data))
+				for key, value := range data {
+					if key != "data" {
+						metadata[key] = value
+					}
+				}
+				raw, _ := json.Marshal(Envelope{Code: envelope.Code, Message: envelope.Message, Data: metadata})
+				return []map[string]any{
+					{"type": "text", "text": string(raw)},
+					{"type": "image", "data": encoded, "mimeType": mimeType},
+				}
+			}
+		}
+	}
+	raw, _ := json.Marshal(envelope)
+	return []map[string]any{{"type": "text", "text": string(raw)}}
+}
+
+func writeMCP(writer *bufio.Writer, response mcpResponse) error {
+	if err := json.NewEncoder(writer).Encode(response); err != nil {
+		return err
+	}
+	return writer.Flush()
+}
+
+var toolPaths = map[string]string{
+	"plugin_status":       "/v1/status",
+	"plugin_list_pages":   "/v1/pages/list",
+	"plugin_new_page":     "/v1/pages/new",
+	"plugin_control_page": "/v1/pages/control",
+	"plugin_look_page":    "/v1/pages/look",
+	"plugin_close_page":   "/v1/pages/close",
+	"plugin_wait_human":   "/v1/pages/wait-human",
+}
+
+func toolDefinitions() []map[string]any {
+	object := func(properties map[string]any, required ...string) map[string]any {
+		return map[string]any{"type": "object", "properties": properties, "required": required, "additionalProperties": false}
+	}
+	stringProp := func(description string) map[string]any {
+		return map[string]any{"type": "string", "description": description}
+	}
+	pageID := stringProp("Opaque ext_<tab_id> returned by plugin_list_pages or plugin_new_page")
+	return []map[string]any{
+		{"name": "plugin_status", "description": "Check whether the non-CDP Chrome extension is connected.", "inputSchema": object(map[string]any{})},
+		{"name": "plugin_list_pages", "description": "List HTTP/HTTPS tabs available through the Chrome extension.", "inputSchema": object(map[string]any{})},
+		{"name": "plugin_new_page", "description": "Open a new visible Chrome tab without using CDP.", "inputSchema": object(map[string]any{
+			"url": stringProp("HTTP or HTTPS URL"), "active": map[string]any{"type": "boolean"}, "timeout_ms": map[string]any{"type": "integer", "minimum": 1000},
+		}, "url")},
+		{"name": "plugin_control_page", "description": "Run a page action: navigate, activate, click, input_text, clear_input, select_option, key_press, scroll, scroll_to, wait, wait_for, eval_js, back, forward, reload, new_tab, close_tab, detach or attach.", "inputSchema": object(map[string]any{
+			"page_id": pageID, "action": stringProp("Action name"), "params": map[string]any{"type": "object"},
+		}, "page_id", "action")},
+		{"name": "plugin_look_page", "description": "Read page data: page_meta, text, dom, elements, attributes, local_storage, session_storage, screenshot, url, title or ping.", "inputSchema": object(map[string]any{
+			"page_id": pageID, "info": stringProp("Inspection name"), "params": map[string]any{"type": "object"},
+		}, "page_id", "info")},
+		{"name": "plugin_close_page", "description": "Close the specified Chrome tab.", "inputSchema": object(map[string]any{"page_id": pageID}, "page_id")},
+		{"name": "plugin_wait_human", "description": "Pause until page conditions become true after a person completes login, CAPTCHA, SMS or another manual step. Never bypasses the check.", "inputSchema": object(map[string]any{
+			"page_id": pageID, "timeout_ms": map[string]any{"type": "integer", "minimum": 1000, "maximum": 3600000}, "message": stringProp("Instruction shown to the agent/user"), "ready": map[string]any{"type": "object", "description": "Conditions: selector, text, url_contains, ready_state; all supplied conditions must match"},
+		}, "page_id", "ready")},
+	}
+}

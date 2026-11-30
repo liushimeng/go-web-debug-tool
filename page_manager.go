@@ -410,6 +410,18 @@ type PageEntry struct {
 	jitterCancel context.CancelFunc
 }
 
+func (e *PageEntry) pageState() PageState {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.State
+}
+
+func (e *PageEntry) setPageState(state PageState) {
+	e.mu.Lock()
+	e.State = state
+	e.mu.Unlock()
+}
+
 // CreateCtxFunc is the (injectable) function that spins up a chromedp ctx for
 // a fresh page. Real builds wire this to NewExecAllocator / NewRemoteAllocator;
 // tests can inject a fake that returns a dummy context.
@@ -732,7 +744,7 @@ func (pm *PageManager) New(params NewPageParams) (string, string, string, error)
 		entry.LoadTimeout = loadTimeout
 		if err != nil {
 			// Best-effort: still register, but tag state.
-			entry.State = PageStateDisconnected
+			entry.setPageState(PageStateDisconnected)
 			if pm.logger != nil {
 				pm.logger.Warnf("page %s navigate failed: %v", id, err)
 			}
@@ -755,7 +767,7 @@ func (pm *PageManager) New(params NewPageParams) (string, string, string, error)
 	pm.entries[id] = entry
 	pm.mu.Unlock()
 
-	if entry.State == PageStateDisconnected {
+	if entry.pageState() == PageStateDisconnected {
 		// 失败页面不能继续占用 max_pages 配额；立即幂等清理，避免调用方
 		// 还要额外调用 /CloseChromePage，也避免断开页残留在 List 中。
 		pm.handlePageClosed(entry, closeReasonNavigateFailed)
@@ -811,7 +823,7 @@ func (pm *PageManager) cleanupEntry(e *PageEntry, reason closeReason) {
 	if e.Cancel != nil {
 		e.Cancel()
 	}
-	e.State = PageStateClosed
+	e.setPageState(PageStateClosed)
 
 	if pm.logger != nil {
 		pm.logger.Infof("page %s closed (reason=%s, url=%s)", e.ID, reason, e.LastURL)
@@ -934,7 +946,7 @@ func (pm *PageManager) List() []PageInfo {
 			URL:       e.LastURL,
 			Title:     e.Title,
 			CreatedAt: e.CreatedAt.Format(time.RFC3339),
-			State:     string(e.State),
+			State:     string(e.pageState()),
 		})
 	}
 	return out
@@ -957,7 +969,7 @@ func (pm *PageManager) AnyActiveEntry() *PageEntry {
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
 	for _, e := range pm.entries {
-		if e.State == PageStateActive {
+		if e.pageState() == PageStateActive {
 			return e
 		}
 	}
@@ -1007,7 +1019,7 @@ func (pm *PageManager) Shutdown() {
 		if e.Cancel != nil {
 			e.Cancel()
 		}
-		e.State = PageStateClosed
+		e.setPageState(PageStateClosed)
 	}
 
 	// 4. graceful: 给 Chrome 5s 让浏览器侧 Browser.CommandClose 走完
@@ -1410,7 +1422,7 @@ func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Cont
 // RefreshMeta re-reads the entry's title + url from the live page. Best-effort:
 // returns without error and leaves stale values if the CDP call fails.
 func (pm *PageManager) RefreshMeta(e *PageEntry) {
-	if e == nil || e.State != PageStateActive {
+	if e == nil || e.pageState() != PageStateActive {
 		return
 	}
 	var title, loc string

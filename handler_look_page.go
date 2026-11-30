@@ -40,11 +40,11 @@ func LookPageHandler(s *HTTPServer) http.HandlerFunc {
 			return
 		}
 		// 对齐 ControlPageHandler：对已断连或已关闭的页面提前拒绝，避免无效 CDP 调用。
-		if entry.State == PageStateDisconnected {
+		if entry.pageState() == PageStateDisconnected {
 			WriteErr(w, CodeCDPDisconnected, "page is disconnected")
 			return
 		}
-		if entry.State == PageStateClosed {
+		if entry.pageState() == PageStateClosed {
 			WriteErr(w, CodeCDPDisconnected, "page is closed")
 			return
 		}
@@ -59,7 +59,7 @@ func LookPageHandler(s *HTTPServer) http.HandlerFunc {
 			case errors.Is(err, ErrInvalidParam):
 				WriteErr(w, CodeInvalidParam, err.Error())
 			case errors.Is(err, ErrCDPDisconnected):
-				entry.State = PageStateDisconnected
+				entry.setPageState(PageStateDisconnected)
 				WriteErr(w, CodeCDPDisconnected, err.Error())
 			default:
 				WriteErr(w, CodeActionFailed, err.Error())

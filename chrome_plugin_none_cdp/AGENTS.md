@@ -1,0 +1,99 @@
+# chrome_plugin_none_cdp — 非 CDP Chrome 插件模式（AI Agent 入口）
+
+> 目录标识：`chrome_plugin_none_cdp`
+> 产品定位：**在用户日常、可见的 Chrome 中，由人工监督进行页面数据采集与交互**。
+> 技术边界：**完全不使用 CDP、不使用 `chrome.debugger`、不启用远程调试端口、不使用独立沙盒浏览器**。
+> 本文件与同目录 `AGENTS.md` 内容完全一致，供 Claude Code / Codex / OpenCode / WorkBuddy / Hermes / OpenClaw 等 Agent Tools 自动加载。
+
+阅读顺序：本文件 → [`README.md`](./README.md)（安装与接口细节）→ 源码。
+
+---
+
+## 1. 何时使用本模式
+
+| 需求 | 应选模式 |
+|------|----------|
+| 调试页面、读 Console/Network、Performance Trace、可信输入 | 根目录 CDP 模式 `GoWebDebugTool` |
+| 日常 Chrome 中人工监督地采集职位/内容、填表、翻页、截图 | **本目录 `chrome_plugin_none_cdp`** |
+| 登录、短信、验证码、人工核验 | 两种模式都**等待人工**，不绕过 |
+
+## 2. 架构
+
+```text
+Agent / curl ──HTTP(Bearer)─┐
+MCP Client ──stdio JSON-RPC┤
+                             ▼
+                 gowebplugin（Go 本地桥接）
+                 127.0.0.1:29100（默认）
+                             │ WebSocket：严格 Origin + 首包 Token
+                             ▼
+              MV3 Service Worker（chrome_plugin_none_cdp）
+                             │ 按需 chrome.scripting.executeScript
+                             ▼
+                日常 Chrome 中的「受管」标签页
+```
+
+## 3. 源码地图
+
+| 文件 | 职责 |
+|------|------|
+| `manifest.json` | MV3 清单。权限 `tabs/scripting/storage/tabGroups`；**无 `debugger`、无常驻 content scripts、无 web_accessible_resources** |
+| `service_worker.js` | WebSocket、受管标签集合、红色标签组、按需注入、导航与取消 |
+| `page_operation.js` | 自包含 DOM 操作函数（`chrome.scripting.executeScript` 序列化注入） |
+| `options.html` / `options.js` | 桥接地址设置与连接状态 |
+| `bridge/config.go` | 配置、256 bit 随机 Token、loopback / Origin / Host 校验 |
+| `bridge/types.go` | 统一信封、错误码、扩展版本常量 |
+| `bridge/hub.go` | 单扩展连接、请求 ID 路由、超时、取消、心跳 |
+| `bridge/server.go` | REST 路由、POST 配对、WebSocket 升级 |
+| `bridge/client.go` | MCP 到桥接的 HTTP 客户端 |
+| `bridge/mcp.go` | 并发 stdio MCP（initialize / tools / call / cancel） |
+| `cmd/gowebplugin/main.go` | 默认桥接服务；`-mcp` 为独立 MCP 进程 |
+
+## 4. 构建、运行与安装
+
+```bash
+# 在 go-web-debug-tool 根目录
+go build -o /tmp/gowebplugin ./chrome_plugin_none_cdp/cmd/gowebplugin
+/tmp/gowebplugin -c /tmp/plugin.conf            # 桥接服务
+/tmp/gowebplugin -mcp -c /tmp/plugin.conf       # 独立 stdio MCP
+go test -race ./chrome_plugin_none_cdp/...      # 单元测试，不依赖真实 Chrome
+```
+
+安装到**日常 Chrome**：打开 `chrome://extensions` → 开发者模式 → “加载已解压的扩展程序” → 选择本目录。修改源码后需点一次“重新加载”。品牌 Chrome 会忽略 `--load-extension`，不要用命令行加载代替人工安装。
+
+## 5. 受管标签页规则（重要）
+
+- 只有 `POST /v1/pages/new`、`new_tab` 或显式 `attach` 的 Tab 进入受管集合。
+- 非受管 Tab **不注入、不读取、不列出**，也没有任何插件标识。
+- 受管 Tab 的可见标识有三重：
+  1. Chrome 原生**红色标签组**，标题 `GoWebDebugTool`；
+  2. 页面标题前缀 `GoWebDebugTool | `；
+  3. 页面 favicon 替换为红色 G 图标。
+- 受管文档在扩展隔离世界内监听标题变化，防止 SPA 覆盖标题；`detach` 会断开监听、移除图标与标签组。
+- 受管集合存于 `chrome.storage.local`，浏览器启动事件清空，避免复用失效 Tab ID。
+
+## 6. REST 与 MCP
+
+REST：`/v1/status`、`/v1/pages/list`、`/v1/pages/new`、`/v1/pages/control`、`/v1/pages/look`、`/v1/pages/close`、`/v1/pages/wait-human`。统一信封 `{code,message,data}`，Token 见配置。
+
+MCP 工具：`plugin_status`、`plugin_list_pages`、`plugin_new_page`、`plugin_control_page`、`plugin_look_page`、`plugin_close_page`、`plugin_wait_human`。
+
+人工等待：`wait-human` 阻塞到条件成立或超时（上限 1 小时）；取消会通知扩展停止轮询。**不得自动绕过登录、短信、验证码或人工核验。**
+
+## 7. Agent 调用示例
+
+```bash
+TOKEN=$(python3 -c 'import json;print(json.load(open("/tmp/plugin.conf"))["auth_token"])')
+curl -X POST http://127.0.0.1:29100/v1/pages/new \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"url":"https://www.liepin.com","active":true,"timeout_ms":30000}'
+```
+
+拿到 `page_id`（形如 `ext_693290908`）后，用 `/v1/pages/control` 的 `action` 操作页面，用 `/v1/pages/look` 读取结构化数据，最后 `/v1/pages/close` 释放。
+
+## 8. 约束
+
+- 扩展版本必须与 `bridge/types.go` 的 `ExtensionVersion` 一致（`bridge/manifest_test.go` 会断言）。
+- `eval_js` 仅支持 MAIN world 且受页面 CSP 限制；固定 DOM 操作默认隔离世界。
+- 测试用例、测试配置、Token、截图和采集结果**不得**放进本目录，放子工程外。
+- 不得在代码或文档中加入 CDP、远程调试端口或 `chrome.debugger`。

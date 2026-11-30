@@ -296,9 +296,9 @@ func actHover(e *PageEntry, p map[string]any) (any, error) {
 // ---------------------------------------------------------------------------
 
 // actScroll 支持三种模式：
-//   1) selector 非空 → 把元素滚到视口可见（scrollIntoView）
-//   2) use_wheel=true → 触发真实 wheel 事件，delta_x/delta_y 单位是像素
-//   3) 缺省 → 调用 window.scrollBy，delta_x/delta_y 是 CSS 像素
+//  1. selector 非空 → 把元素滚到视口可见（scrollIntoView）
+//  2. use_wheel=true → 触发真实 wheel 事件，delta_x/delta_y 单位是像素
+//  3. 缺省 → 调用 window.scrollBy，delta_x/delta_y 是 CSS 像素
 func actScroll(e *PageEntry, p map[string]any) (any, error) {
 	if sel, ok := pStr(p, "selector"); ok && sel != "" {
 		return actScrollTo(e, map[string]any{"selector": sel})
@@ -385,9 +385,9 @@ func actKeyPress(e *PageEntry, p map[string]any) (any, error) {
 // keyStr 是给 Input.dispatchKeyEvent 的 "key"/"code" 字符串(影响 KeyboardEvent.key);
 // windowsVirtualKeyCode 是 Windows 虚拟键码(nativeVirtualKeyCode 通常设相同值)。
 type specialKey struct {
-	keyStr         string
-	windowsVKCode  int64
-	nativeVKCode   int64
+	keyStr        string
+	windowsVKCode int64
+	nativeVKCode  int64
 }
 
 // specialKeyTable 收录 Agent 自动化测试最常用的非字符按键。
@@ -402,17 +402,17 @@ type specialKey struct {
 // 的差异由浏览器侧处理。
 var specialKeyTable = map[string]specialKey{
 	// 编辑 / 表单
-	"enter":     {keyStr: "Enter", windowsVKCode: 13, nativeVKCode: 13},
-	"return":    {keyStr: "Enter", windowsVKCode: 13, nativeVKCode: 13}, // 别名
+	"enter":       {keyStr: "Enter", windowsVKCode: 13, nativeVKCode: 13},
+	"return":      {keyStr: "Enter", windowsVKCode: 13, nativeVKCode: 13}, // 别名
 	"numpadenter": {keyStr: "Enter", windowsVKCode: 13, nativeVKCode: 13},
-	"tab":       {keyStr: "Tab", windowsVKCode: 9, nativeVKCode: 9},
-	"escape":    {keyStr: "Escape", windowsVKCode: 27, nativeVKCode: 27},
-	"esc":       {keyStr: "Escape", windowsVKCode: 27, nativeVKCode: 27}, // 别名
-	"backspace": {keyStr: "Backspace", windowsVKCode: 8, nativeVKCode: 8},
-	"delete":    {keyStr: "Delete", windowsVKCode: 46, nativeVKCode: 46},
-	"del":       {keyStr: "Delete", windowsVKCode: 46, nativeVKCode: 46}, // 别名
-	"insert":    {keyStr: "Insert", windowsVKCode: 45, nativeVKCode: 45},
-	"space":     {keyStr: " ", windowsVKCode: 32, nativeVKCode: 32},
+	"tab":         {keyStr: "Tab", windowsVKCode: 9, nativeVKCode: 9},
+	"escape":      {keyStr: "Escape", windowsVKCode: 27, nativeVKCode: 27},
+	"esc":         {keyStr: "Escape", windowsVKCode: 27, nativeVKCode: 27}, // 别名
+	"backspace":   {keyStr: "Backspace", windowsVKCode: 8, nativeVKCode: 8},
+	"delete":      {keyStr: "Delete", windowsVKCode: 46, nativeVKCode: 46},
+	"del":         {keyStr: "Delete", windowsVKCode: 46, nativeVKCode: 46}, // 别名
+	"insert":      {keyStr: "Insert", windowsVKCode: 45, nativeVKCode: 45},
+	"space":       {keyStr: " ", windowsVKCode: 32, nativeVKCode: 32},
 	// 方向键
 	"arrowup":    {keyStr: "ArrowUp", windowsVKCode: 38, nativeVKCode: 38},
 	"arrowdown":  {keyStr: "ArrowDown", windowsVKCode: 40, nativeVKCode: 40},
@@ -1052,17 +1052,20 @@ func selectOptionPayloadJSON(values []string, texts []string, indices []int) str
 }
 
 // actSelectOption 选中 <select> 里的 option。value 支持按 value/text/index。
-//   params: {"selector":"#city","value":"Shanghai"}
-//   params: {"selector":"#city","text":"上海"}
-//   params: {"selector":"#city","index":2}
-//   params: {"selector":"#city","values":["a","b"]}  // 多选
-//   params: {"selector":"#city","value":"Shanghai","wait_stable":false}
-//     wait_stable (bool, 默认 true): 选中后等待 DOM 稳定(最多 3s)再返回。
+//
+//	params: {"selector":"#city","value":"Shanghai"}
+//	params: {"selector":"#city","text":"上海"}
+//	params: {"selector":"#city","index":2}
+//	params: {"selector":"#city","values":["a","b"]}  // 多选
+//	params: {"selector":"#city","value":"Shanghai","wait_stable":false}
+//	  wait_stable (bool, 默认 true): 选中后等待 DOM 稳定(最多 3s)再返回。
+//
 // 对「先选用户、再异步填充模型选项」的 React
-//     联动下拉,select_option 多次返回 2002 context deadline exceeded(即使
-//     客户端超时放宽至 100s),且超时后目标 value 未被设置(疑 React 重渲染
-//     冲刷)。wait_stable=false 跳过稳定等待,立刻返回已设置结果,让 caller
-//     自行决定后续策略(如 eval_js 验证)。
+//
+//	联动下拉,select_option 多次返回 2002 context deadline exceeded(即使
+//	客户端超时放宽至 100s),且超时后目标 value 未被设置(疑 React 重渲染
+//	冲刷)。wait_stable=false 跳过稳定等待,立刻返回已设置结果,让 caller
+//	自行决定后续策略(如 eval_js 验证)。
 func actSelectOption(e *PageEntry, p map[string]any) (any, error) {
 	sel, err := pStrReq(p, "selector")
 	if err != nil {
@@ -1172,8 +1175,9 @@ return {ok:true,selected:set.map(o=>({value:o.value,text:o.text,index:o.index}))
 }
 
 // actDrag 把 source 元素拖到 target 元素上。支持自定义 dataTransfer payload。
-//   params: {"from":"#a","to":"#b"}
-//   params: {"from":"#a","to":"#b","drop_effect":"move","data":{"text/plain":"hello"}}
+//
+//	params: {"from":"#a","to":"#b"}
+//	params: {"from":"#a","to":"#b","drop_effect":"move","data":{"text/plain":"hello"}}
 func actDrag(e *PageEntry, p map[string]any) (any, error) {
 	from, err := pStrReq(p, "from")
 	if err != nil {
@@ -1245,7 +1249,7 @@ func actCloseTab(e *PageEntry, _ map[string]any) (any, error) {
 	if err != nil {
 		return nil, wrapAction(err)
 	}
-	e.State = PageStateClosed
+	e.setPageState(PageStateClosed)
 	return map[string]any{"closed": true, "url": url, "title": title}, nil
 }
 
@@ -1298,13 +1302,15 @@ func actNavigate(e *PageEntry, p map[string]any) (any, error) {
 // → 验证码检测(安全验证/robot 关键词) → 返回 JSON。
 //
 // params:
-//   engine:      "bing"(默认) | "baidu"
-//   query:       必填，搜索关键词
-//   wait_ms:     导航等待毫秒，默认 10000
-//   max_results: 最多返回条数，默认 8，上限 20
+//
+//	engine:      "bing"(默认) | "baidu"
+//	query:       必填，搜索关键词
+//	wait_ms:     导航等待毫秒，默认 10000
+//	max_results: 最多返回条数，默认 8，上限 20
 //
 // 返回:
-//   {engine, query, status:"ok"|"verify"|"no_results", verify_text, results:[{title,url,snippet}]}
+//
+//	{engine, query, status:"ok"|"verify"|"no_results", verify_text, results:[{title,url,snippet}]}
 func actSearchWeb(e *PageEntry, p map[string]any) (any, error) {
 	query, err := pStrReq(p, "query")
 	if err != nil {
@@ -1477,11 +1483,11 @@ func actWait(e *PageEntry, p map[string]any) (any, error) {
 //   - 同时支持 params.expression（优先）和 params.script（兼容旧调用）。
 //   - 所有路径统一走 CDP Runtime.evaluate + WithReturnByValue(true)，返回结果
 //     严格按 remoteObject.Type 分支处理（convertRemoteObject）：
-//       * string → 返回 Value 字符串（不再误序列化为 {}，修复 BUG-EVAL-PROMISE）
-//       * number/boolean → 转为 float64/bool
-//       * undefined → nil
-//       * object 且 subtype=="null" → nil
-//       * 其它 object → json.Unmarshal(remoteObject.Value) 还原为 Go 类型
+//   - string → 返回 Value 字符串（不再误序列化为 {}，修复 BUG-EVAL-PROMISE）
+//   - number/boolean → 转为 float64/bool
+//   - undefined → nil
+//   - object 且 subtype=="null" → nil
+//   - 其它 object → json.Unmarshal(remoteObject.Value) 还原为 Go 类型
 //   - params.await_promise=true 时额外启用 awaitPromise=true 等待 Promise resolve。
 //   - params.script 是按"多语句脚本"语义接收的；当 usedScript 时，自动包装为
 //     `(async()=>{ ... })()` 以支持 top-level await（修复 BUG-EVAL-TOP-LEVEL-AWAIT）。
@@ -1565,10 +1571,11 @@ func actEvalJS(e *PageEntry, p map[string]any) (any, error) {
 // 分支，string/number/boolean 直接返回原始值；object 走 Value 反序列化。
 //
 // resolveEvalJSExpression 从 params 中按优先级取出 JS 源文本：
-//   1) expression         (string,明文)  — 旧路径
-//   2) expression_b64     (string,base64) — 新路径,适合长表达式/含特殊字符
-//   3) script             (string,明文)  — 兼容旧调用
-//   4) script_b64         (string,base64) — 同 (2),但走 script 字段语义
+//  1. expression         (string,明文)  — 旧路径
+//  2. expression_b64     (string,base64) — 新路径,适合长表达式/含特殊字符
+//  3. script             (string,明文)  — 兼容旧调用
+//  4. script_b64         (string,base64) — 同 (2),但走 script 字段语义
+//
 // 历史 BUG-EVAL-JSON-ESCAPE: 长 eval_js payload 包含
 // 反斜杠/引号/换行/控制字符时,客户端手动构造 JSON body 容易因转义失误触发
 // 1000 invalid JSON body;改用 base64 即可彻底回避。返回 (expression, usedScript)，
@@ -1684,9 +1691,9 @@ func convertRemoteObject(ro *runtime.RemoteObject) any {
 // remove action — but the id is useful for debugging).
 //
 // Use this for anti-detection tweaks that need to survive reload:
-//   * redefining navigator.webdriver
-//   * fixing navigator.languages / navigator.plugins
-//   * stubbing window.chrome.runtime
+//   - redefining navigator.webdriver
+//   - fixing navigator.languages / navigator.plugins
+//   - stubbing window.chrome.runtime
 //
 // This is the page-level companion to the startup flags added by
 // defaultCreateCtx; on a freshly-minted page the same webdriver shim is

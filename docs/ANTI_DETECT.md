@@ -183,3 +183,18 @@ navigator.mediaDevices.enumerateDevices = function() {
 - 反检测不保证 100% 绕过所有检测系统，某些高级指纹 (AudioContext、字体枚举) 尚未覆盖
 - Canvas 噪点强度 (±1/5 像素) 有意设得很小，避免影响正常渲染
 - Chrome 版本更新可能改变默认行为，需要持续维护
+
+---
+
+## 9. 非 CDP 插件模式的不同策略
+
+`chrome_plugin_none_cdp/` 不复用上述 CDP 启动参数、新文档 shim 或鼠标抖动。它运行在用户正常、日常使用的 Chrome 中，通过 MV3 Service Worker 按需注入固定页面操作函数：
+
+- 不开启远程调试端口，不使用 `chrome.debugger`；
+- 不声明常驻 `content_scripts`，不写页面全局变量、固定 DOM/CSS 或 web accessible resources；
+- 非受管 Tab 不注入、不读取、不列出，也不显示插件标识；
+- 受管 Tab 同时获得三重可见标识：Chrome 原生红色 `GoWebDebugTool` 标签组、`GoWebDebugTool | ` 标题前缀和红色 G favicon；这些是**有意保留**的人工识别痕迹，不用于伪装页面内容；
+- 固定 DOM 操作默认 `ISOLATED` world；`eval_js` 仅支持 `MAIN` 并受页面 CSP 限制；
+- 登录、验证码、短信和人工核验必须等待人工，不绕过站点权限或风控。
+
+这套策略减少的是 CDP 和常驻注入痕迹，**不构成不可检测保证**。标题标识是有意保留的可见变化，站点行为、频率、账号、IP 和指纹仍可能被检测。安装与完整边界见 [`../chrome_plugin_none_cdp/README.md`](../chrome_plugin_none_cdp/README.md)。

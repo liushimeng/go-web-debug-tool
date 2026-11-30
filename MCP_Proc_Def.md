@@ -29,6 +29,14 @@
 - 自动追踪新开标签页 (`target.Created`)，把新页面的 `page_id` 通过 `spawned_page_id` 字段回传。
 - Console / Network 环形缓冲 (各 500 条)，供 Agent 按需拉取。
 
+### 1.1 非 CDP 插件模式
+
+本文件描述 CDP 调试服务。若目标是**日常使用 Chrome 中的人工监督采集与页面交互**，请改用
+[`chrome_plugin_none_cdp/README.md`](./chrome_plugin_none_cdp/README.md)：MV3 扩展 + 独立
+HTTP/WebSocket 桥接 + stdio MCP，不开启 CDP。插件只列出和操作带
+`GoWebDebugTool | ` 标题前缀的显式受管 Tab，非目标页面不注入、不显示标识。
+两种模式遇到登录、短信、验证码和人工核验都只等待人工完成，不绕过站点权限或风控。
+
 ---
 
 ## 2. 启动与停止 (CLI)

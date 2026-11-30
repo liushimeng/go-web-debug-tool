@@ -14,8 +14,8 @@ type controlReq struct {
 }
 
 type controlResp struct {
-	Result         any    `json:"result"`
-	SpawnedPageID  string `json:"spawned_page_id,omitempty"`
+	Result        any    `json:"result"`
+	SpawnedPageID string `json:"spawned_page_id,omitempty"`
 }
 
 // ControlPageHandler implements POST /ControlChromePage.
@@ -40,7 +40,7 @@ func ControlPageHandler(s *HTTPServer) http.HandlerFunc {
 			WriteErr(w, CodePageNotFound, err.Error())
 			return
 		}
-		if entry.State == PageStateDisconnected {
+		if entry.pageState() == PageStateDisconnected {
 			WriteErr(w, CodeCDPDisconnected, "page is disconnected")
 			return
 		}
@@ -75,7 +75,7 @@ func ControlPageHandler(s *HTTPServer) http.HandlerFunc {
 			case errors.Is(err, ErrInvalidParam):
 				WriteErr(w, CodeInvalidParam, err.Error())
 			case errors.Is(err, ErrCDPDisconnected):
-				entry.State = PageStateDisconnected
+				entry.setPageState(PageStateDisconnected)
 				WriteErr(w, CodeCDPDisconnected, err.Error())
 			case errors.Is(err, ErrActionFailed):
 				WriteErr(w, CodeActionFailed, err.Error())
