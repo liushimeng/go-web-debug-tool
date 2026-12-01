@@ -75,11 +75,13 @@ go test -race ./chrome_plugin_none_cdp/...      # 单元测试，不依赖真实
 
 ## 6. REST 与 MCP
 
-REST：`/v1/status`、`/v1/pages/list`、`/v1/pages/new`、`/v1/pages/control`、`/v1/pages/look`、`/v1/pages/close`、`/v1/pages/wait-human`。统一信封 `{code,message,data}`，Token 见配置。
+REST：`/v1/status`、`/v1/pages/list`、`/v1/pages/new`、`/v1/pages/control`、`/v1/pages/look`、`/v1/pages/close`、`/v1/pages/close-all`、`/v1/pages/wait-human`、`/v1/config`。统一信封 `{code,message,data}`，Token 见配置。
+
+**资源回收（防泄漏）**：受管 Tab 超过 `managed_idle_close_ms`（默认 15 分钟，`0` 关闭）无命令触碰且无在途命令时由扩展自动关闭；`POST /v1/config {"idle_close_ms": N}` 可热更新。每条管线收尾先 `close` 自己的 Tab，再调 `/v1/pages/close-all`（MCP `plugin_close_all_pages`）兜底，`/v1/pages/list` 应返回空列表。
 
 `look` 的 `info=screenshot` 默认只返回当前可见窗口 PNG；传 `params.full_page=true` 时走**滚动 + 分段拼接**的全页截图（可选 `max_height` 默认 20000 CSS px、`scroll_step` 默认视口高度），最终 `data` 是拼接后的整页 PNG base64，并附带 `page_height` / `segments` 等几何信息。详见 [`README.md`](./README.md) §4.4。
 
-MCP 工具：`plugin_status`、`plugin_list_pages`、`plugin_new_page`、`plugin_control_page`、`plugin_look_page`、`plugin_close_page`、`plugin_wait_human`。
+MCP 工具：`plugin_status`、`plugin_list_pages`、`plugin_new_page`、`plugin_control_page`、`plugin_look_page`、`plugin_close_page`、`plugin_close_all_pages`、`plugin_wait_human`。
 
 人工等待：`wait-human` 阻塞到条件成立或超时（上限 1 小时）；取消会通知扩展停止轮询。**不得自动绕过登录、短信、验证码或人工核验。**
 
@@ -92,7 +94,7 @@ curl -X POST http://127.0.0.1:29100/v1/pages/new \
   -d '{"url":"https://www.liepin.com","active":true,"timeout_ms":30000}'
 ```
 
-拿到 `page_id`（形如 `ext_693290908`）后，用 `/v1/pages/control` 的 `action` 操作页面，用 `/v1/pages/look` 读取结构化数据，最后 `/v1/pages/close` 释放。
+拿到 `page_id`（形如 `ext_693290908`）后，用 `/v1/pages/control` 的 `action` 操作页面，用 `/v1/pages/look` 读取结构化数据，最后 `/v1/pages/close` 释放；脚本 `finally` 里再 `/v1/pages/close-all` 兜底，确保没有 Tab 遗留。
 
 ## 8. 约束
 

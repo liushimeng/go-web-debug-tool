@@ -1,6 +1,6 @@
 package bridge
 
-const ExtensionVersion = "0.4.0"
+const ExtensionVersion = "0.4.1"
 
 const (
 	CodeOK                    = 0
@@ -66,6 +66,10 @@ type lookRequest struct {
 	PageID string         `json:"page_id"`
 	Info   string         `json:"info"`
 	Params map[string]any `json:"params,omitempty"`
+}
+
+type configRequest struct {
+	IdleCloseMS *int `json:"idle_close_ms,omitempty"`
 }
 
 type waitHumanRequest struct {

@@ -171,11 +171,8 @@ func TestLookEndpointStitchesFullPageScreenshot(t *testing.T) {
 		results <- outcome{envelope: envelope}
 	}()
 
-	var command Command
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if err := conn.ReadJSON(&command); err != nil {
-		t.Fatalf("read command: %v", err)
-	}
+	command := readCommand(t, conn)
 	if command.Action != "look" {
 		t.Fatalf("unexpected action %q", command.Action)
 	}
@@ -267,11 +264,8 @@ func TestLookEndpointReportsCaptureFailure(t *testing.T) {
 		results <- outcome{envelope: envelope}
 	}()
 
-	var command Command
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if err := conn.ReadJSON(&command); err != nil {
-		t.Fatalf("read command: %v", err)
-	}
+	command := readCommand(t, conn)
 	_ = conn.WriteJSON(CommandResult{
 		Type:    "result",
 		ID:      command.ID,

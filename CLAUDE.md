@@ -18,6 +18,7 @@ OpenCode / pi / OpenClaw / MCP 等) 完成页面浏览、调试与自动化采�
 - **CDP 调试模式**：现有根目录 Go 服务，负责 Web 调试、Console、Network、性能与可信输入。
 - **非 CDP 插件模式**：`chrome_plugin_none_cdp/`，MV3 扩展 + 独立 Go HTTP/WebSocket 桥接 + stdio MCP，负责日常 Chrome 中人工监督的数据采集与页面交互；不使用 `chrome.debugger` 或远程调试端口。
 - 插件只操作显式受管、标题带 `GoWebDebugTool | ` 前缀的 Tab；其他日常页面不注入、不列出、不标识。两种模式遇到登录/验证码/人工核验都只等待人工，不绕过。
+- **受管 Tab 资源回收**：超过 `managed_idle_close_ms`（默认 15 分钟）无命令触碰且无在途命令的受管 Tab 由扩展自动关闭；`POST /v1/pages/close-all`（MCP `plugin_close_all_pages`）一键清空，`POST /v1/config` 热更新阈值。管线 `finally` 里先关自己的 Tab、再 `close-all` 兜底。
 - 插件安装、构建与 API 唯一入口：[`chrome_plugin_none_cdp/README.md`](./chrome_plugin_none_cdp/README.md)；Agent Tools 自动加载入口：[`chrome_plugin_none_cdp/CLAUDE.md`](./chrome_plugin_none_cdp/CLAUDE.md) 与 [`chrome_plugin_none_cdp/AGENTS.md`](./chrome_plugin_none_cdp/AGENTS.md)（内容一致）。
 
 ### 技术栈

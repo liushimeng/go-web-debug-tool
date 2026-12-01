@@ -22,6 +22,11 @@ type Config struct {
 	ExtensionOrigin  string `json:"extension_origin"`
 	CommandTimeoutMS int    `json:"command_timeout_ms"`
 	MaxHumanWaitMS   int    `json:"max_human_wait_ms"`
+	// ManagedIdleCloseMS is how long a managed tab may stay untouched before
+	// the extension closes it on its own (0 disables the idle sweep). Commands
+	// addressed to a tab reset its timer, so an active pipeline never loses
+	// a tab it is still working on.
+	ManagedIdleCloseMS int `json:"managed_idle_close_ms"`
 }
 
 func DefaultConfig() *Config {
@@ -31,8 +36,13 @@ func DefaultConfig() *Config {
 		ExtensionOrigin:  DefaultExtensionOrigin,
 		CommandTimeoutMS: 60000,
 		MaxHumanWaitMS:   3600000,
+		// 15 minutes: generous for human-in-the-loop flows, still guarantees
+		// that tabs forgotten by a crashed pipeline are eventually released.
+		ManagedIdleCloseMS: DefaultManagedIdleCloseMS,
 	}
 }
+
+const DefaultManagedIdleCloseMS = 15 * 60 * 1000
 
 // LoadConfig creates a random token on first run and repairs an empty token in
 // an existing config. Invalid JSON is never overwritten.
@@ -86,6 +96,9 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxHumanWaitMS < 1000 || c.MaxHumanWaitMS > 3600000 {
 		return fmt.Errorf("max_human_wait_ms must be in 1000..3600000")
+	}
+	if c.ManagedIdleCloseMS < 0 || c.ManagedIdleCloseMS > 24*60*60*1000 {
+		return fmt.Errorf("managed_idle_close_ms must be in 0..86400000 (0 disables)")
 	}
 	return nil
 }

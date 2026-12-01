@@ -45,6 +45,8 @@ go build -o /tmp/gowebplugin ./chrome_plugin_none_cdp/cmd/gowebplugin
 
 默认地址为 `127.0.0.1:29100`。首次启动生成 256 bit 随机 `auth_token`，配置文件权限为 `0600`。不要将 Token 写入网页、截图、日志或提交到仓库。
 
+可选配置项：`managed_idle_close_ms`（受管 Tab 空闲自动关闭阈值，默认 `900000` 即 15 分钟，`0` 关闭）。
+
 生产使用建议把配置放在仓库外；仓库内的 `./chrome_plugin_none_cdp/bridge.conf` 默认路径已加入 `.gitignore`。
 
 ### 安装到日常 Chrome
@@ -86,7 +88,7 @@ curl -X POST http://127.0.0.1:29100/v1/status \
 
 - 只有通过 `POST /v1/pages/new` 或受管页面的 `new_tab` 创建的 Tab 才进入受管集合。
 - 受管 Tab 的页面标题显示为 `GoWebDebugTool | 原标题`，并替换为红色 G favicon。
-- 受管 Tab 自动加入 Chrome 原生**红色标签组**，组标题为 `GoWebDebugTool`；这是标签栏上最直接、最不会丢失的标识。
+- 受管 Tab 自动加入 Chrome 原生**红色标签组**，组标题为 `GoWebDebugTool`；这是标签栏上最直接、最不会丢失的标识。同一窗口的分组操作在 Service Worker 内串行执行，多个脚本并发建页不会互相拆组（早期版本会偶发 `No group with id`）。
 - 插件监听受管 Tab 的标题、URL 和加载状态；SPA 修改标题后会重新加前缀。
 - `POST /v1/pages/list` 只返回仍存在的受管 Tab。
 - 即使知道其他 Tab 的数字 ID，也不能对其执行读取、导航、点击、截图或关闭操作。
@@ -105,9 +107,20 @@ curl -X POST http://127.0.0.1:29100/v1/status \
 | `/v1/pages/control` | `page_id, action, params?` | 页面操作 |
 | `/v1/pages/look` | `page_id, info, params?` | 页面读取 |
 | `/v1/pages/close` | `page_id` | 关闭受管 Tab |
+| `/v1/pages/close-all` | `{}` | **一次关闭全部受管 Tab**（管线收尾用，返回 `closed` 数量） |
 | `/v1/pages/wait-human` | `page_id, ready, timeout_ms?, message?` | 等待人工处理后的条件 |
+| `/v1/config` | `idle_close_ms` | 运行期设置「受管 Tab 空闲自动关闭」阈值并推送到扩展（毫秒，`0` 关闭） |
 
 `page_id` 格式为 `ext_<tab_id>`，只在当前浏览器会话中有效。
+
+### 4.0 受管 Tab 的资源回收（防泄漏）
+
+采集 / 调试脚本崩溃或提前退出时，受管 Tab 会一直占着内存。插件内置两层回收：
+
+1. **空闲自动关闭**：每个受管 Tab 记录最近一次被命令触碰的时间；超过 `managed_idle_close_ms`（配置项，默认 **15 分钟**，`0` 关闭）且**没有在途命令**的 Tab，由 Service Worker 每分钟的闹钟扫描自动关闭。任何对该 Tab 的 `control` / `look` / `wait` 都会重置计时；`wait-human` 进行中的 Tab 不会被回收。阈值可在 `bridge.conf` 里改，也可随时 `POST /v1/config {"idle_close_ms": 300000}` 热更新（写回配置文件并立即推送扩展）。
+2. **一键关闭**：`POST /v1/pages/close-all`（MCP：`plugin_close_all_pages`）。建议每条管线在 `finally` 里调用：先逐个 `close` 自己用的 Tab，再 `close-all` 兜底。
+
+`POST /v1/pages/list` 的每个页面带 `idle_ms`（已空闲毫秒）与 `busy`（是否有在途命令），便于排查；`POST /v1/status` 带 `managed_idle_close_ms`。
 
 ### 4.1 Action
 
@@ -126,6 +139,7 @@ curl -X POST http://127.0.0.1:29100/v1/status \
 | `eval_js` | `expression/script, world?, await_promise?` | 一次性 JS，见下文 |
 | `new_tab` / `close_tab` | `url?` | 新建/关闭受管 Tab |
 | `detach` / `attach` | 无 | 去标题前缀并解除接管，或显式重新接管已知 `page_id`，不关闭 Tab |
+| `close_all`（仅 `/v1/pages/close-all`） | 无 | 关闭全部受管 Tab 并清空受管集合 |
 
 ### 4.2 Inspect
 
@@ -269,7 +283,7 @@ MCP 客户端配置示例（路径按实际替换）：
 }
 ```
 
-工具：`plugin_status`、`plugin_list_pages`、`plugin_new_page`、`plugin_control_page`、`plugin_look_page`、`plugin_close_page`、`plugin_wait_human`。
+工具：`plugin_status`、`plugin_list_pages`、`plugin_new_page`、`plugin_control_page`、`plugin_look_page`、`plugin_close_page`、`plugin_close_all_pages`、`plugin_wait_human`。
 
 MCP 工具调用并发执行，长人工等待不阻塞 `ping` 或 `notifications/cancelled`。截图为 MCP `image` content，不会只作为大段 base64 文本返回。
 

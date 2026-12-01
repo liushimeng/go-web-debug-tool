@@ -136,6 +136,23 @@ func dialExtension(t *testing.T, s *Server, ts *httptest.Server, token string) *
 	return conn
 }
 
+// readCommand skips non-command traffic (hello_ok, config push, ping) so
+// tests keep working as the bridge grows more notification messages.
+func readCommand(t *testing.T, conn *websocket.Conn) Command {
+	t.Helper()
+	for i := 0; i < 10; i++ {
+		var command Command
+		if err := conn.ReadJSON(&command); err != nil {
+			t.Fatal(err)
+		}
+		if command.Type == "command" && command.ID != "" {
+			return command
+		}
+	}
+	t.Fatal("no command message received")
+	return Command{}
+}
+
 func TestWebSocketCommandRoundTrip(t *testing.T) {
 	s, ts := testHTTPServer(t)
 	conn := dialExtension(t, s, ts, s.cfg.AuthToken)
@@ -143,10 +160,7 @@ func TestWebSocketCommandRoundTrip(t *testing.T) {
 	defer cancel()
 	resultCh := make(chan CommandResult, 1)
 	go func() { resultCh <- s.hub.Call(ctx, "list", "", nil) }()
-	var command Command
-	if err := conn.ReadJSON(&command); err != nil {
-		t.Fatal(err)
-	}
+	command := readCommand(t, conn)
 	if command.Action != "list" || command.ID == "" {
 		t.Fatalf("command = %#v", command)
 	}
@@ -226,10 +240,7 @@ func TestOldConnectionCannotFailReplacementCommands(t *testing.T) {
 	defer cancel()
 	resultCh := make(chan CommandResult, 1)
 	go func() { resultCh <- s.hub.Call(ctx, "list", "", nil) }()
-	var command Command
-	if err := newConn.ReadJSON(&command); err != nil {
-		t.Fatal(err)
-	}
+	command := readCommand(t, newConn)
 	_ = newConn.WriteJSON(CommandResult{Type: "result", ID: command.ID, OK: true, Data: map[string]any{"ok": true}})
 	if result := <-resultCh; !result.OK {
 		t.Fatalf("replacement command failed: %#v", result)
@@ -247,5 +258,124 @@ func TestHubTimeoutAndDisconnected(t *testing.T) {
 	result = h.Call(ctx, "wait_human", "ext_1", nil)
 	if result.Code != CodeExtensionDisconnected && result.Code != CodeHumanWaitTimeout {
 		t.Fatalf("unexpected code = %d", result.Code)
+	}
+}
+
+func TestHelloPushesIdleConfig(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	s.hub.SetIdleCloseMS(123000)
+	conn := dialExtension(t, s, ts, s.cfg.AuthToken)
+	var msg map[string]any
+	if err := conn.ReadJSON(&msg); err != nil {
+		t.Fatal(err)
+	}
+	if msg["type"] != "config" || msg["idle_close_ms"] != float64(123000) {
+		t.Fatalf("config push = %#v", msg)
+	}
+}
+
+func TestCloseAllAndConfigEndpoints(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	conn := dialExtension(t, s, ts, s.cfg.AuthToken)
+	// 先消费 hello 后的首次 config 推送，再测运行期更新
+	var helloCfg map[string]any
+	if err := conn.ReadJSON(&helloCfg); err != nil || helloCfg["type"] != "config" {
+		t.Fatalf("hello config push = %#v err=%v", helloCfg, err)
+	}
+
+	// /v1/config：更新空闲阈值并推送到扩展
+	body := bytes.NewReader([]byte(`{"idle_close_ms": 45000}`))
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/config", body)
+	req.Header.Set("Authorization", "Bearer "+s.cfg.AuthToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope Envelope
+	_ = json.NewDecoder(resp.Body).Decode(&envelope)
+	resp.Body.Close()
+	if envelope.Code != CodeOK || s.hub.IdleCloseMS() != 45000 || s.cfg.ManagedIdleCloseMS != 45000 {
+		t.Fatalf("config response = %#v hub=%d", envelope, s.hub.IdleCloseMS())
+	}
+	var pushed map[string]any
+	if err := conn.ReadJSON(&pushed); err != nil {
+		t.Fatal(err)
+	}
+	if pushed["type"] != "config" || pushed["idle_close_ms"] != float64(45000) {
+		t.Fatalf("config push = %#v", pushed)
+	}
+
+	// /v1/config：越界拒绝
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/v1/config", bytes.NewReader([]byte(`{"idle_close_ms": -1}`)))
+	req.Header.Set("Authorization", "Bearer "+s.cfg.AuthToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope = Envelope{}
+	_ = json.NewDecoder(resp.Body).Decode(&envelope)
+	resp.Body.Close()
+	if envelope.Code != CodeInvalidParam {
+		t.Fatalf("out-of-range idle_close_ms code = %d", envelope.Code)
+	}
+
+	// /v1/status 暴露阈值
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/v1/status", bytes.NewReader([]byte(`{}`)))
+	req.Header.Set("Authorization", "Bearer "+s.cfg.AuthToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope = Envelope{}
+	_ = json.NewDecoder(resp.Body).Decode(&envelope)
+	resp.Body.Close()
+	if data, _ := envelope.Data.(map[string]any); data["managed_idle_close_ms"] != float64(45000) {
+		t.Fatalf("status idle_close_ms = %#v", envelope.Data)
+	}
+
+	// /v1/pages/close-all：无 page_id，直通扩展
+	resultCh := make(chan Envelope, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/pages/close-all", bytes.NewReader([]byte(`{}`)))
+		req.Header.Set("Authorization", "Bearer "+s.cfg.AuthToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		var env Envelope
+		_ = json.NewDecoder(resp.Body).Decode(&env)
+		resp.Body.Close()
+		resultCh <- env
+	}()
+	command := readCommand(t, conn)
+	if command.Action != "close_all" || command.PageID != "" {
+		t.Fatalf("close_all command = %#v", command)
+	}
+	_ = conn.WriteJSON(CommandResult{Type: "result", ID: command.ID, OK: true, Data: map[string]any{"closed": 3}})
+	env := <-resultCh
+	if env.Code != CodeOK || env.Data.(map[string]any)["closed"] != float64(3) {
+		t.Fatalf("close-all response = %#v", env)
+	}
+}
+
+func TestValidateIdleCloseRange(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.AuthToken = strings.Repeat("x", 32)
+	cfg.ManagedIdleCloseMS = -1
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("negative idle close accepted")
+	}
+	cfg.ManagedIdleCloseMS = 24*60*60*1000 + 1
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("oversized idle close accepted")
+	}
+	cfg.ManagedIdleCloseMS = 0
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("disabled idle close rejected: %v", err)
+	}
+	if DefaultConfig().ManagedIdleCloseMS != DefaultManagedIdleCloseMS {
+		t.Fatalf("default idle close = %d", DefaultConfig().ManagedIdleCloseMS)
 	}
 }

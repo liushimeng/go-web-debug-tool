@@ -28,10 +28,42 @@ type Hub struct {
 	remoteAddr       string
 	pending          map[string]chan CommandResult
 	closeOnce        sync.Once
+	idleCloseMS      int64
 }
 
 func NewHub() *Hub {
 	return &Hub{pending: make(map[string]chan CommandResult)}
+}
+
+// SetIdleCloseMS stores the managed-tab idle timeout that is pushed to the
+// extension on every (re)connect and whenever it changes at runtime.
+func (h *Hub) SetIdleCloseMS(ms int) {
+	h.mu.Lock()
+	h.idleCloseMS = int64(ms)
+	h.mu.Unlock()
+}
+
+func (h *Hub) IdleCloseMS() int64 {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.idleCloseMS
+}
+
+func (h *Hub) configMessage() map[string]any {
+	return map[string]any{"type": "config", "idle_close_ms": h.IdleCloseMS()}
+}
+
+// Notify sends a non-command message to the connected extension. It is
+// fire-and-forget: a disconnected extension simply misses it and receives
+// the same configuration again after its next hello.
+func (h *Hub) Notify(value any) error {
+	h.mu.RLock()
+	conn := h.conn
+	h.mu.RUnlock()
+	if conn == nil {
+		return errors.New("extension disconnected")
+	}
+	return h.writeJSON(conn, value)
 }
 
 type extensionHello struct {
@@ -55,6 +87,9 @@ func (h *Hub) Run(conn *websocket.Conn, expectedToken string) error {
 	if err := h.writeJSON(conn, map[string]any{"type": "hello_ok", "extension_id": hello.ExtensionID}); err != nil {
 		return err
 	}
+	// Push the managed-tab idle policy right after authentication so a
+	// Service Worker that restarted after memory eviction gets it again.
+	_ = h.writeJSON(conn, h.configMessage())
 
 	h.mu.Lock()
 	old := h.conn

@@ -23,10 +23,11 @@ const fullPageLookTimeoutMS = 180000
 
 // Server exposes the local REST API and the extension-only websocket endpoint.
 type Server struct {
-	cfg    *Config
-	logger *log.Logger
-	hub    *Hub
-	http   *http.Server
+	cfg        *Config
+	configPath string
+	logger     *log.Logger
+	hub        *Hub
+	http       *http.Server
 }
 
 func NewServer(cfg *Config, logger *log.Logger) *Server {
@@ -34,6 +35,7 @@ func NewServer(cfg *Config, logger *log.Logger) *Server {
 		logger = log.New(io.Discard, "", 0)
 	}
 	s := &Server{cfg: cfg, logger: logger, hub: NewHub()}
+	s.hub.SetIdleCloseMS(cfg.ManagedIdleCloseMS)
 	mux := http.NewServeMux()
 	mux.Handle("POST /v1/status", s.authorized(s.handleStatus))
 	mux.Handle("POST /v1/pages/list", s.authorized(s.handleList))
@@ -42,6 +44,8 @@ func NewServer(cfg *Config, logger *log.Logger) *Server {
 	mux.Handle("POST /v1/pages/look", s.authorized(s.handleLook))
 	mux.Handle("POST /v1/pages/close", s.authorized(s.handleClose))
 	mux.Handle("POST /v1/pages/wait-human", s.authorized(s.handleWaitHuman))
+	mux.Handle("POST /v1/pages/close-all", s.authorized(s.handleCloseAll))
+	mux.Handle("POST /v1/config", s.authorized(s.handleConfig))
 	mux.HandleFunc("POST /v1/extension/bootstrap", s.handleBootstrap)
 	mux.HandleFunc("OPTIONS /v1/extension/bootstrap", s.handleBootstrapPreflight)
 	mux.HandleFunc("GET /v1/extension/ws", s.handleWebSocket)
@@ -64,6 +68,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 }
 
 func (s *Server) Hub() *Hub { return s.hub }
+
+// SetConfigPath lets /v1/config persist runtime changes next to the loaded file.
+func (s *Server) SetConfigPath(path string) { s.configPath = path }
 
 func (s *Server) hostGuard(next http.Handler) http.Handler {
 	expected := net.JoinHostPort(s.cfg.ListenHost, strconv.Itoa(s.cfg.ListenPort))
@@ -103,6 +110,46 @@ func (s *Server) authorized(next http.HandlerFunc) http.Handler {
 func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	data := s.hub.Status()
 	data["server_time"] = time.Now().UTC().Format(time.RFC3339)
+	data["managed_idle_close_ms"] = s.hub.IdleCloseMS()
+	writeOK(w, data)
+}
+
+// handleCloseAll closes every managed tab in one round trip. Pipelines call
+// it in their finally-block so a crash or an early exit never leaves tabs
+// (and the memory they hold) behind.
+func (s *Server) handleCloseAll(w http.ResponseWriter, r *http.Request) {
+	s.call(w, r, "close_all", "", nil)
+}
+
+// handleConfig updates the managed-tab idle timeout at runtime and pushes it
+// to the extension; the value is also written back to the config file so a
+// bridge restart keeps it.
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+	var req configRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.IdleCloseMS == nil {
+		writeErr(w, CodeInvalidParam, "idle_close_ms is required")
+		return
+	}
+	ms := *req.IdleCloseMS
+	if ms < 0 || ms > 24*60*60*1000 {
+		writeErr(w, CodeInvalidParam, "idle_close_ms must be in 0..86400000 (0 disables)")
+		return
+	}
+	s.hub.SetIdleCloseMS(ms)
+	s.cfg.ManagedIdleCloseMS = ms
+	err := s.hub.Notify(s.hub.configMessage())
+	data := map[string]any{"idle_close_ms": ms, "extension_notified": err == nil}
+	if s.configPath != "" {
+		if werr := writeConfig(s.configPath, s.cfg); werr != nil {
+			data["config_saved"] = false
+			data["config_error"] = werr.Error()
+		} else {
+			data["config_saved"] = true
+		}
+	}
 	writeOK(w, data)
 }
 

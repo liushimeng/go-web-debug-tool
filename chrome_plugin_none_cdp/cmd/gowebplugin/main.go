@@ -47,6 +47,7 @@ func main() {
 
 	logger := log.New(os.Stderr, "gowebplugin: ", log.LstdFlags)
 	server := bridge.NewServer(cfg, logger)
+	server.SetConfigPath(configPath)
 	errCh := make(chan error, 1)
 	go func() { errCh <- server.Start() }()
 	sigCh := make(chan os.Signal, 1)

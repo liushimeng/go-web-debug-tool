@@ -204,13 +204,14 @@ func writeMCP(writer *bufio.Writer, response mcpResponse) error {
 }
 
 var toolPaths = map[string]string{
-	"plugin_status":       "/v1/status",
-	"plugin_list_pages":   "/v1/pages/list",
-	"plugin_new_page":     "/v1/pages/new",
-	"plugin_control_page": "/v1/pages/control",
-	"plugin_look_page":    "/v1/pages/look",
-	"plugin_close_page":   "/v1/pages/close",
-	"plugin_wait_human":   "/v1/pages/wait-human",
+	"plugin_status":          "/v1/status",
+	"plugin_list_pages":      "/v1/pages/list",
+	"plugin_new_page":        "/v1/pages/new",
+	"plugin_control_page":    "/v1/pages/control",
+	"plugin_look_page":       "/v1/pages/look",
+	"plugin_close_page":      "/v1/pages/close",
+	"plugin_wait_human":      "/v1/pages/wait-human",
+	"plugin_close_all_pages": "/v1/pages/close-all",
 }
 
 func toolDefinitions() []map[string]any {

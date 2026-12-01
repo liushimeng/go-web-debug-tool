@@ -15,28 +15,95 @@ const cancelledCommands = new Set();
 const activeCommands = new Set();
 const pageQueues = new Map();
 let managedTabs = new Set();
+// 资源回收：每个受管标签记录最近一次被命令触碰的时间；超过 idleCloseMS 未被触碰且无在途命令的
+// 标签由空闲扫描自动关闭，避免采集脚本崩溃 / 提前退出后遗留标签页与内存。
+const lastUsed = new Map();
+const DEFAULT_IDLE_CLOSE_MS = 15 * 60 * 1000;
+let idleCloseMS = DEFAULT_IDLE_CLOSE_MS;
+const IDLE_ALARM = "gowebplugin_idle_close";
+const busyTabs = new Set();
+let groupChain = Promise.resolve();
 const managedLoaded = (async () => {
-  const stored = await chrome.storage.local.get("managed_tab_ids");
+  const stored = await chrome.storage.local.get(["managed_tab_ids", "idle_close_ms"]);
   managedTabs = new Set(stored.managed_tab_ids || []);
+  if (Number.isInteger(stored.idle_close_ms) && stored.idle_close_ms >= 0) idleCloseMS = stored.idle_close_ms;
+  ensureIdleAlarm();
 })();
+
+function touch(id) {
+  if (id === undefined || id === null) return;
+  const numericID = typeof id === "number" ? id : Number(/^ext_(\d+)$/.exec(String(id))?.[1]);
+  if (Number.isInteger(numericID)) lastUsed.set(numericID, Date.now());
+}
+
+function ensureIdleAlarm() {
+  if (!chrome.alarms) return;
+  chrome.alarms.get(IDLE_ALARM, (alarm) => {
+    if (!alarm) chrome.alarms.create(IDLE_ALARM, { periodInMinutes: 1 });
+  });
+}
+
+async function sweepIdleTabs() {
+  if (!idleCloseMS) return;
+  await managedLoaded;
+  const now = Date.now();
+  const doomed = [];
+  for (const id of managedTabs) {
+    if (busyTabs.has(pageID(id))) continue;
+    const idle = now - (lastUsed.get(id) || 0);
+    if (idle >= idleCloseMS) doomed.push(id);
+  }
+  if (!doomed.length) return 0;
+  // 只关仍存在的受管标签；用户已手动关掉的由 onRemoved 清理
+  const tabs = await chrome.tabs.query({});
+  const present = new Set(tabs.map((tab) => tab.id));
+  const targets = doomed.filter((id) => present.has(id));
+  if (targets.length) await chrome.tabs.remove(targets).catch(() => {});
+  for (const id of doomed) {
+    managedTabs.delete(id);
+    lastUsed.delete(id);
+  }
+  await saveManagedTabs();
+  chrome.storage.local.set({ bridge_last_idle_close: JSON.stringify({ at: new Date().toISOString(), closed: doomed.length }) });
+  return doomed.length;
+}
+
+async function closeAllManaged() {
+  await managedLoaded;
+  const tabs = await chrome.tabs.query({});
+  const present = new Set(tabs.map((tab) => tab.id));
+  const targets = [...managedTabs].filter((id) => present.has(id));
+  const closed = targets.length;
+  if (targets.length) await chrome.tabs.remove(targets).catch(() => {});
+  managedTabs = new Set();
+  lastUsed.clear();
+  await saveManagedTabs();
+  return { closed, page_ids: targets.map(pageID) };
+}
 
 async function saveManagedTabs() {
   await chrome.storage.local.set({ managed_tab_ids: [...managedTabs] });
 }
 
-async function updateManagedGroup(id) {
-  const tab = await chrome.tabs.get(id);
-  const siblings = await chrome.tabs.query({ windowId: tab.windowId });
-  const tabIds = siblings.filter((item) => managedTabs.has(item.id)).map((item) => item.id);
-  if (!tabIds.length) return null;
-  const groupId = await chrome.tabs.group({ tabIds });
-  const group = await chrome.tabGroups.update(groupId, { title: "GoWebDebugTool", color: "red", collapsed: false });
-  return { group_id: groupId, title: group.title, color: group.color, window_id: tab.windowId };
+// 多个采集器并发建页时，同一窗口的 group/update 会互相拆台（「No group with id」），用 promise 链串行化。
+function updateManagedGroup(id) {
+  const run = groupChain.catch(() => {}).then(async () => {
+    const tab = await chrome.tabs.get(id);
+    const siblings = await chrome.tabs.query({ windowId: tab.windowId });
+    const tabIds = siblings.filter((item) => managedTabs.has(item.id)).map((item) => item.id);
+    if (!tabIds.length) return null;
+    const groupId = await chrome.tabs.group({ tabIds });
+    const group = await chrome.tabGroups.update(groupId, { title: "GoWebDebugTool", color: "red", collapsed: false });
+    return { group_id: groupId, title: group.title, color: group.color, window_id: tab.windowId };
+  });
+  groupChain = run;
+  return run;
 }
 
 async function markManaged(id) {
   await managedLoaded;
   managedTabs.add(id);
+  touch(id);
   await saveManagedTabs();
   return updateManagedGroup(id);
 }
@@ -62,6 +129,7 @@ async function getTab(id) {
     tab = await chrome.tabs.get(numericID);
   } catch (error) {
     managedTabs.delete(numericID);
+    lastUsed.delete(numericID);
     await saveManagedTabs();
     error.code = 2000;
     throw error;
@@ -72,6 +140,7 @@ async function getTab(id) {
     error.transient = !tab.url || tab.url === "about:blank";
     throw error;
   }
+  touch(numericID);
   return tab;
 }
 
@@ -249,10 +318,11 @@ async function listPages() {
       page_id: pageID(tab.id), title: tab.title || "", url: tab.url,
       active: !!tab.active, window_id: tab.windowId, status: tab.status,
       managed: true, group_id: group?.group_id ?? -1,
+      idle_ms: Math.max(0, Date.now() - (lastUsed.get(tab.id) || 0)), busy: busyTabs.has(pageID(tab.id)),
       group_title: group?.title || "", group_color: group?.color || "",
     };
   });
-  return { pages, managed_groups: groups };
+  return { pages, managed_groups: groups, idle_close_ms: idleCloseMS };
 }
 
 async function activateTab(id) {
@@ -457,8 +527,11 @@ async function handleCommand(command) {
       await getTab(id);
       await chrome.tabs.remove(tabID(id));
       managedTabs.delete(tabID(id));
+      lastUsed.delete(tabID(id));
       await saveManagedTabs();
       return { closed: true, page_id: id };
+    case "close_all":
+      return closeAllManaged();
     case "detach": {
       const numericID = tabID(id);
       const result = await applyBadge(numericID, true);
@@ -532,11 +605,16 @@ async function handleCommand(command) {
 }
 
 function dispatchCommand(command) {
-  if (["list", "new", "wait_human"].includes(command.action)) return handleCommand(command);
+  if (["list", "new", "close_all"].includes(command.action)) return handleCommand(command);
   const key = command.page_id || "browser";
+  if (command.page_id) busyTabs.add(command.page_id);
   const previous = pageQueues.get(key) || Promise.resolve();
   const run = previous.catch(() => {}).then(() => handleCommand(command));
   const tracked = run.finally(() => {
+    if (command.page_id) {
+      busyTabs.delete(command.page_id);
+      touch(command.page_id);
+    }
     if (pageQueues.get(key) === tracked) pageQueues.delete(key);
   });
   pageQueues.set(key, tracked);
@@ -584,6 +662,14 @@ async function connect() {
         socketAuthenticated = true;
         reconnectDelay = 1000;
         chrome.storage.local.set({ bridge_connected: true, bridge_last_error: "" });
+        return;
+      }
+      if (message.type === "config") {
+        if (Number.isInteger(message.idle_close_ms) && message.idle_close_ms >= 0) {
+          idleCloseMS = message.idle_close_ms;
+          chrome.storage.local.set({ idle_close_ms: idleCloseMS });
+          ensureIdleAlarm();
+        }
         return;
       }
       if (message.type === "ping") {
@@ -643,10 +729,17 @@ chrome.tabs.onUpdated.addListener((id, changeInfo) => {
 });
 chrome.tabs.onRemoved.addListener((id) => {
   managedLoaded.then(() => {
+    lastUsed.delete(id);
     if (managedTabs.delete(id)) return saveManagedTabs();
     return undefined;
   });
 });
+
+if (chrome.alarms) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === IDLE_ALARM) sweepIdleTabs().catch(() => {});
+  });
+}
 
 chrome.tabs.onAttached.addListener((id) => {
   managedLoaded.then(() => {
