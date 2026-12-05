@@ -1,0 +1,622 @@
+// chrome_plugin_none_cdp/tests/service_worker.test.js
+// Service Worker 行为测试：把真实的 service_worker.js 载入 vm 沙箱，chrome.* 与 WebSocket 全部用桩替换，
+// 不依赖真实 Chrome，也不访问任何网站。
+//
+//   node --test chrome_plugin_none_cdp/tests/service_worker.test.js
+//
+// 标签页模型（与真实 Chrome 一致）：新建标签页的文档尚未提交时 url 为空，目标地址只在 pendingUrl 里；
+// 每个标签页带一条按时间推进的状态序列（timeline），get / query 时结算到期状态，
+// 用来模拟「加载中」「正常提交」「停在 Chrome 错误页」「导航迟迟不开始 / 不提交」等情况。
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const read = (name) => readFileSync(path.join(HERE, "..", name), "utf8");
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const UNREACHABLE = "https://unreachable.invalid/path?q=1";
+const HEALTHY = "https://healthy.example.org/article?id=7";
+// Chrome 在错误页上拒绝脚本注入时的报错文案
+const errorPageMessage = (url) => `Frame with ID 0 is showing error page in: ${new URL(url).hostname}. Extensions cannot access it.`;
+const errorPage = (url, after = 120) => ({
+  steps: [{ after, url, status: "complete", errorPage: true, documentId: "error-page", title: "unreachable.invalid" }],
+});
+const healthyPage = (url, title, documentID, after = 0) => ({
+  steps: [{ after, url, status: "complete", errorPage: false, documentId: documentID, title }],
+});
+// 每个用例一个沙箱；用例结束后清掉 Service Worker 留下的定时器（重连退避、空闲扫描），
+// 否则失败用例留下的无限重连会让测试进程无法退出。
+const harnesses = [];
+
+test.afterEach(() => {
+  while (harnesses.length) harnesses.pop().dispose();
+});
+
+class MockWebSocket {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
+  static sockets = [];
+
+  constructor(url) {
+    this.url = url;
+    this.readyState = MockWebSocket.CONNECTING;
+    this.sent = [];
+    MockWebSocket.sockets.push(this);
+    queueMicrotask(() => {
+      this.readyState = MockWebSocket.OPEN;
+      if (this.onopen) this.onopen();
+    });
+  }
+
+  send(data) {
+    this.sent.push(JSON.parse(data));
+  }
+
+  close() {
+    this.readyState = MockWebSocket.CLOSED;
+  }
+}
+
+function createHarness() {
+  const tabs = new Map();
+  const store = {};
+  const sockets = [];
+  const timers = new Set();
+  const removed = [];
+  const reloads = { count: 0 };
+  let nextTabID = 11;
+  let nextGroupID = 100;
+  let nextCommandID = 0;
+  const manifest = JSON.parse(read("manifest.json"));
+  // 每种导航之后标签页如何变化，由各测试用例按需改写：
+  // { steps: [{ after, url?, status?, errorPage?, documentId?, title?, matched? }], keepStatus? }
+  // keepStatus=true 表示导航还没真正开始（旧页面 / 旧错误页原样停留，status 不变）。
+  const plans = {
+    create: (url) => errorPage(url),
+    navigate: (url) => errorPage(url, 150),
+    reload: (tab) => healthyPage(tab.url, "Recovered", `doc-${tab.id}-reloaded`, 100),
+    back: (tab) => healthyPage(tab.url, "Back", `doc-${tab.id}-back`, 100),
+    forward: (tab) => healthyPage(tab.url, "Forward", `doc-${tab.id}-forward`, 100),
+  };
+
+  const settle = () => {
+    const now = Date.now();
+    for (const tab of tabs.values()) {
+      while (tab.timeline.length && tab.epoch + tab.timeline[0].after <= now) {
+        const step = tab.timeline.shift();
+        for (const key of ["url", "status", "errorPage", "documentId", "title", "matched"]) {
+          if (key in step) tab[key] = step[key];
+        }
+        if ("url" in step) tab.pendingUrl = undefined;
+      }
+    }
+  };
+  const snapshot = (tab) => {
+    settle();
+    const { timeline, epoch, ...rest } = tab;
+    return { ...rest };
+  };
+  const begin = (tab, { steps, keepStatus }) => {
+    tab.epoch = Date.now();
+    tab.timeline = steps.map((step) => ({ ...step }));
+    if (!keepStatus) tab.status = "loading";
+  };
+  const operationResult = (tab, request) => {
+    switch (request.op) {
+      case "ping":
+        return { ok: true, url: tab.url, ready_state: "complete" };
+      case "page_meta":
+        return { url: tab.url, title: `GoWebDebugTool | ${tab.title}`, ready_state: "complete", text_preview: "" };
+      case "badge":
+        return { title: `GoWebDebugTool | ${tab.title}`, managed: true, observing: true };
+      case "check":
+        return {
+          matched: tab.matched === true, failures: tab.matched ? [] : ["selector not found"],
+          url: tab.url, ready_state: "complete",
+        };
+      default:
+        throw new Error(`unexpected page operation in test: ${request.op}`);
+    }
+  };
+
+  const listener = () => ({ addListener() {} });
+  const chrome = {
+    storage: {
+      local: {
+        async get(keys) {
+          const out = {};
+          for (const key of [].concat(keys ?? [])) if (key in store) out[key] = store[key];
+          return out;
+        },
+        async set(values) {
+          Object.assign(store, values);
+        },
+      },
+    },
+    runtime: {
+      id: "testextensionid",
+      getManifest: () => manifest,
+      getPlatformInfo: (callback) => callback({ os: "test" }),
+      reload: () => { reloads.count += 1; },
+      onStartup: listener(),
+      onInstalled: listener(),
+      onMessage: listener(),
+    },
+    alarms: {
+      get: (name, callback) => callback(undefined),
+      create() {},
+      onAlarm: listener(),
+    },
+    windows: { async update() {} },
+    tabGroups: {
+      async update(groupID, properties) {
+        return { id: groupID, ...properties };
+      },
+      async query() {
+        return [];
+      },
+    },
+    tabs: {
+      async query(query = {}) {
+        settle();
+        return [...tabs.values()]
+          .filter((tab) => query.windowId === undefined || tab.windowId === query.windowId)
+          .map(snapshot);
+      },
+      async get(id) {
+        settle();
+        const tab = tabs.get(id);
+        if (!tab) throw new Error(`No tab with id: ${id}.`);
+        return snapshot(tab);
+      },
+      async create({ url = "about:blank", active = true } = {}) {
+        // 新建标签页的文档尚未提交：url 为空，目标地址只在 pendingUrl 里（与真实 Chrome 一致）
+        const tab = {
+          id: nextTabID++, url: "", status: "complete", title: "", active, windowId: 1,
+          documentId: "blank", errorPage: false, timeline: [], epoch: 0, pendingUrl: undefined, matched: false,
+        };
+        tabs.set(tab.id, tab);
+        if (/^https?:\/\//.test(url)) {
+          tab.pendingUrl = url;
+          begin(tab, plans.create(url));
+        }
+        return snapshot(tab);
+      },
+      async update(id, properties) {
+        const tab = tabs.get(id);
+        if (!tab) throw new Error(`No tab with id: ${id}.`);
+        if (properties.url !== undefined) {
+          // 提交之前 tab.url 仍是旧地址，新地址只出现在 pendingUrl
+          tab.pendingUrl = properties.url;
+          begin(tab, plans.navigate(properties.url));
+        }
+        if (properties.active !== undefined) tab.active = properties.active;
+        return snapshot(tab);
+      },
+      async reload(id) {
+        const tab = tabs.get(id);
+        if (!tab) throw new Error(`No tab with id: ${id}.`);
+        begin(tab, plans.reload(tab));
+        return snapshot(tab);
+      },
+      async goBack(id) {
+        const tab = tabs.get(id);
+        if (!tab) throw new Error(`No tab with id: ${id}.`);
+        begin(tab, plans.back(tab));
+        return snapshot(tab);
+      },
+      async goForward(id) {
+        const tab = tabs.get(id);
+        if (!tab) throw new Error(`No tab with id: ${id}.`);
+        begin(tab, plans.forward(tab));
+        return snapshot(tab);
+      },
+      async remove(ids) {
+        const doomed = [].concat(ids).filter((id) => tabs.has(id));
+        for (const id of doomed) tabs.delete(id);
+        removed.push(...doomed);
+      },
+      async group({ tabIds }) {
+        const groupID = nextGroupID++;
+        for (const id of tabIds) tabs.get(id).groupId = groupID;
+        return groupID;
+      },
+      onUpdated: listener(),
+      onRemoved: listener(),
+      onAttached: listener(),
+    },
+    scripting: {
+      async executeScript({ target, func, args = [] }) {
+        const tab = tabs.get(target.tabId);
+        if (!tab) throw new Error(`No tab with id: ${target.tabId}.`);
+        settle();
+        // 错误页（chrome-error://chromewebdata/）拒绝一切脚本注入
+        if (tab.errorPage) throw new Error(errorPageMessage(tab.url));
+        const request = args[0];
+        if (func.name === "pageOperation") {
+          tab.injections = (tab.injections || 0) + 1;
+          return [{ result: operationResult(tab, request), documentId: tab.documentId }];
+        }
+        return [{ result: await func(...args), documentId: tab.documentId }];
+      },
+    },
+  };
+
+  const later = (fn, ms) => {
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      fn();
+    }, ms);
+    timers.add(timer);
+    return timer;
+  };
+  const never = (timer) => {
+    timers.delete(timer);
+    clearTimeout(timer);
+  };
+  const every = (fn, ms) => {
+    const timer = setInterval(fn, ms);
+    timers.add(timer);
+    return timer;
+  };
+  const harness = {
+    tabs, store, sockets, plans, removed, reloads, command: null, context: null,
+    dispose: () => {
+      for (const timer of timers) {
+        clearTimeout(timer);
+        clearInterval(timer);
+      }
+      timers.clear();
+    },
+  };
+  MockWebSocket.sockets = sockets;
+  harnesses.push(harness);
+  const context = vm.createContext({
+    chrome,
+    console,
+    WebSocket: MockWebSocket,
+    fetch: async () => ({
+      ok: true,
+      json: async () => ({ code: 0, data: { ws_url: "ws://127.0.0.1:29100/v1/extension/ws", token: "test-token" } }),
+    }),
+    importScripts: (...names) => {
+      for (const name of names) vm.runInContext(read(name), context, { filename: name });
+    },
+    setTimeout: later,
+    clearTimeout: never,
+    setInterval: every,
+    clearInterval: never,
+    AbortController,
+    URL,
+  });
+  harness.context = context;
+  // 直接走扩展内部的命令入口，等价于桥接经 WebSocket 下发的 command
+  harness.command = (action, params = {}, pageID) => context.dispatchCommand({
+    type: "command", id: `cmd-${++nextCommandID}`, action, page_id: pageID, params,
+  });
+  vm.runInContext(read("service_worker.js"), context, { filename: "service_worker.js" });
+  return harness;
+}
+
+// vm 沙箱里的 Promise / Object 属于另一个 realm：Promise 转成宿主结果对象再断言
+async function outcome(promise) {
+  try {
+    return { ok: true, value: await promise };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
+// 对象先经 JSON 转到宿主 realm，deepEqual 才不会因原型不同而失败
+const plain = (value) => JSON.parse(JSON.stringify(value));
+const tabNumberOf = (pageID) => Number(pageID.slice(4));
+const listedPages = async (harness) => plain((await harness.command("list")).pages);
+
+async function bridgeReady(harness) {
+  for (let round = 0; round < 200 && !harness.sockets.length; round += 1) await sleep(10);
+  const socket = harness.sockets[0];
+  assert.ok(socket, "service worker did not connect to the bridge");
+  await sleep(0);
+  socket.onmessage({ data: JSON.stringify({ type: "hello_ok" }) });
+  return socket;
+}
+
+const idleOf = async (harness, pageID) => {
+  const listed = await harness.command("list");
+  return listed.pages.find((page) => page.page_id === pageID).idle_ms;
+};
+
+// 打开一个停在 Chrome 错误页上的受管标签页，返回 page_id。
+// new 失败的标签页会被扩展自动关闭，所以这里从一个正常页导航过去。
+async function openErrorPage(harness) {
+  harness.plans.create = (url) => healthyPage(url, "Healthy", "doc-0");
+  const opened = await harness.command("new", { url: HEALTHY });
+  const failed = await outcome(harness.command("navigate", { url: UNREACHABLE }, opened.page_id));
+  assert.equal(failed.error?.code, 2004);
+  return opened.page_id;
+}
+
+test("new: navigation that ends on Chrome's error page fails fast with code 2004", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const started = Date.now();
+  const failed = await outcome(harness.command("new", { url: UNREACHABLE, timeout_ms: 30000 }));
+  assert.equal(failed.ok, false);
+  assert.equal(failed.error.code, 2004);
+  assert.match(
+    failed.error.message,
+    /^new failed: the tab is showing Chrome's error page for https:\/\/unreachable\.invalid\/path\?q=1 - the site is unreachable/,
+  );
+  assert.equal(failed.error.data.reason, "error_page");
+  assert.equal(failed.error.data.url, UNREACHABLE);
+  assert.match(failed.error.data.page_id, /^ext_\d+$/);
+  assert.ok(Date.now() - started < 5000, "must fail long before the 30 s navigation timeout");
+  // 调用方拿不到 page_id、无从关闭：失败的标签页由扩展直接关掉
+  assert.deepEqual(harness.removed, [tabNumberOf(failed.error.data.page_id)]);
+  assert.deepEqual(await listedPages(harness), []);
+});
+
+test("new: an error page that is already showing when the first poll runs still reports 2004", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  harness.plans.create = (url) => errorPage(url, 0);
+  const failed = await outcome(harness.command("new", { url: UNREACHABLE }));
+  assert.equal(failed.error?.code, 2004);
+  assert.equal(harness.removed.length, 1);
+});
+
+test("new: keep_failed=true leaves the failed tab open for manual inspection", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const failed = await outcome(harness.command("new", { url: UNREACHABLE, keep_failed: true }));
+  assert.equal(failed.error?.code, 2004);
+  assert.equal(harness.removed.length, 0);
+  const listed = await listedPages(harness);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].page_id, failed.error.data.page_id);
+  assert.equal(listed[0].url, UNREACHABLE);
+  assert.equal(listed[0].committed, true);
+});
+
+test("new_tab: waits for the load even though the new tab has no committed URL yet", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  harness.plans.create = (url) => healthyPage(url, "Parent", "doc-parent");
+  const pageID = await harness.command("new", { url: HEALTHY });
+  harness.plans.create = (url) => healthyPage(url, "Spawned", "doc-spawn", 150);
+  const spawned = await harness.command("new_tab", { url: "https://spawned.example.com/next" }, pageID);
+  assert.equal(spawned.load_timeout, false);
+  assert.equal(spawned.final_url, "https://spawned.example.com/next");
+  assert.equal(spawned.title, "GoWebDebugTool | Spawned");
+  assert.notEqual(spawned.page_id, pageID);
+});
+
+test("new: a site that has not committed when the timeout passes reports 2101 with the page_id", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const slow = "https://slow-dns.example.net/report";
+  harness.plans.create = () => healthyPage(slow, "Slow", "doc-slow", 600000);
+  const started = Date.now();
+  const failed = await outcome(harness.command("new", { url: slow, timeout_ms: 1000 }));
+  assert.equal(failed.error?.code, 2101);
+  assert.equal(
+    failed.error.message,
+    "new did not commit within 1000 ms: the tab is still loading or the site is unreachable "
+    + "(slow DNS, connection timeout): https://slow-dns.example.net/report",
+  );
+  assert.deepEqual(plain(failed.error.data), {
+    reason: "not_committed", page_id: failed.error.data.page_id, timeout_ms: 1000, pending_url: slow,
+  });
+  assert.ok(Date.now() - started >= 1000);
+  // 标签页保持打开，并在列表里按目标地址可见：调用方可以继续等，也可以关闭
+  const listed = await listedPages(harness);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].page_id, failed.error.data.page_id);
+  assert.equal(listed[0].url, slow);
+  assert.equal(listed[0].committed, false);
+  assert.equal(listed[0].pending_url, slow);
+  assert.equal(listed[0].status, "loading");
+  const look = await outcome(harness.command("look", { info: "page_meta" }, listed[0].page_id));
+  assert.equal(look.error.code, 2000);
+  assert.equal(
+    look.error.message,
+    "tab has not committed an accessible HTTP/HTTPS page (status=loading, url=, pending_url=https://slow-dns.example.net/report)",
+  );
+});
+
+test("wait_for keeps waiting while the first navigation is still pending and matches once it commits", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const late = "https://late.example.net/article";
+  harness.plans.create = () => healthyPage(late, "Late", "doc-late", 1200);
+  const failed = await outcome(harness.command("new", { url: late, timeout_ms: 1000 }));
+  assert.equal(failed.error?.code, 2101);
+  harness.tabs.get(tabNumberOf(failed.error.data.page_id)).matched = true;
+  const waited = await harness.command(
+    "wait_for", { timeout_ms: 5000, ready: { ready_state: "complete" } }, failed.error.data.page_id);
+  assert.equal(waited.matched, true);
+  assert.equal(waited.waited, true);
+});
+
+test("close works on a tab whose navigation has not committed", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  harness.plans.create = () => healthyPage("https://never.example.org/", "Never", "doc-never", 600000);
+  const failed = await outcome(harness.command("new", { url: "https://never.example.org/", timeout_ms: 1000 }));
+  const pageID = failed.error.data.page_id;
+  assert.deepEqual(plain(await harness.command("close", {}, pageID)), { closed: true, page_id: pageID });
+  assert.deepEqual(await listedPages(harness), []);
+  const again = await outcome(harness.command("close", {}, pageID));
+  assert.equal(again.error.code, 2000);
+});
+
+test("commands issued on a tab that sits on an error page return 2004", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const pageID = await openErrorPage(harness);
+  const look = await outcome(harness.command("look", { info: "page_meta" }, pageID));
+  assert.equal(look.error.code, 2004);
+  assert.match(look.error.message, /^page is not accessible: the tab is showing Chrome's error page/);
+  const script = await outcome(harness.command("eval_js", { expression: "document.title" }, pageID));
+  assert.equal(script.error.code, 2004);
+  assert.match(script.error.message, /^eval_js is not available: the tab is showing Chrome's error page/);
+  const click = await outcome(harness.command("click", { selector: "#next" }, pageID));
+  assert.equal(click.error.code, 2004);
+});
+
+test("navigate: leaving a healthy page for an unreachable host fails fast with code 2004 and keeps the tab", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  harness.plans.create = (url) => healthyPage(url, "Healthy", "doc-1");
+  const opened = await harness.command("new", { url: HEALTHY });
+  assert.equal(opened.load_timeout, false);
+  assert.equal(opened.final_url, HEALTHY);
+  assert.equal(opened.title, "GoWebDebugTool | Healthy");
+  const started = Date.now();
+  const failed = await outcome(harness.command("navigate", { url: UNREACHABLE, timeout_ms: 30000 }, opened.page_id));
+  assert.equal(failed.error.code, 2004);
+  assert.match(failed.error.message, /^navigate failed: the tab is showing Chrome's error page for https:\/\/unreachable\.invalid/);
+  assert.equal(failed.error.data.page_id, opened.page_id);
+  assert.ok(Date.now() - started < 5000, "must fail long before the 30 s navigation timeout");
+  // 已有 page_id 的页面交给调用方决定去留，扩展不代为关闭
+  assert.equal(harness.removed.length, 0);
+  assert.equal((await listedPages(harness))[0].page_id, opened.page_id);
+});
+
+test("navigate: leaving a stale error page for a healthy site is not mistaken for a failure", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const pageID = await openErrorPage(harness);
+  // 新导航 300 ms 后才开始：这段时间标签页仍停在上一轮的旧错误页上
+  harness.plans.navigate = (url) => ({
+    keepStatus: true,
+    steps: [{ after: 300, status: "loading" }, ...healthyPage(url, "Healthy", "doc-2", 450).steps],
+  });
+  const navigated = await harness.command("navigate", { url: HEALTHY }, pageID);
+  assert.equal(navigated.load_timeout, false);
+  assert.equal(navigated.final_url, HEALTHY);
+  assert.equal(navigated.title, "GoWebDebugTool | Healthy");
+});
+
+test("navigate: a navigation that never starts on a stale error page fails after the grace period", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const pageID = await openErrorPage(harness);
+  harness.plans.navigate = () => ({ keepStatus: true, steps: [{ after: 600000, status: "loading" }] });
+  const started = Date.now();
+  const failed = await outcome(harness.command("navigate", { url: HEALTHY, timeout_ms: 30000 }, pageID));
+  assert.equal(failed.error?.code, 2004);
+  assert.ok(Date.now() - started >= 1500, "the grace period must be given to a late navigation");
+  assert.ok(Date.now() - started < 5000, "must fail long before the 30 s navigation timeout");
+});
+
+test("reload: a stale error page that recovers resolves normally", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const pageID = await openErrorPage(harness);
+  const reloaded = await harness.command("reload", {}, pageID);
+  assert.equal(reloaded.load_timeout, false);
+  assert.equal(reloaded.final_url, UNREACHABLE);
+  assert.equal(reloaded.title, "GoWebDebugTool | Recovered");
+});
+
+test("a page that is still loading when the timeout passes reports load_timeout, not 2004", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  harness.plans.create = (url) => healthyPage(url, "Healthy", "doc-1");
+  const opened = await harness.command("new", { url: HEALTHY });
+  harness.plans.navigate = (url) => healthyPage(url, "Slow", "doc-2", 600000);
+  const started = Date.now();
+  const slow = await harness.command("navigate", { url: "https://slow.example.net/", timeout_ms: 400 }, opened.page_id);
+  // 尚未提交：地址与标题仍是上一页的
+  assert.deepEqual(plain(slow), { page_id: opened.page_id, title: "Healthy", final_url: HEALTHY, load_timeout: true });
+  assert.ok(Date.now() - started >= 400);
+});
+
+test("wait_for: an error page is reported in the timeout message", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const pageID = await openErrorPage(harness);
+  const failed = await outcome(harness.command("wait_for", { timeout_ms: 1000, ready: { selector: "#list" } }, pageID));
+  assert.equal(failed.error.code, 2101);
+  assert.match(failed.error.message, /showing Chrome's error page/);
+  assert.equal(failed.error.data.last_error.includes("error page"), true);
+});
+
+test("list does not reset the idle timer; commands on a page do", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  harness.plans.create = (url) => healthyPage(url, "Healthy", "doc-1");
+  const opened = await harness.command("new", { url: HEALTHY });
+  const listed = (await harness.command("list")).pages.find((page) => page.page_id === opened.page_id);
+  assert.equal(listed.committed, true);
+  assert.equal(listed.pending_url, "");
+  await sleep(60);
+  const first = await idleOf(harness, opened.page_id);
+  await sleep(80);
+  const second = await idleOf(harness, opened.page_id);
+  assert.ok(first >= 40, `idle_ms should have grown since the page was opened, got ${first}`);
+  assert.ok(second >= first + 60, `list must not reset idle_ms, got ${first} then ${second}`);
+  await harness.command("look", { info: "page_meta" }, opened.page_id);
+  const third = await idleOf(harness, opened.page_id);
+  assert.ok(third < second, `a command on the page should reset idle_ms, got ${second} then ${third}`);
+});
+
+test("healthy pages keep working: navigation result, eval_js expression and awaited script", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  assert.equal(harness.context.pageOperation.name, "pageOperation");
+  harness.plans.create = (url) => healthyPage(url, "Healthy", "doc-1", 80);
+  const opened = await harness.command("new", { url: HEALTHY });
+  assert.equal(opened.load_timeout, false);
+  assert.equal(opened.title, "GoWebDebugTool | Healthy");
+  assert.deepEqual(plain(await harness.command("eval_js", { expression: "1 + 1" }, opened.page_id)), {
+    ok: true, result_type: "number", value_json: "2", truncated: false,
+  });
+  const awaited = await harness.command("eval_js", { script: "return await Promise.resolve(40 + 2);", await_promise: true }, opened.page_id);
+  assert.equal(awaited.value_json, "42");
+  const failedScript = await outcome(harness.command("eval_js", { expression: "null.x" }, opened.page_id));
+  assert.equal(failedScript.error.code, undefined);
+  assert.match(failedScript.error.message, /^TypeError: /);
+});
+
+test("extension_reload answers first, then reloads the extension so scripts on disk take effect", async () => {
+  const harness = createHarness();
+  const socket = await bridgeReady(harness);
+  socket.onmessage({ data: JSON.stringify({ type: "command", id: "ws-reload", action: "extension_reload" }) });
+  let reply = null;
+  for (let round = 0; round < 300 && !reply; round += 1) {
+    await sleep(10);
+    reply = socket.sent.find((message) => message.type === "result" && message.id === "ws-reload") || null;
+  }
+  assert.deepEqual(reply, { type: "result", id: "ws-reload", ok: true, code: 0, data: { reloading: true } });
+  assert.equal(harness.reloads.count, 0);
+  await sleep(400);
+  assert.equal(harness.reloads.count, 1);
+});
+
+test("the result envelope sent over the WebSocket carries code 2004 and the manifest version", async () => {
+  const harness = createHarness();
+  const socket = await bridgeReady(harness);
+  const hello = socket.sent.find((message) => message.type === "hello");
+  assert.equal(hello.extension_version, JSON.parse(read("manifest.json")).version);
+  socket.onmessage({ data: JSON.stringify({ type: "command", id: "ws-1", action: "new", params: { url: UNREACHABLE } }) });
+  let reply = null;
+  for (let round = 0; round < 300 && !reply; round += 1) {
+    await sleep(10);
+    reply = socket.sent.find((message) => message.type === "result" && message.id === "ws-1") || null;
+  }
+  assert.ok(reply, "no result envelope for the failed navigation");
+  assert.equal(reply.ok, false);
+  assert.equal(reply.code, 2004);
+  assert.match(reply.message, /^new failed: the tab is showing Chrome's error page/);
+  assert.deepEqual(reply.data, {
+    reason: "error_page", page_id: reply.data.page_id, url: UNREACHABLE, title: "unreachable.invalid",
+  });
+  assert.equal(harness.store.bridge_last_command_status, "error");
+  assert.match(harness.store.bridge_last_error, /^new failed: /);
+});

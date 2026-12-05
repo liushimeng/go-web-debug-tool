@@ -54,6 +54,7 @@ func NewServer(cfg *Config, logger *log.Logger) *Server {
 	mux.Handle("POST /v1/pages/wait-human", s.authorized(s.handleWaitHuman))
 	mux.Handle("POST /v1/pages/close-all", s.authorized(s.handleCloseAll))
 	mux.Handle("POST /v1/config", s.authorized(s.handleConfig))
+	mux.Handle("POST /v1/extension/reload", s.authorized(s.handleExtensionReload))
 	mux.HandleFunc("POST /v1/extension/bootstrap", s.handleBootstrap)
 	mux.HandleFunc("OPTIONS /v1/extension/bootstrap", s.handleBootstrapPreflight)
 	mux.HandleFunc("GET /v1/extension/ws", s.handleWebSocket)
@@ -190,6 +191,13 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, data)
 }
 
+// handleExtensionReload asks the running Service Worker to reload the unpacked
+// extension, so updated scripts on disk take effect without a manual click on
+// chrome://extensions. In-flight commands fail with 2100 while it reconnects.
+func (s *Server) handleExtensionReload(w http.ResponseWriter, r *http.Request) {
+	s.call(w, r, "extension_reload", "", nil)
+}
+
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	s.call(w, r, "list", "", nil)
 }
@@ -206,6 +214,9 @@ func (s *Server) handleNew(w http.ResponseWriter, r *http.Request) {
 	params := map[string]any{"url": req.URL, "timeout_ms": req.TimeoutMS}
 	if req.Active != nil {
 		params["active"] = *req.Active
+	}
+	if req.KeepFailed != nil {
+		params["keep_failed"] = *req.KeepFailed
 	}
 	s.call(w, r, "new", "", params)
 }
@@ -367,7 +378,8 @@ func (s *Server) callResult(w http.ResponseWriter, r *http.Request, action, page
 		if message == "" {
 			message = "extension command failed"
 		}
-		writeErr(w, code, message)
+		// 扩展随失败返回的 data（如导航失败的目标地址与 page_id）原样带回，调用方据此继续等待或清理
+		writeErrData(w, code, message, result.Data)
 		return CommandResult{}, false
 	}
 	return result, true
@@ -449,6 +461,16 @@ func writeOK(w http.ResponseWriter, data any) {
 
 func writeErr(w http.ResponseWriter, code int, message string) {
 	writeJSON(w, Envelope{Code: code, Message: message})
+}
+
+// writeErrData is writeErr with the data of a failed extension command kept in
+// the envelope, e.g. the target URL and page_id of a navigation failure.
+func writeErrData(w http.ResponseWriter, code int, message string, data any) {
+	if data == nil {
+		writeErr(w, code, message)
+		return
+	}
+	writeJSON(w, Envelope{Code: code, Message: message, Data: data})
 }
 
 func writeJSON(w http.ResponseWriter, value any) {

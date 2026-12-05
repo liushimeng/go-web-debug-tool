@@ -1,6 +1,6 @@
 package bridge
 
-const ExtensionVersion = "0.4.1"
+const ExtensionVersion = "0.5.0"
 
 const (
 	CodeOK                    = 0
@@ -16,7 +16,12 @@ const (
 	// composed: the visible window capture failed or the stitched full-page
 	// image exceeded the pixel budget.
 	CodeCaptureFailed = 2103
-	CodeInternal      = 3000
+	// CodeNavigationFailed is reported by the extension when a navigation ended
+	// on Chrome's error page: DNS failure, unreachable host, a reset or timed
+	// out connection, or a TLS error. Unlike 2101 it is final for that URL; the
+	// page never finishes loading and no script can run on it.
+	CodeNavigationFailed = 2004
+	CodeInternal         = 3000
 )
 
 // Envelope is shared by the REST API and the MCP HTTP client.
@@ -54,6 +59,9 @@ type newPageRequest struct {
 	URL       string `json:"url"`
 	Active    *bool  `json:"active,omitempty"`
 	TimeoutMS int    `json:"timeout_ms,omitempty"`
+	// KeepFailed keeps a tab whose navigation ended on Chrome's error page
+	// open for manual inspection; by default the extension closes it.
+	KeepFailed *bool `json:"keep_failed,omitempty"`
 }
 
 type controlRequest struct {

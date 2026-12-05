@@ -426,6 +426,77 @@ func TestOversizedBodyIsRejectedOnBodylessRoute(t *testing.T) {
 	}
 }
 
+// 导航终止于 Chrome 错误页（站点不可达）时扩展返回 2004；桥接必须原样透传错误码与
+// message，调用方才能区分「站点不可达」与「加载慢（load_timeout=true）」。
+func TestNavigationFailureCodePassesThrough(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	conn := dialExtension(t, s, ts, s.cfg.AuthToken)
+	replied := make(chan struct{})
+	go func() {
+		defer close(replied)
+		command := readCommand(t, conn)
+		if command.Action != "new" {
+			t.Errorf("command = %#v", command)
+			return
+		}
+		_ = conn.WriteJSON(CommandResult{Type: "result", ID: command.ID, OK: false, Code: CodeNavigationFailed,
+			Message: "new failed: the tab is showing Chrome's error page for https://unreachable.invalid/",
+			Data:    map[string]any{"reason": "error_page", "url": "https://unreachable.invalid/", "page_id": "ext_41"}})
+	}()
+	envelope := requestEnvelope(t, ts, "/v1/pages/new", s.cfg.AuthToken, map[string]any{"url": "https://unreachable.invalid/"}, "")
+	<-replied
+	if envelope.Code != CodeNavigationFailed || !strings.Contains(envelope.Message, "showing Chrome's error page") {
+		t.Fatalf("navigation failure envelope = %#v", envelope)
+	}
+	// 扩展随失败带回的 data 要原样出现在错误信封里
+	data, ok := envelope.Data.(map[string]any)
+	if !ok || data["reason"] != "error_page" || data["page_id"] != "ext_41" {
+		t.Fatalf("navigation failure data = %#v", envelope.Data)
+	}
+}
+
+// /v1/extension/reload 让运行中的 Service Worker 重载扩展，磁盘上的新脚本随即生效
+func TestExtensionReloadEndpointForwardsCommand(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	conn := dialExtension(t, s, ts, s.cfg.AuthToken)
+	replied := make(chan struct{})
+	go func() {
+		defer close(replied)
+		command := readCommand(t, conn)
+		if command.Action != "extension_reload" {
+			t.Errorf("command = %#v", command)
+			return
+		}
+		_ = conn.WriteJSON(CommandResult{Type: "result", ID: command.ID, OK: true, Data: map[string]any{"reloading": true}})
+	}()
+	envelope := requestEnvelope(t, ts, "/v1/extension/reload", s.cfg.AuthToken, map[string]any{}, "")
+	<-replied
+	if envelope.Code != CodeOK {
+		t.Fatalf("extension reload envelope = %#v", envelope)
+	}
+}
+
+// /v1/pages/new 的 keep_failed 必须传到扩展：true 时保留导航失败的标签页供人工查看
+func TestNewPageKeepFailedIsForwarded(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	conn := dialExtension(t, s, ts, s.cfg.AuthToken)
+	replied := make(chan struct{})
+	go func() {
+		defer close(replied)
+		command := readCommand(t, conn)
+		if command.Params["keep_failed"] != true {
+			t.Errorf("command params = %#v", command.Params)
+		}
+		_ = conn.WriteJSON(CommandResult{Type: "result", ID: command.ID, OK: true, Data: map[string]any{"page_id": "ext_42"}})
+	}()
+	envelope := requestEnvelope(t, ts, "/v1/pages/new", s.cfg.AuthToken,
+		map[string]any{"url": "https://unreachable.invalid/", "keep_failed": true}, "")
+	<-replied
+	if envelope.Code != CodeOK {
+		t.Fatalf("new page envelope = %#v", envelope)
+	}
+}
+
 func TestReplacementFailsInFlightCommandsImmediately(t *testing.T) {
 	s, ts := testHTTPServer(t)
 	oldConn := dialExtension(t, s, ts, s.cfg.AuthToken)

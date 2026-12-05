@@ -116,7 +116,8 @@ const tabID = (id) => {
   return Number(match[1]);
 };
 
-async function getTab(id) {
+// 受管且仍存在的标签页；未受管或已被关闭一律 2000，并顺手清理受管集合
+async function managedTab(id) {
   await managedLoaded;
   const numericID = typeof id === "number" ? id : tabID(id);
   if (!managedTabs.has(numericID)) {
@@ -134,24 +135,63 @@ async function getTab(id) {
     error.code = 2000;
     throw error;
   }
+  return { numericID, tab };
+}
+
+// 可操作的标签页：受管、仍存在，且已提交到 HTTP/HTTPS 文档
+async function getTab(id) {
+  const { numericID, tab } = await managedTab(id);
   if (!tab.url || !/^https?:\/\//.test(tab.url)) {
-    const error = new Error("tab has not committed an accessible HTTP/HTTPS page");
+    // 首次导航尚未提交（还在解析 / 连接，或停在 about:blank）：transient，调用方可以继续等
+    const error = new Error(
+      `tab has not committed an accessible HTTP/HTTPS page (status=${tab.status || ""}, url=${tab.url || ""}` +
+      `${tab.pendingUrl ? `, pending_url=${tab.pendingUrl}` : ""})`);
     error.code = 2000;
     error.transient = !tab.url || tab.url === "about:blank";
+    error.data = { reason: "not_committed", status: tab.status || "", url: tab.url || "", pending_url: tab.pendingUrl || "" };
     throw error;
   }
   touch(numericID);
   return tab;
 }
 
+// 导航失败信号：DNS 解析失败、主机不可达、连接被重置 / 超时、证书错误之后，标签页停在
+// chrome-error://chromewebdata/ 错误页。此时 tab.status 是 complete、tab.url 仍是目标地址，
+// 看起来「加载完了」，但任何脚本注入都被拒绝（"Frame with ID N is showing error page"）。
+// 错误页不会自行恢复，所以给出明确的失败信号 code 2004，而不是等满超时后再当成「加载慢」。
+const CODE_NAV_FAILED = 2004;
+// 标签页可能停在上一轮失败留下的旧错误页上，而本次导航尚未开始（status 还没变成 loading）；
+// 这段宽限期内等到 loading 就按正常导航继续等待，过了宽限期仍是错误页才判定失败。
+const ERROR_PAGE_GRACE_MS = 1500;
+
+function isErrorPageFailure(error) {
+  return !!error && (error.code === CODE_NAV_FAILED || /showing error page/i.test(String(error.message || "")));
+}
+
+function errorPageError(tab, stage) {
+  const url = (tab && (tab.url || tab.pendingUrl)) || "";
+  const error = new Error(
+    `${stage}: the tab is showing Chrome's error page for ${url || "the requested URL"} - the site is unreachable ` +
+    `(DNS failure, host unreachable, connection reset or timeout, or TLS error)`);
+  error.code = CODE_NAV_FAILED;
+  error.data = { reason: "error_page", page_id: tab ? pageID(tab.id) : "", url, title: (tab && tab.title) || "" };
+  return error;
+}
+
 async function executePageDetailed(id, op, params = {}, world = "ISOLATED") {
   const targetTab = await getTab(id);
-  const injected = await chrome.scripting.executeScript({
-    target: { tabId: targetTab.id, frameIds: [0] },
-    func: pageOperation,
-    args: [{ op, params }],
-    world,
-  });
+  let injected;
+  try {
+    injected = await chrome.scripting.executeScript({
+      target: { tabId: targetTab.id, frameIds: [0] },
+      func: pageOperation,
+      args: [{ op, params }],
+      world,
+    });
+  } catch (error) {
+    if (isErrorPageFailure(error)) throw errorPageError(targetTab, "page is not accessible");
+    throw error;
+  }
   if (!injected.length) throw new Error("page injection returned no frame result");
   return { data: injected[0].result, documentID: injected[0].documentId || "" };
 }
@@ -167,41 +207,47 @@ async function evaluate(id, params) {
   if (typeof expression !== "string" || !expression.trim()) throw new Error("expression is required");
   const world = params.world || "MAIN";
   if (world !== "MAIN") throw new Error("eval_js supports MAIN world only; fixed DOM actions remain ISOLATED");
-  const injected = await chrome.scripting.executeScript({
-    target: { tabId: targetTab.id, frameIds: [0] },
-    func: async (source, awaitPromise, scriptBody) => {
-      try {
-        // Explicit one-shot evaluation only; no new-document hook is installed.
-        const sourceText = scriptBody ? `(async () => {\n${source}\n})()` : source;
-        let value = (0, eval)(sourceText); // eslint-disable-line no-eval
-        if (awaitPromise) value = await value;
-        const resultType = value === null ? "null" : typeof value;
-        if (value === undefined) return { ok: true, result_type: "undefined", undefined: true, value_json: "null" };
-        if (!awaitPromise && value && typeof value.then === "function") {
-          return { ok: true, result_type: "promise", pending: true, value_json: "null" };
-        }
-        const seen = new WeakSet();
-        let valueJSON = JSON.stringify(value, (_key, item) => {
-          if (typeof item === "bigint") return `${item}n`;
-          if (typeof item === "function") return `[Function ${item.name || "anonymous"}]`;
-          if (typeof item === "symbol") return item.toString();
-          if (item && typeof item === "object") {
-            if (seen.has(item)) return "[Circular]";
-            seen.add(item);
+  let injected;
+  try {
+    injected = await chrome.scripting.executeScript({
+      target: { tabId: targetTab.id, frameIds: [0] },
+      func: async (source, awaitPromise, scriptBody) => {
+        try {
+          // Explicit one-shot evaluation only; no new-document hook is installed.
+          const sourceText = scriptBody ? `(async () => {\n${source}\n})()` : source;
+          let value = (0, eval)(sourceText); // eslint-disable-line no-eval
+          if (awaitPromise) value = await value;
+          const resultType = value === null ? "null" : typeof value;
+          if (value === undefined) return { ok: true, result_type: "undefined", undefined: true, value_json: "null" };
+          if (!awaitPromise && value && typeof value.then === "function") {
+            return { ok: true, result_type: "promise", pending: true, value_json: "null" };
           }
-          return item;
-        });
-        if (valueJSON === undefined) valueJSON = "null";
-        const truncated = valueJSON.length > 1048576;
-        if (truncated) valueJSON = valueJSON.slice(0, 1048576);
-        return { ok: true, result_type: resultType, value_json: valueJSON, truncated };
-      } catch (error) {
-        return { ok: false, error: { name: error.name || "Error", message: error.message || String(error), stack: error.stack || "" } };
-      }
-    },
-    args: [expression, params.await_promise === true || isScript, isScript],
-    world,
-  });
+          const seen = new WeakSet();
+          let valueJSON = JSON.stringify(value, (_key, item) => {
+            if (typeof item === "bigint") return `${item}n`;
+            if (typeof item === "function") return `[Function ${item.name || "anonymous"}]`;
+            if (typeof item === "symbol") return item.toString();
+            if (item && typeof item === "object") {
+              if (seen.has(item)) return "[Circular]";
+              seen.add(item);
+            }
+            return item;
+          });
+          if (valueJSON === undefined) valueJSON = "null";
+          const truncated = valueJSON.length > 1048576;
+          if (truncated) valueJSON = valueJSON.slice(0, 1048576);
+          return { ok: true, result_type: resultType, value_json: valueJSON, truncated };
+        } catch (error) {
+          return { ok: false, error: { name: error.name || "Error", message: error.message || String(error), stack: error.stack || "" } };
+        }
+      },
+      args: [expression, params.await_promise === true || isScript, isScript],
+      world,
+    });
+  } catch (error) {
+    if (isErrorPageFailure(error)) throw errorPageError(targetTab, "eval_js is not available");
+    throw error;
+  }
   const result = injected[0]?.result;
   if (!result) throw new Error("evaluation returned no result");
   if (!result.ok) {
@@ -225,16 +271,39 @@ async function applyBadge(id, remove = false) {
   return executePageDetailed(id, "badge", { remove });
 }
 
-async function waitForTab(id, timeoutMS = 30000, previous = null) {
-  const deadline = Date.now() + Math.max(1000, Math.min(timeoutMS || 30000, 3600000));
-  let committed = false;
+// 等待导航结束：文档代次变化且 status=complete 才算新页面加载完。
+// stage 用于错误页信号（"new failed" / "navigate failed" ...）。
+async function waitForTab(id, timeoutMS = 30000, previous = null, navigating = false, stage = "navigation") {
+  const duration = Math.max(1000, Math.min(timeoutMS || 30000, 3600000));
+  const deadline = Date.now() + duration;
   let lastError = "";
+  let lastPendingURL = "";
+  // previous 存在（旧文档可访问）或 navigating（刚新建的标签页）时，错误页只可能来自本次导航；
+  // 否则标签页可能停在上一轮失败留下的旧错误页上，本次导航尚未开始（status 还没变成 loading）
+  let sawLoading = !!previous || !!navigating;
+  let errorSince = 0;
   while (Date.now() < deadline) {
     try {
       const tab = await getTab(id);
-      committed = true;
+      if (tab.status === "loading") {
+        sawLoading = true;
+        errorSince = 0;
+      }
       if (tab.status === "complete") {
-        const result = await executePageDetailed(id, "page_meta");
+        let result;
+        try {
+          result = await executePageDetailed(id, "page_meta");
+        } catch (error) {
+          if (!isErrorPageFailure(error)) throw error;
+          // 本次导航已开始过之后仍是错误页 → 这次导航失败，立即上抛；
+          // 否则是上一轮留下的旧错误页，给一小段宽限期等新导航开始
+          if (sawLoading) throw errorPageError(tab, `${stage} failed`);
+          if (!errorSince) errorSince = Date.now();
+          if (Date.now() - errorSince >= ERROR_PAGE_GRACE_MS) throw errorPageError(tab, `${stage} failed`);
+          lastError = error.message;
+          await sleep(250);
+          continue;
+        }
         const sameDocument = previous && previous.documentID && previous.documentID === result.documentID && previous.url === result.data.url;
         if (!sameDocument) {
           const badge = await applyBadge(id);
@@ -242,14 +311,48 @@ async function waitForTab(id, timeoutMS = 30000, previous = null) {
         }
       }
     } catch (error) {
+      if (error.code === CODE_NAV_FAILED) throw error;
       if (error.code === 2000 && !error.transient) throw error;
       lastError = error.message;
+      lastPendingURL = (error.data && error.data.pending_url) || lastPendingURL;
     }
     await sleep(250);
   }
-  const tab = await getTab(id);
-  if (!committed) throw new Error(`navigation did not commit: ${lastError}`);
-  return { page_id: pageID(tab.id), title: tab.title || "", final_url: tab.url, load_timeout: true };
+  // 超时时标签页已提交到某个文档（可能还在加载，或已是错误页）：按「加载超时」返回，由调用方决定继续等还是关闭
+  try {
+    const tab = await getTab(id);
+    return { page_id: pageID(tab.id), title: tab.title || "", final_url: tab.url, load_timeout: true };
+  } catch (error) {
+    if (error.code !== 2000 || !error.transient) throw error;
+    lastPendingURL = (error.data && error.data.pending_url) || lastPendingURL;
+  }
+  // 超时仍未提交：可能只是站点很慢，也可能 DNS / 连接正在超时。按超时上报并带上 page_id，
+  // 调用方可以继续 wait，或按 page_id 关闭；标签页保持打开
+  const failure = new Error(
+    `${stage} did not commit within ${duration} ms: the tab is still loading or the site is unreachable ` +
+    `(slow DNS, connection timeout): ${lastPendingURL || "unknown URL"}`);
+  failure.code = 2101;
+  failure.data = {
+    reason: "not_committed", page_id: pageID(typeof id === "number" ? id : tabID(id)),
+    timeout_ms: duration, pending_url: lastPendingURL,
+  };
+  throw failure;
+}
+
+// 新建标签页的导航落在错误页上时，调用方拿不到 page_id、无从关闭：由扩展直接关掉，
+// 避免每失败一次就遗留一个占内存的标签页；keep_failed=true 时保留，便于人工在浏览器里查看错误页。
+async function settleNewTab(id, timeoutMS, stage, keepFailed = false) {
+  try {
+    return await waitForTab(id, timeoutMS, null, true, stage);
+  } catch (error) {
+    if (error.code === CODE_NAV_FAILED && !keepFailed) {
+      managedTabs.delete(id);
+      lastUsed.delete(id);
+      await chrome.tabs.remove(id).catch(() => {});
+      await saveManagedTabs();
+    }
+    throw error;
+  }
 }
 
 function conditionTimeout(params, fallback) {
@@ -276,7 +379,8 @@ async function waitForCondition(id, params, human, commandID) {
       if (last.matched) return { ...last, manual_wait_completed: human, waited: true };
       lastError = "";
     } catch (error) {
-      if (error.code === 2000) throw error;
+      // 页面尚未提交（首次导航还在解析 / 连接）属于「继续等」，不算失败
+      if (error.code === 2000 && !error.transient) throw error;
       lastError = error.message;
     }
     await sleep(1000);
@@ -296,7 +400,11 @@ async function listPages() {
   const before = managedTabs.size;
   managedTabs = new Set([...managedTabs].filter((id) => present.has(id)));
   if (managedTabs.size !== before) await saveManagedTabs();
-  const managed = tabs.filter((tab) => managedTabs.has(tab.id) && tab.url && /^https?:\/\//.test(tab.url));
+  // 已提交的 HTTP/HTTPS 地址；首次导航尚未提交时列出目标地址（pendingUrl）。
+  // 否则「还在解析 / 连接」的受管标签页在列表里不可见，调用方既无法按地址对账复用，也无从关闭
+  const listedURL = (tab) => (/^https?:\/\//.test(tab.url || "") ? tab.url
+    : (/^https?:\/\//.test(tab.pendingUrl || "") ? tab.pendingUrl : ""));
+  const managed = tabs.filter((tab) => managedTabs.has(tab.id) && listedURL(tab));
   const representatives = new Map();
   for (const tab of managed) {
     if (!representatives.has(tab.windowId)) representatives.set(tab.windowId, tab.id);
@@ -315,11 +423,13 @@ async function listPages() {
   const pages = managed.map((tab) => {
     const group = groupsByWindow.get(tab.windowId);
     return {
-      page_id: pageID(tab.id), title: tab.title || "", url: tab.url,
+      page_id: pageID(tab.id), title: tab.title || "", url: listedURL(tab),
       active: !!tab.active, window_id: tab.windowId, status: tab.status,
       managed: true, group_id: group?.group_id ?? -1,
       idle_ms: Math.max(0, Date.now() - (lastUsed.get(tab.id) || 0)), busy: busyTabs.has(pageID(tab.id)),
       group_title: group?.title || "", group_color: group?.color || "",
+      // committed=false：目标地址已列出但文档尚未提交（还在加载），此时除 close 外的命令会返回 2000
+      committed: /^https?:\/\//.test(tab.url || ""), pending_url: tab.pendingUrl || "",
     };
   });
   return { pages, managed_groups: groups, idle_close_ms: idleCloseMS };
@@ -520,18 +630,25 @@ async function handleCommand(command) {
     case "new": {
       const tab = await chrome.tabs.create({ url: params.url, active: params.active !== false });
       await markManaged(tab.id);
-      return waitForTab(tab.id, Number(params.timeout_ms) || 30000);
+      return settleNewTab(tab.id, Number(params.timeout_ms) || 30000, "new", params.keep_failed === true);
     }
     case "close":
-    case "close_tab":
-      await getTab(id);
-      await chrome.tabs.remove(tabID(id));
-      managedTabs.delete(tabID(id));
-      lastUsed.delete(tabID(id));
+    case "close_tab": {
+      // 关闭只要求「受管且仍存在」：首次导航尚未提交、停在 about:blank 或错误页的标签页同样要能关闭
+      const { numericID } = await managedTab(id);
+      await chrome.tabs.remove(numericID);
+      managedTabs.delete(numericID);
+      lastUsed.delete(numericID);
       await saveManagedTabs();
       return { closed: true, page_id: id };
+    }
     case "close_all":
       return closeAllManaged();
+    case "extension_reload":
+      // 重载扩展本身：重新读取磁盘上的 manifest 与 Service Worker 脚本，让新版代码生效，
+      // 免去人工到 chrome://extensions 点「重新加载」。先把结果发回去，再执行重载。
+      setTimeout(() => chrome.runtime.reload(), 250);
+      return { reloading: true };
     case "detach": {
       const numericID = tabID(id);
       const result = await applyBadge(numericID, true);
@@ -553,28 +670,30 @@ async function handleCommand(command) {
     case "navigate": {
       const previous = await documentMarker(id);
       await chrome.tabs.update(tabID(id), { url: params.url });
-      return waitForTab(id, Number(params.timeout_ms) || Number(params.wait_ms) || 30000, previous);
+      return waitForTab(id, Number(params.timeout_ms) || Number(params.wait_ms) || 30000, previous, false, "navigate");
     }
     case "new_tab": {
       const tab = await chrome.tabs.create({ url: params.url || "about:blank", active: params.active !== false });
       await markManaged(tab.id);
-      if (/^https?:\/\//.test(tab.url || "")) return waitForTab(tab.id, Number(params.timeout_ms) || 30000);
+      // 刚创建的标签页文档尚未提交，url 可能为空，目标地址在 pendingUrl 里
+      const target = tab.pendingUrl || tab.url || "";
+      if (/^https?:\/\//.test(target)) return settleNewTab(tab.id, Number(params.timeout_ms) || 30000, "new_tab", params.keep_failed === true);
       return { page_id: pageID(tab.id), title: tab.title || "", final_url: tab.url || "about:blank", load_timeout: false };
     }
     case "back": {
       const previous = await documentMarker(id);
       await chrome.tabs.goBack(tabID(id));
-      return waitForTab(id, Number(params.timeout_ms) || 30000, previous);
+      return waitForTab(id, Number(params.timeout_ms) || 30000, previous, false, "back");
     }
     case "forward": {
       const previous = await documentMarker(id);
       await chrome.tabs.goForward(tabID(id));
-      return waitForTab(id, Number(params.timeout_ms) || 30000, previous);
+      return waitForTab(id, Number(params.timeout_ms) || 30000, previous, false, "forward");
     }
     case "reload": {
       const previous = await documentMarker(id);
       await chrome.tabs.reload(tabID(id), { bypassCache: !!params.bypass_cache });
-      return waitForTab(id, Number(params.timeout_ms) || 30000, previous);
+      return waitForTab(id, Number(params.timeout_ms) || 30000, previous, false, "reload");
     }
     case "wait_human":
     case "wait_for":
@@ -605,7 +724,7 @@ async function handleCommand(command) {
 }
 
 function dispatchCommand(command) {
-  if (["list", "new", "close_all"].includes(command.action)) return handleCommand(command);
+  if (["list", "new", "close_all", "extension_reload"].includes(command.action)) return handleCommand(command);
   const key = command.page_id || "browser";
   if (command.page_id) busyTabs.add(command.page_id);
   const previous = pageQueues.get(key) || Promise.resolve();

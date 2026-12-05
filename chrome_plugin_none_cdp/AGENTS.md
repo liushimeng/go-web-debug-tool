@@ -38,7 +38,7 @@ MCP Client ──stdio JSON-RPC┤
 | 文件 | 职责 |
 |------|------|
 | `manifest.json` | MV3 清单。权限 `tabs/scripting/storage/tabGroups`；**无 `debugger`、无常驻 content scripts、无 web_accessible_resources** |
-| `service_worker.js` | WebSocket、受管标签集合、红色标签组、按需注入、导航与取消、全页截图的滚动分段采集 |
+| `service_worker.js` | WebSocket、受管标签集合、红色标签组、按需注入、导航与取消（含错误页失败信号 `2004`）、全页截图的滚动分段采集 |
 | `page_operation.js` | 自包含 DOM 操作函数（`chrome.scripting.executeScript` 序列化注入）；全页截图用 `page_geometry` / `scroll_page` |
 | `options.html` / `options.js` | 桥接地址设置与连接状态 |
 | `bridge/config.go` | 配置、256 bit 随机 Token、loopback / Origin / Host 校验 |
@@ -49,6 +49,7 @@ MCP Client ──stdio JSON-RPC┤
 | `bridge/client.go` | MCP 到桥接的 HTTP 客户端 |
 | `bridge/mcp.go` | 并发 stdio MCP（initialize / tools / call / cancel） |
 | `cmd/gowebplugin/main.go` | 默认桥接服务；`-mcp` 为独立 MCP 进程 |
+| `tests/service_worker.test.js` | Service Worker 行为测试（`node:test` + vm，`chrome.*` 与 WebSocket 用桩替换，不依赖真实 Chrome） |
 
 ## 4. 构建、运行与安装
 
@@ -58,6 +59,7 @@ go build -o /tmp/gowebplugin ./chrome_plugin_none_cdp/cmd/gowebplugin
 /tmp/gowebplugin -c /tmp/plugin.conf            # 桥接服务
 /tmp/gowebplugin -mcp -c /tmp/plugin.conf       # 独立 stdio MCP
 go test -race ./chrome_plugin_none_cdp/...      # 单元测试，不依赖真实 Chrome
+node --test chrome_plugin_none_cdp/tests/service_worker.test.js   # Service Worker 行为测试
 ```
 
 安装到**日常 Chrome**：打开 `chrome://extensions` → 开发者模式 → “加载已解压的扩展程序” → 选择本目录。修改源码后需点一次“重新加载”。品牌 Chrome 会忽略 `--load-extension`，不要用命令行加载代替人工安装。
@@ -75,7 +77,9 @@ go test -race ./chrome_plugin_none_cdp/...      # 单元测试，不依赖真实
 
 ## 6. REST 与 MCP
 
-REST：`/v1/status`、`/v1/pages/list`、`/v1/pages/new`、`/v1/pages/control`、`/v1/pages/look`、`/v1/pages/close`、`/v1/pages/close-all`、`/v1/pages/wait-human`、`/v1/config`。统一信封 `{code,message,data}`，Token 见配置。
+REST：`/v1/status`、`/v1/pages/list`、`/v1/pages/new`、`/v1/pages/control`、`/v1/pages/look`、`/v1/pages/close`、`/v1/pages/close-all`、`/v1/pages/wait-human`、`/v1/config`、`/v1/extension/reload`。统一信封 `{code,message,data}`，Token 见配置。
+
+**改了扩展脚本后**：重建桥接后调用 `POST /v1/extension/reload`，扩展自行重载并重连（需当前运行的扩展已是 ≥ 0.5.0；在途命令以 `2100` 失败，调用方按需重试）。`/v1/status` 的 `extension_version` 应随之变成新版本号。
 
 **资源回收（防泄漏）**：受管 Tab 超过 `managed_idle_close_ms`（默认 15 分钟，`0` 关闭）无命令触碰且无在途命令时由扩展自动关闭；`POST /v1/config {"idle_close_ms": N}` 可热更新。每条管线收尾先 `close` 自己的 Tab，再调 `/v1/pages/close-all`（MCP `plugin_close_all_pages`）兜底，`/v1/pages/list` 应返回空列表。
 
@@ -84,6 +88,10 @@ REST：`/v1/status`、`/v1/pages/list`、`/v1/pages/new`、`/v1/pages/control`�
 MCP 工具：`plugin_status`、`plugin_list_pages`、`plugin_new_page`、`plugin_control_page`、`plugin_look_page`、`plugin_close_page`、`plugin_close_all_pages`、`plugin_wait_human`。
 
 人工等待：`wait-human` 阻塞到条件成立或超时（上限 1 小时）；取消会通知扩展停止轮询。**不得自动绕过登录、短信、验证码或人工核验。**
+
+**站点不可达（`2004`）**：导航落在 Chrome 错误页（DNS 失败、主机不可达、连接重置 / 超时、证书错误）时 `new` / `new_tab` / `navigate` / `reload` / `back` / `forward` 立即返回 `2004`，对该页的后续 `look` / `eval_js` 同样返回 `2004`。`new` / `new_tab` 失败的标签页由扩展关闭（`keep_failed=true` 保留）。这是该地址的**终态**：不重试、不绕过，记录后停下或换通道，由人工排查网络。
+
+**超时仍未提交（`2101`，`data.reason=not_committed`）**：标签页保持打开并随错误返回 `page_id`，按 `page_id` 继续 `wait` 或 `close`，不要原样重试。`load_timeout=true` 才表示页面已提交、仍在加载。`pages/list` 按目标地址列出尚未提交的受管 Tab（`committed=false`），`close` 对任何受管 Tab 都有效。判定表与读取任意网站的通用流程见 [`README.md`](./README.md) §4.6。
 
 ## 7. Agent 调用示例
 
@@ -101,5 +109,5 @@ curl -X POST http://127.0.0.1:29100/v1/pages/new \
 - 扩展版本必须与 `bridge/types.go` 的 `ExtensionVersion` 一致（`bridge/manifest_test.go` 会断言）。
 - `eval_js` 仅支持 MAIN world 且受页面 CSP 限制；固定 DOM 操作默认隔离世界。
 - 全页截图靠滚动 + 分段拼接：`sticky` / `fixed` 页头页脚会在每段重复；拼接画布超过 `MaxStitchedPixels` 返回 `2103`，需调小 `max_height`。
-- 测试用例、测试配置、Token、截图和采集结果**不得**放进本目录，放子工程外。
+- 真实网站用例、测试配置、Token、截图和采集结果**不得**放进本目录，放子工程外；仓库内只保留不依赖真实 Chrome 的 mock 单元测试（`bridge/*_test.go`、`tests/`）。
 - 不得在代码或文档中加入 CDP、远程调试端口或 `chrome.debugger`。

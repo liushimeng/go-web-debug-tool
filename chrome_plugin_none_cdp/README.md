@@ -55,7 +55,7 @@ go build -o /tmp/gowebplugin ./chrome_plugin_none_cdp/cmd/gowebplugin
 2. 开启“开发者模式”。
 3. 选择“加载已解压的扩展程序”，选择本目录 `chrome_plugin_none_cdp`。
 4. 保持桥接进程运行。扩展通过本地 POST 配对和 WebSocket 自动连接。
-5. 修改扩展源码后，在扩展卡片上点一次“重新加载”；`manifest.json` 变化也必须重载。
+5. 修改扩展源码后，在扩展卡片上点一次“重新加载”；`manifest.json` 变化也必须重载。扩展运行 ≥ 0.5.0 之后，改 Service Worker 脚本只需 `POST /v1/extension/reload`，它会自行重载（重新读取 manifest 与脚本）后重连桥接；从更早的版本首次升级到 0.5.0 仍要在 `chrome://extensions` 手动点一次。
 
 > 部分新版品牌 Chrome 会忽略 `--load-extension`，所以正常安装入口是 `chrome://extensions`，不是命令行自动加载，也不是 CDP 安装。
 
@@ -76,7 +76,7 @@ curl -X POST http://127.0.0.1:29100/v1/status \
   "data": {
     "extension_connected": true,
     "extension_id": "dmjbeokdnjmfaijgcalbplhceclaepgd",
-    "extension_version": "0.4.0",
+    "extension_version": "0.5.0",
     "mode": "chrome_extension_none_cdp"
   }
 }
@@ -90,7 +90,8 @@ curl -X POST http://127.0.0.1:29100/v1/status \
 - 受管 Tab 的页面标题显示为 `GoWebDebugTool | 原标题`，并替换为红色 G favicon。
 - 受管 Tab 自动加入 Chrome 原生**红色标签组**，组标题为 `GoWebDebugTool`；这是标签栏上最直接、最不会丢失的标识。同一窗口的分组操作在 Service Worker 内串行执行，多个脚本并发建页不会互相拆组（早期版本会偶发 `No group with id`）。
 - 插件监听受管 Tab 的标题、URL 和加载状态；SPA 修改标题后会重新加前缀。
-- `POST /v1/pages/list` 只返回仍存在的受管 Tab。
+- `POST /v1/pages/list` 只返回仍存在的受管 Tab。首次导航尚未提交的 Tab（还在解析 / 连接，`url` 为空）按**目标地址**列出并标 `committed=false`、`pending_url=<目标地址>`，这样调用方既能按地址对账复用，也能关闭它；此时除 `close` 外的命令返回 `2000`。
+- `POST /v1/pages/close` 只要求 Tab 受管且仍存在，尚未提交、停在 `about:blank` 或错误页的 Tab 同样可以关闭。
 - 即使知道其他 Tab 的数字 ID，也不能对其执行读取、导航、点击、截图或关闭操作。
 - `control` 的 `action=detach` 会移除标题前缀、favicon 和标签组并解除接管，Tab 保持打开且恢复普通状态；保留 `page_id` 的调用方可用 `action=attach` 显式重新接管。
 - 受管状态使用 `chrome.storage.local` 保存，浏览器启动事件会清空，避免复用失效的 Tab ID；浏览器整体重启后应重新创建目标页，不要沿用旧 `page_id`。
@@ -103,13 +104,14 @@ curl -X POST http://127.0.0.1:29100/v1/status \
 | --- | --- | --- |
 | `/v1/status` | `{}` | 桥接与扩展连接状态 |
 | `/v1/pages/list` | `{}` | 仅列出受管 Tab |
-| `/v1/pages/new` | `url, active?, timeout_ms?` | 新建受管 Tab |
+| `/v1/pages/new` | `url, active?, timeout_ms?, keep_failed?` | 新建受管 Tab（导航落在错误页时默认关闭该 Tab，`keep_failed=true` 保留） |
 | `/v1/pages/control` | `page_id, action, params?` | 页面操作 |
 | `/v1/pages/look` | `page_id, info, params?` | 页面读取 |
 | `/v1/pages/close` | `page_id` | 关闭受管 Tab |
 | `/v1/pages/close-all` | `{}` | **一次关闭全部受管 Tab**（管线收尾用，返回 `closed` 数量） |
 | `/v1/pages/wait-human` | `page_id, ready, timeout_ms?, message?` | 等待人工处理后的条件 |
 | `/v1/config` | `idle_close_ms` | 运行期设置「受管 Tab 空闲自动关闭」阈值并推送到扩展（毫秒，`0` 关闭） |
+| `/v1/extension/reload` | `{}` | 让扩展自行重载，磁盘上的新脚本生效后重连桥接（需当前运行的扩展 ≥ 0.5.0；在途命令会以 `2100` 失败） |
 
 `page_id` 格式为 `ext_<tab_id>`，只在当前浏览器会话中有效。
 
@@ -128,14 +130,14 @@ curl -X POST http://127.0.0.1:29100/v1/status \
 1. **空闲自动关闭**：每个受管 Tab 记录最近一次被命令触碰的时间；超过 `managed_idle_close_ms`（配置项，默认 **15 分钟**，`0` 关闭）且**没有在途命令**的 Tab，由 Service Worker 每分钟的闹钟扫描自动关闭。任何对该 Tab 的 `control` / `look` / `wait` 都会重置计时；`wait-human` 进行中的 Tab 不会被回收。阈值可在 `bridge.conf` 里改，也可随时 `POST /v1/config {"idle_close_ms": 300000}` 热更新（写回配置文件并立即推送扩展）。
 2. **一键关闭**：`POST /v1/pages/close-all`（MCP：`plugin_close_all_pages`）。建议每条管线在 `finally` 里调用：先逐个 `close` 自己用的 Tab，再 `close-all` 兜底。
 
-`POST /v1/pages/list` 的每个页面带 `idle_ms`（已空闲毫秒）与 `busy`（是否有在途命令），便于排查；`POST /v1/status` 带 `managed_idle_close_ms`。
+`POST /v1/pages/list` 的每个页面带 `idle_ms`（已空闲毫秒数）与 `busy`（是否有在途命令），便于排查；`POST /v1/status` 带 `managed_idle_close_ms`。`idle_ms` 从该页**最后一条命令结束时**起算（`list` 自身不计入）：一条长命令（`wait`、`wait-human`、慢加载的 `navigate`）刚返回时 `idle_ms` 接近 0 是正常现象，不代表有别的调用方在占用该页。
 
 ### 4.1 Action
 
 | Action | 主要参数 | 说明 |
 | --- | --- | --- |
-| `navigate` | `url, timeout_ms?` | 导航并比较文档代次，避免把旧文档当成新页面 |
-| `back` / `forward` / `reload` | `timeout_ms?` | 历史与刷新 |
+| `navigate` | `url, timeout_ms?` | 导航并比较文档代次，避免把旧文档当成新页面；落在 Chrome 错误页上返回 `2004`（见 §4.6） |
+| `back` / `forward` / `reload` | `timeout_ms?` | 历史与刷新；同样可能返回 `2004` |
 | `activate` | 无 | 显式激活 Tab 并聚焦窗口 |
 | `click` | `selector, index?` | 点击元素，支持开放 Shadow DOM 查询 |
 | `input_text` / `clear_input` | `selector, text?, index?` | React 友好的原生 value setter + InputEvent |
@@ -239,7 +241,7 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 
 ### 4.5 错误码
 
-统一信封 `{code,message,data}`，`code=0` 为成功。
+统一信封 `{code,message,data}`，`code=0` 为成功。扩展随失败返回的 `data`（如导航失败的目标地址、`page_id`）会原样出现在错误信封里。
 
 | Code | 含义 |
 | --- | --- |
@@ -247,13 +249,57 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 | 1000 | Invalid JSON body（含请求体超过 2 MiB、请求体读取超时） |
 | 1001 | Missing/invalid parameter |
 | 1002 | Unauthorized（Token 缺失或不匹配、Host/Origin 不合法） |
-| 2000 | page_id 不存在，或该 Tab 未被受管 |
+| 2000 | page_id 不存在，或该 Tab 未被受管；或 Tab 尚未提交到 HTTP/HTTPS 文档（`data.reason=not_committed`，可继续等） |
 | 2002 | Action execution failed（动作执行失败） |
+| 2004 | **Navigation failed**：导航落在 Chrome 错误页上，站点不可达（见 §4.6） |
 | 2100 | Chrome extension disconnected |
-| 2101 | Command timeout |
+| 2101 | Command timeout：桥接等待扩展超时；或导航超时仍未提交（`data.reason=not_committed`，见 §4.6） |
 | 2102 | Human wait timeout |
 | 2103 | **Capture failed**：可见窗口截图失败，或全页拼接画布超过像素上限 |
 | 3000 | Internal server error |
+
+### 4.6 站点不可达与反爬页面（通用处理）
+
+导航到一个打不开的地址（DNS 解析失败、主机不可达、连接被重置或超时、证书错误）时，标签页停在 Chrome 错误页：`status` 是 `complete`、`url` 仍是目标地址，看起来像「加载完了」，但任何脚本注入都会被拒绝。扩展识别这一状态并**立即**返回 `2004`，不再等到超时后当成「加载慢」：
+
+```json
+{
+  "code": 2004,
+  "message": "new failed: the tab is showing Chrome's error page for https://www.ssrn.com/ - the site is unreachable (DNS failure, host unreachable, connection reset or timeout, or TLS error)",
+  "data": { "reason": "error_page", "page_id": "ext_412491063", "url": "https://www.ssrn.com/", "title": "www.ssrn.com" }
+}
+```
+
+- `new` / `new_tab` / `navigate` / `reload` / `back` / `forward` 返回的 `2004` 表示**这次导航**失败；对已停在错误页的标签页再发 `look` / `eval_js` / 点击等命令，同样返回 `2004`（`page is not accessible` / `eval_js is not available`）。
+- `new` / `new_tab` 失败时调用方拿不到 `page_id`、无从关闭，扩展直接把该标签页关掉；需要人工在浏览器里查看错误页时传 `keep_failed=true` 保留。`navigate` 等已有 `page_id` 的命令不代为关闭，由调用方 `close`。
+- 标签页停在上一轮失败留下的错误页、而新导航尚未开始时，扩展最多等 1.5 秒：新导航开始就正常等待，否则才返回 `2004`。
+- `2004` 是该地址的**终态**：同一地址重试结果相同。调用方应记录「不可达」并停下或换通道，由人工检查网络 / 域名 / 证书后再试。
+- `wait_for` / `wait-human` 不会因为错误页提前失败：它们等到各自超时（`2101` / `2102`），`wait_for` 超时的 message 里带上错误页原因，便于人工修复网络后刷新页面继续。
+
+**超时仍未提交**（`2101`）：到超时那一刻标签页还没提交到任何文档——站点很慢，或 DNS / 连接正在超时。返回
+
+```json
+{
+  "code": 2101,
+  "message": "new did not commit within 45000 ms: the tab is still loading or the site is unreachable (slow DNS, connection timeout): https://slow.example.net/",
+  "data": { "reason": "not_committed", "page_id": "ext_412491065", "timeout_ms": 45000, "pending_url": "https://slow.example.net/" }
+}
+```
+
+标签页保持打开，按目标地址出现在 `pages/list` 里（`committed=false`）。调用方可以按 `page_id` 用 `wait` / `wait_for` 继续等（等待期间页面提交后条件照常判断），也可以直接 `close`；对同一地址重试只会再等一个超时。
+
+读取任意网站的通用流程与判定：
+
+| 现象 | 信号 | 调用方处理 |
+| --- | --- | --- |
+| 站点不可达 | 导航返回 `2004`，错误信封 `data.reason=error_page` | 不重试、不绕过；记录后停下，人工排查网络 |
+| 超时仍未提交 | 导航返回 `2101`，`data.reason=not_committed`，带 `page_id` | 按 `page_id` 继续等或 `close`；不要原样重试 |
+| 页面仍在加载 | 导航成功但 `load_timeout=true` | 用 `wait`（`ready_state=complete` 或选择器）继续等，再读取 |
+| 登录 / 验证码 / 人机验证 | 页面可读，正文开头是验证页 | `wait-human` 等人工完成，**不绕过** |
+| 站点拦截（封禁页、`Access Denied`、403 页面） | 页面可读，正文开头是拦截说明 | 不换 IP、不改指纹重试；记录受阻并停下 |
+| 正常页面 | 页面可读 | `look text` / `dom` / `elements`，或页内 `eval_js` 做同源请求 |
+
+判定依据取 `look text` 的**开头几千字符**（验证页、拦截页都很短且标志在开头）；长正文里出现「验证码」多半是文章本身在讨论它，不能据此判为验证页。
 
 ## 5. 人工等待
 
@@ -312,6 +358,7 @@ go test -race ./chrome_plugin_none_cdp/...
 node --check chrome_plugin_none_cdp/service_worker.js
 node --check chrome_plugin_none_cdp/page_operation.js
 node --check chrome_plugin_none_cdp/options.js
+node --test chrome_plugin_none_cdp/tests/service_worker.test.js   # Service Worker 行为测试（chrome.* 与 WebSocket 用桩替换，含不可达站点 / 超时未提交 / 空闲计时 / 自重载）
 ```
 
 真实网站用例、测试配置、Token、截图和采集结果必须放在子工程外。仓库测试不依赖真实 Chrome。

@@ -206,6 +206,14 @@ go build -o /path/out/gowebplugin ./chrome_plugin_none_cdp/cmd/gowebplugin
 - 测试脚本、配置、Token、截图与采集结果全部位于子工程外（`/tmp/gowebplugin-e2e-20261130`），子工程只保留通用夹具与单元测试。
 - 已知环境因素：macOS 锁屏/休眠时 Chrome 的 Tab API 会挂起，表现为命令超时；唤醒后立即恢复，属系统状态而非接口缺陷。
 
+### 增量记录（2026-12-06）：站点不可达信号与未提交标签页（扩展 / 桥接 0.5.0）
+
+- 问题（经济知识库采集实测）：地址打不开时标签页停在 Chrome 错误页，`status=complete`、脚本注入全被拒；`new` / `navigate` 要等满超时才返回带 `load_timeout=true` 的「成功」，后续 `look` 只报 `2002 Frame with ID 0 is showing error page`；DNS 解析慢于超时的情况返回 `2000 tab has not committed…`。未提交的受管 Tab 还在 `pages/list` 里不可见、`close` 不掉，成为看不见的遗留标签页。
+- 修复：`2004` 立即失败、`new` / `new_tab` 失败自动关闭（`keep_failed=true` 保留）、`2101` + `data.reason=not_committed` 带回 `page_id`、`pages/list` 按目标地址列出未提交 Tab（`committed=false`）、`close` 不要求已提交、`wait_for` 提交前继续等、错误信封透传 `data`；`idle_ms` 口径写入文档（从最后一条命令结束起算，`list` 不计入）。详见 [`chrome_plugin_none_cdp/README.md`](./chrome_plugin_none_cdp/README.md) §4.6。
+- 验证：`go test ./chrome_plugin_none_cdp/...`、`node --test chrome_plugin_none_cdp/tests/service_worker.test.js`（17 例，mock Chrome）通过。真实 Chrome 修复前对照：连接被拒 / TLS 失败 → 8 秒后 `load_timeout=true`；DNS 解析慢于超时 → 8 秒后 `2000`。修复后的真实 Chrome 实测：需先重载扩展（旧版 Service Worker 不会自行换代码，见下一条），重载后用同一组地址复测。
+- 扩展自重载：`POST /v1/extension/reload` 让 Service Worker 调 `chrome.runtime.reload()`，磁盘上的新脚本生效后重连桥接。实测 Service Worker 被桥接心跳与重连定时器一直唤着（桥接停 95 秒也不会空闲重启），不重载则旧代码一直运行。
+- 权限不变（未新增 `webNavigation`），只能给出「错误页」原因，拿不到 Chrome 的网络错误码。
+
 ## 9. 已知限制
 
 - `chrome://`、Chrome Web Store、其他扩展页面及受保护页面不可注入。
