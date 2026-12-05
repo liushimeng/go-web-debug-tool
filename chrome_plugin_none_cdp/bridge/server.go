@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -20,6 +21,13 @@ import (
 // fullPageLookTimeoutMS is the command timeout used for a full-page
 // screenshot: every viewport slice is captured separately.
 const fullPageLookTimeoutMS = 180000
+
+// maxRequestBodyBytes is the REST body limit shared by every authorized route.
+const maxRequestBodyBytes = 2 << 20
+
+// requestBodyReadTimeout bounds how long a route waits for a request body the
+// client announced but has not finished sending.
+const requestBodyReadTimeout = 30 * time.Second
 
 // Server exposes the local REST API and the extension-only websocket endpoint.
 type Server struct {
@@ -102,9 +110,38 @@ func (s *Server) authorized(next http.HandlerFunc) http.Handler {
 			writeErr(w, CodeUnauthorized, "unauthorized")
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
+		if !readRequestBody(w, r) {
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// readRequestBody consumes the whole request body before the route runs and
+// hands the route an in-memory copy, so the body limit holds on every route.
+//
+// For a "Connection: close" request net/http deliberately skips the unread
+// body once the route returns, and closing a socket that still holds unread
+// request bytes emits RST instead of FIN. A client that writes the body in a
+// second TCP segment (Python http.client always does) then loses the response
+// it has not read yet, which surfaces as intermittent ECONNRESET on loopback.
+// Draining first guarantees the socket is empty whenever it closes, whatever
+// the route does with the body.
+func readRequestBody(w http.ResponseWriter, r *http.Request) bool {
+	if r.Body == nil || r.Body == http.NoBody {
+		return true
+	}
+	controller := http.NewResponseController(w)
+	_ = controller.SetReadDeadline(time.Now().Add(requestBodyReadTimeout))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
+	_ = controller.SetReadDeadline(time.Time{})
+	if err != nil {
+		writeErr(w, CodeInvalidJSON, "invalid JSON body: "+err.Error())
+		return false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	r.ContentLength = int64(len(raw))
+	return true
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {

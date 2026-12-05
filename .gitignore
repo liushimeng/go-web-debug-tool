@@ -29,8 +29,10 @@ GoWebDebugTool.conf
 
 # 本地编译产物（多个实例共享同一源码）
 debug-tool
+GoWebDebugTool.exe
 
 # Chrome 插件桥接运行时配置（含随机 Token）与本地二进制
 chrome_plugin_none_cdp/bridge.conf
 chrome_plugin_none_cdp/bridge.conf.tmp
 chrome_plugin_none_cdp/gowebplugin
+chrome_plugin_none_cdp/gowebplugin.exe

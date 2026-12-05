@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -357,6 +359,95 @@ func TestCloseAllAndConfigEndpoints(t *testing.T) {
 	env := <-resultCh
 	if env.Code != CodeOK || env.Data.(map[string]any)["closed"] != float64(3) {
 		t.Fatalf("close-all response = %#v", env)
+	}
+}
+
+// sendBodyInSecondSegment writes "Connection: close" request headers, waits
+// until the bridge had every chance to answer, and only then sends the JSON
+// body. This is what Python http.client does on every request.
+func sendBodyInSecondSegment(t *testing.T, s *Server, ts *httptest.Server, path string) []byte {
+	t.Helper()
+	conn, err := net.Dial("tcp", ts.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	host := net.JoinHostPort(s.cfg.ListenHost, fmt.Sprint(s.cfg.ListenPort))
+	head := fmt.Sprintf("POST %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\n"+
+		"Content-Type: application/json\r\nConnection: close\r\nContent-Length: 2\r\n\r\n", path, host, s.cfg.AuthToken)
+	if _, err := conn.Write([]byte(head)); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	buffer := make([]byte, 512)
+	if n, err := conn.Read(buffer); err == nil {
+		t.Fatalf("%s answered before the request body arrived: %q", path, buffer[:n])
+	} else if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+		t.Fatalf("%s read while the body is pending: %v", path, err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write([]byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	response, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("%s response was lost after the body was sent: %v", path, err)
+	}
+	if !bytes.HasPrefix(response, []byte("HTTP/1.1 200")) || !bytes.Contains(response, []byte(`"code":`)) {
+		t.Fatalf("%s response = %q", path, response)
+	}
+	return response
+}
+
+// A socket closed with unread request bytes emits RST instead of FIN, and the
+// client loses the response it has not read yet. Routes that ignore the body
+// (status, list) must therefore not answer before the whole body arrived.
+func TestConnectionCloseWaitsForRequestBody(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	for _, path := range []string{"/v1/status", "/v1/pages/list", "/v1/pages/close-all"} {
+		sendBodyInSecondSegment(t, s, ts, path)
+	}
+}
+
+func TestOversizedBodyIsRejectedOnBodylessRoute(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	raw := bytes.Repeat([]byte("x"), maxRequestBodyBytes+1)
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/status", bytes.NewReader(raw))
+	req.Header.Set("Authorization", "Bearer "+s.cfg.AuthToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope Envelope
+	_ = json.NewDecoder(resp.Body).Decode(&envelope)
+	resp.Body.Close()
+	if envelope.Code != CodeInvalidJSON || !strings.Contains(envelope.Message, "request body too large") {
+		t.Fatalf("oversized body on /v1/status = %#v", envelope)
+	}
+}
+
+func TestReplacementFailsInFlightCommandsImmediately(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	oldConn := dialExtension(t, s, ts, s.cfg.AuthToken)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	resultCh := make(chan CommandResult, 1)
+	go func() { resultCh <- s.hub.Call(ctx, "eval_js", "ext_1", nil) }()
+	if command := readCommand(t, oldConn); command.Action != "eval_js" {
+		t.Fatalf("command = %#v", command)
+	}
+	// A command sent by a caller that saw hello_ok must always reach the
+	// extension; if the bridge had not published the connection yet it would
+	// have failed with 2100 and the read above would block until the ping
+	// deadline closes the socket.
+	dialExtension(t, s, ts, s.cfg.AuthToken)
+	select {
+	case result := <-resultCh:
+		if result.OK || result.Code != CodeExtensionDisconnected {
+			t.Fatalf("in-flight command on the replaced connection = %#v", result)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight command on the replaced connection was left waiting for its own timeout")
 	}
 }
 

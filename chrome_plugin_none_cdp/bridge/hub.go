@@ -84,6 +84,29 @@ func (h *Hub) Run(conn *websocket.Conn, expectedToken string) error {
 	if hello.Type != "hello" || !tokenEqual(hello.Token, expectedToken) {
 		return errors.New("extension authentication failed")
 	}
+	// Publish the connection before announcing it. A caller that reacts to
+	// hello_ok by sending a command must never be told the extension is not
+	// connected, so the swap happens first and hello_ok goes out afterwards.
+	h.mu.Lock()
+	old := h.conn
+	h.conn = conn
+	h.extensionID = hello.ExtensionID
+	h.extensionVersion = hello.ExtensionVersion
+	h.remoteAddr = conn.RemoteAddr().String()
+	// Every waiter registered so far was bound to the connection being replaced
+	// and can never be answered, so take them over together with the swap.
+	var stale map[string]chan CommandResult
+	if old != nil {
+		stale, h.pending = h.pending, make(map[string]chan CommandResult)
+	}
+	h.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+		for _, ch := range stale {
+			complete(ch, CommandResult{OK: false, Code: CodeExtensionDisconnected,
+				Message: "extension reconnected while the command was in flight"})
+		}
+	}
 	if err := h.writeJSON(conn, map[string]any{"type": "hello_ok", "extension_id": hello.ExtensionID}); err != nil {
 		return err
 	}
@@ -91,16 +114,6 @@ func (h *Hub) Run(conn *websocket.Conn, expectedToken string) error {
 	// Service Worker that restarted after memory eviction gets it again.
 	_ = h.writeJSON(conn, h.configMessage())
 
-	h.mu.Lock()
-	old := h.conn
-	h.conn = conn
-	h.extensionID = hello.ExtensionID
-	h.extensionVersion = hello.ExtensionVersion
-	h.remoteAddr = conn.RemoteAddr().String()
-	h.mu.Unlock()
-	if old != nil {
-		_ = old.Close()
-	}
 	defer func() {
 		if h.detach(conn) {
 			h.failAll(CommandResult{OK: false, Code: CodeExtensionDisconnected, Message: "extension disconnected"})
