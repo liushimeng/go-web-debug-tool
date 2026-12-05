@@ -222,3 +222,15 @@ go build -o /path/out/gowebplugin ./chrome_plugin_none_cdp/cmd/gowebplugin
 - 可见窗口截图会随窗口遮挡、最小化和 Retina 缩放变化。
 - Service Worker 可能休眠；WebSocket onMessage/onClose 事件会唤醒它，后台使用 alarms/keepalive 与指数退避重连，命令服务必须容忍重连。
 - 网络响应体、Console 历史、Performance Trace、Lighthouse 不属于非 CDP 插件能力。
+
+## 增量记录（2026-12-06，0.5.1）：不依赖 eval 的同源取数 / 下载
+
+- 问题：经济知识库管线在达拉斯联储等站点上走插件回退下载 PDF 时，`eval_js` 报
+  `EvalError: Evaluating a string as JavaScript violates the following Content Security Policy directive`——这些页面的
+  `script-src` 不含 `unsafe-eval`，MAIN world 的动态 eval 被页面 CSP 拒绝；页内 fetch / 下载此前只有这一条通道。
+- 方案：新增 `look info=fetch`（及 `fetch_chunk` / `fetch_clear`）。它是 `page_operation.js` 里的固定函数，经
+  `chrome.scripting.executeScript` 注入隔离世界，不做字符串求值，因此不受页面 CSP 约束；只允许同源地址，默认 `credentials: omit`。
+  文本直接返回；二进制在页内转 base64 后按片暂存（最多两份），逐片取回后由调用方清除。附件下载不再受 `eval_js` 的 1 MiB 返回上限与页面 CSP 限制。
+- 兼容：桥接对 `info` 透传，Go 侧只升级版本常量；旧扩展遇到该 `info` 返回 `unsupported non-CDP inspection`，调用方据此回退 `eval_js`。
+- 文档：`chrome_plugin_none_cdp/README.md` §4.2 / §4.3 / §4.6（判定表新增「页面脚本策略禁止 unsafe-eval」一行）、两份 Agent 入口同步。
+- 测试：`tests/service_worker.test.js` 新增 3 例（隔离世界注入与结果透传、二进制分片拼回原始字节并清除、跨源地址拒绝与被拒不抛错），共 21 例。

@@ -231,15 +231,21 @@ function createHarness() {
       onAttached: listener(),
     },
     scripting: {
-      async executeScript({ target, func, args = [] }) {
+      async executeScript({ target, func, args = [], world = "ISOLATED" }) {
         const tab = tabs.get(target.tabId);
         if (!tab) throw new Error(`No tab with id: ${target.tabId}.`);
         settle();
+        tab.lastWorld = world;
         // 错误页（chrome-error://chromewebdata/）拒绝一切脚本注入
         if (tab.errorPage) throw new Error(errorPageMessage(tab.url));
         const request = args[0];
         if (func.name === "pageOperation") {
           tab.injections = (tab.injections || 0) + 1;
+          if (typeof request.op === "string" && request.op.startsWith("fetch")) {
+            // fetch 系列跑真实的 pageOperation（page_operation.js 已随 Service Worker 载入沙箱），
+            // 页面里的 location / fetch 由各用例在 context 上替换
+            return [{ result: await func(...args), documentId: tab.documentId }];
+          }
           return [{ result: operationResult(tab, request), documentId: tab.documentId }];
         }
         return [{ result: await func(...args), documentId: tab.documentId }];
@@ -293,6 +299,9 @@ function createHarness() {
     clearInterval: never,
     AbortController,
     URL,
+    btoa,
+    // Service Worker 自带的 location；fetch 系列用例把它当作受管页面的地址
+    location: { href: HEALTHY, origin: new URL(HEALTHY).origin },
   });
   harness.context = context;
   // 直接走扩展内部的命令入口，等价于桥接经 WebSocket 下发的 command
@@ -619,4 +628,65 @@ test("the result envelope sent over the WebSocket carries code 2004 and the mani
   });
   assert.equal(harness.store.bridge_last_command_status, "error");
   assert.match(harness.store.bridge_last_error, /^new failed: /);
+});
+
+// ---- look info=fetch：隔离世界里的同源取数 / 下载（不依赖 eval，页面 CSP 禁止 unsafe-eval 时也能用）----
+
+async function openHealthy(harness) {
+  harness.plans.create = (url) => healthyPage(url, "Healthy", "doc-fetch");
+  return (await harness.command("new", { url: HEALTHY })).page_id;
+}
+
+test("fetch inspection runs the fixed page function in the isolated world and passes the result through", async () => {
+  const harness = createHarness();
+  const pageID = await openHealthy(harness);
+  let info = null;
+  harness.context.fetch = async (url, init) => {
+    info = { url, credentials: init.credentials };
+    return { ok: true, status: 200, url, headers: { get: () => "application/json" }, text: async () => "{\"items\":[]}" };
+  };
+  const result = await harness.command("look", { info: "fetch", url: "/api/list?page=2", credentials: "same-origin", as_text: true }, pageID);
+  const tab = harness.tabs.get(tabNumberOf(pageID));
+  assert.equal(tab.lastWorld, "ISOLATED", "fetch must not rely on MAIN-world eval");
+  assert.deepEqual(info, { url: new URL("/api/list?page=2", HEALTHY).href, credentials: "same-origin" });
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 200);
+  assert.equal(result.text, "{\"items\":[]}");
+  assert.equal(result.truncated, false);
+});
+
+test("fetch inspection downloads a binary in base64 chunks and clears them afterwards", async () => {
+  const harness = createHarness();
+  const pageID = await openHealthy(harness);
+  const bytes = Uint8Array.from({ length: 1500 }, (_, index) => (index * 7) % 256);
+  harness.context.fetch = async (url) => ({ ok: true, status: 200, url, headers: { get: () => "application/pdf" }, arrayBuffer: async () => bytes.buffer });
+  const first = await harness.command("look", { info: "fetch", url: "/paper.pdf", chunk_size: 700 }, pageID);
+  assert.equal(first.ok, true);
+  assert.equal(first.size, 1500);
+  assert.equal(first.chunks, 3);
+  assert.equal(first.content_type, "application/pdf");
+  const parts = [];
+  for (let index = 0; index < first.chunks; index += 1) {
+    parts.push((await harness.command("look", { info: "fetch_chunk", token: first.token, index }, pageID)).data);
+  }
+  assert.equal(Buffer.from(parts.join(""), "base64").equals(Buffer.from(bytes)), true, "chunks must rebuild the original bytes");
+  await harness.command("look", { info: "fetch_clear", token: first.token }, pageID);
+  const gone = await outcome(harness.command("look", { info: "fetch_chunk", token: first.token, index: 0 }, pageID));
+  assert.equal(gone.ok, false);
+});
+
+test("fetch inspection rejects cross-origin URLs and reports refusals without throwing", async () => {
+  const harness = createHarness();
+  const pageID = await openHealthy(harness);
+  let called = 0;
+  harness.context.fetch = async (url) => {
+    called += 1;
+    return { ok: url.endsWith("/ok.pdf"), status: url.endsWith("/ok.pdf") ? 200 : 403, url, headers: { get: () => "" }, arrayBuffer: async () => new ArrayBuffer(0) };
+  };
+  const cross = await outcome(harness.command("look", { info: "fetch", url: "https://other.example.org/x.json" }, pageID));
+  assert.equal(cross.ok, false);
+  assert.match(String(cross.error.message), /same-origin/);
+  assert.equal(called, 0, "a cross-origin URL must be refused before any request is made");
+  const refused = await harness.command("look", { info: "fetch", url: "/denied.pdf" }, pageID);
+  assert.deepEqual(plain(refused), { ok: false, status: 403, content_type: "", url: new URL("/denied.pdf", HEALTHY).href });
 });

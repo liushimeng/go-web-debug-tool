@@ -316,6 +316,60 @@ async function pageOperation(request) {
       locate(params).scrollIntoView({ block: params.block || "center", inline: "center", behavior: "instant" });
       return { scrolled: true };
     }
+    case "fetch": {
+      // 同源 GET / 下载（固定函数，运行在隔离世界）。页面 CSP 不允许 unsafe-eval 时 eval_js 用不了
+      // （达拉斯联储等站点的页面脚本策略很严），这条通道不依赖字符串求值，仍然可以取接口数据和附件。
+      // 只允许同源地址：跨源请求请走 eval_js，让页面的 CORS / CSP 规则自行裁决。
+      // 文本直接返回；二进制转 base64 后按片暂存在隔离世界里，由 fetch_chunk 逐片取回、fetch_clear 清除。
+      const target = new URL(String(params.url || ""), location.href);
+      if (target.origin !== location.origin) throw new Error(`fetch only allows same-origin URLs: ${target.href}`);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.max(1000, maxInt(params.timeout_ms, 60000, 600000)));
+      try {
+        const response = await fetch(target.href, {
+          credentials: params.credentials === "same-origin" ? "same-origin" : "omit",
+          signal: controller.signal,
+        });
+        const contentType = response.headers.get("content-type") || "";
+        if (!response.ok) return { ok: false, status: response.status, content_type: contentType, url: response.url };
+        if (params.as_text) {
+          const text = await response.text();
+          const maxChars = maxInt(params.max_chars, 900000, 900000);
+          return { ok: true, status: response.status, content_type: contentType, url: response.url, text: text.slice(0, maxChars), truncated: text.length > maxChars };
+        }
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        const maxBytes = maxInt(params.max_bytes, 60 * 1024 * 1024, 256 * 1024 * 1024);
+        if (bytes.length > maxBytes) return { ok: false, status: 0, error: "too_large", size: bytes.length, max_bytes: maxBytes };
+        let binary = "";
+        for (let index = 0; index < bytes.length; index += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(index, index + 0x8000));
+        const base64 = btoa(binary);
+        const chunkSize = maxInt(params.chunk_size, 900000, 900000);
+        const chunks = [];
+        for (let index = 0; index < base64.length; index += chunkSize) chunks.push(base64.slice(index, index + chunkSize));
+        const store = (globalThis.__gwdtFetchChunks = globalThis.__gwdtFetchChunks || new Map());
+        // 最多同时保留两份下载，丢弃最旧的，避免大附件在页面里越积越多
+        while (store.size >= 2) store.delete(store.keys().next().value);
+        const token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+        store.set(token, chunks);
+        return { ok: true, status: response.status, content_type: contentType, url: response.url, size: bytes.length, token, chunks: chunks.length };
+      } catch (error) {
+        return { ok: false, status: 0, error: String(error).slice(0, 200) };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    case "fetch_chunk": {
+      const chunks = (globalThis.__gwdtFetchChunks || new Map()).get(String(params.token || ""));
+      const index = Number(params.index);
+      if (!chunks || !Number.isInteger(index) || index < 0 || index >= chunks.length) {
+        throw new Error("fetch chunk is not available (page navigated or an older extension is running)");
+      }
+      return { index, data: chunks[index] };
+    }
+    case "fetch_clear": {
+      if (globalThis.__gwdtFetchChunks) globalThis.__gwdtFetchChunks.delete(String(params.token || ""));
+      return { cleared: true };
+    }
     default:
       throw new Error(`unsupported page operation: ${op}`);
   }

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "GoWebDebugTool Non-CDP Bridge",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "minimum_chrome_version": "116",
   "description": "Human-supervised page reading and interaction through a local bridge, without Chrome DevTools Protocol.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvaKywixfvmOxNnxVhx6hoWBhp8jiJ9BZofhNJyNUVcDGT9BSWnVKjnIcAK8sHgPpBJzPTHsBsdK8tNZwMI4FAxBUoi26kZMQMgFimAzSW/tERah9IJgewmMTcmdUNloofcojhgiOxO/9q6en7PYJxzUsIZEIoN4Q8J2zQyAjcRKvza+ZOPju8QoFb4opejlXebF8Y2hMtlgVbyUkAO48nakalpoNGze2peir/lVm5SypqwiQpHJNzVu3PYwTqGmIqjuWF+msKG9S8CG143+EC7nRzc/MDNDzBDSMYgKnOo9eoIw4YGfmq2vh2n+HIW21RqJUPqfRoKBr0zv0vKpDPwIDAQAB",

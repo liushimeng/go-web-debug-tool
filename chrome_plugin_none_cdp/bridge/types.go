@@ -1,6 +1,6 @@
 package bridge
 
-const ExtensionVersion = "0.5.0"
+const ExtensionVersion = "0.5.1"
 
 const (
 	CodeOK                    = 0

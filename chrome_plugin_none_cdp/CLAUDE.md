@@ -79,6 +79,8 @@ node --test chrome_plugin_none_cdp/tests/service_worker.test.js   # Service Work
 
 REST：`/v1/status`、`/v1/pages/list`、`/v1/pages/new`、`/v1/pages/control`、`/v1/pages/look`、`/v1/pages/close`、`/v1/pages/close-all`、`/v1/pages/wait-human`、`/v1/config`、`/v1/extension/reload`。统一信封 `{code,message,data}`，Token 见配置。
 
+**同源取数 / 下载（≥ 0.5.1）**：`look info=fetch` 在隔离世界里用固定函数发同源 GET（文本或 base64 分片的二进制，`fetch_chunk` 取片、`fetch_clear` 清除），不依赖字符串求值，页面 CSP 禁止 `unsafe-eval` 时照常可用；只允许同源地址。
+
 **改了扩展脚本后**：重建桥接后调用 `POST /v1/extension/reload`，扩展自行重载并重连（需当前运行的扩展已是 ≥ 0.5.0；在途命令以 `2100` 失败，调用方按需重试）。`/v1/status` 的 `extension_version` 应随之变成新版本号。
 
 **资源回收（防泄漏）**：受管 Tab 超过 `managed_idle_close_ms`（默认 15 分钟，`0` 关闭）无命令触碰且无在途命令时由扩展自动关闭；`POST /v1/config {"idle_close_ms": N}` 可热更新。每条管线收尾先 `close` 自己的 Tab，再调 `/v1/pages/close-all`（MCP `plugin_close_all_pages`）兜底，`/v1/pages/list` 应返回空列表。
@@ -107,7 +109,7 @@ curl -X POST http://127.0.0.1:29100/v1/pages/new \
 ## 8. 约束
 
 - 扩展版本必须与 `bridge/types.go` 的 `ExtensionVersion` 一致（`bridge/manifest_test.go` 会断言）。
-- `eval_js` 仅支持 MAIN world 且受页面 CSP 限制；固定 DOM 操作默认隔离世界。
+- `eval_js` 仅支持 MAIN world 且受页面 CSP 限制；固定 DOM 操作默认隔离世界。`eval_js` 报 `EvalError: Evaluating a string as JavaScript violates the following Content Security Policy directive` 说明页面脚本策略禁止 `unsafe-eval`——这不是站点拦截，同源取数 / 下载改用 `look info=fetch`，DOM 读取照旧。
 - 全页截图靠滚动 + 分段拼接：`sticky` / `fixed` 页头页脚会在每段重复；拼接画布超过 `MaxStitchedPixels` 返回 `2103`，需调小 `max_height`。
 - 真实网站用例、测试配置、Token、截图和采集结果**不得**放进本目录，放子工程外；仓库内只保留不依赖真实 Chrome 的 mock 单元测试（`bridge/*_test.go`、`tests/`）。
 - 不得在代码或文档中加入 CDP、远程调试端口或 `chrome.debugger`。

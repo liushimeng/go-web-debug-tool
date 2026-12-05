@@ -617,7 +617,9 @@ async function lookPage(id, params) {
     const dataURL = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
     return { mime_type: "image/png", encoding: "base64", data: dataURL.split(",", 2)[1], url: tab.url, full_page: false };
   }
-  const supported = new Set(["page_meta", "url", "title", "ping", "text", "dom", "elements", "attributes", "local_storage", "session_storage"]);
+  // fetch / fetch_chunk / fetch_clear：隔离世界里的同源取数与附件下载（固定函数，不受页面 CSP 的 unsafe-eval 限制）
+  const supported = new Set(["page_meta", "url", "title", "ping", "text", "dom", "elements", "attributes", "local_storage", "session_storage",
+    "fetch", "fetch_chunk", "fetch_clear"]);
   if (!supported.has(info)) throw new Error(`unsupported non-CDP inspection: ${info}`);
   return executePage(id, info, params);
 }

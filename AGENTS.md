@@ -19,6 +19,7 @@ OpenCode / pi / OpenClaw / MCP 等) 完成页面浏览、调试与自动化采�
 - **非 CDP 插件模式**：`chrome_plugin_none_cdp/`，MV3 扩展 + 独立 Go HTTP/WebSocket 桥接 + stdio MCP，负责日常 Chrome 中人工监督的数据采集与页面交互；不使用 `chrome.debugger` 或远程调试端口。
 - 插件只操作显式受管、标题带 `GoWebDebugTool | ` 前缀的 Tab；其他日常页面不注入、不列出、不标识。两种模式遇到登录/验证码/人工核验都只等待人工，不绕过。
 - **站点不可达信号（插件模式，≥ 0.5.0）**：导航落在 Chrome 错误页（DNS 失败、主机不可达、连接重置 / 超时、证书错误）时，扩展立即返回 `2004`，不再等满超时后当成「加载慢」。这是该地址的终态：调用方记录后停下或换通道，不重试同一地址。超时仍未提交则返回 `2101`（`data.reason=not_committed`，带 `page_id`），按 `page_id` 继续等或关闭；`load_timeout=true` 才表示页面已提交、仍在加载。判定表与通用读取流程见 [`chrome_plugin_none_cdp/README.md`](./chrome_plugin_none_cdp/README.md) §4.6。
+- **同源取数 / 下载（插件模式，≥ 0.5.1）**：`look info=fetch` 在隔离世界里用固定函数发同源请求、下载附件（base64 分片：`fetch_chunk` / `fetch_clear`），不依赖字符串求值；页面 CSP 禁止 `unsafe-eval`（`eval_js` 报 `EvalError … Content Security Policy`）时改用它，那不是站点拦截。
 - **受管 Tab 资源回收**：超过 `managed_idle_close_ms`（默认 15 分钟）无命令触碰且无在途命令的受管 Tab 由扩展自动关闭；`POST /v1/pages/close-all`（MCP `plugin_close_all_pages`）一键清空，`POST /v1/config` 热更新阈值。管线 `finally` 里先关自己的 Tab、再 `close-all` 兜底。
 - **扩展自重载**：`POST /v1/extension/reload` 让扩展重新读取磁盘上的脚本后重连桥接，修改 Service Worker 后不必人工到 `chrome://extensions` 点「重新加载」（需当前运行的扩展 ≥ 0.5.0）。
 - 插件安装、构建与 API 唯一入口：[`chrome_plugin_none_cdp/README.md`](./chrome_plugin_none_cdp/README.md)；Agent Tools 自动加载入口：[`chrome_plugin_none_cdp/CLAUDE.md`](./chrome_plugin_none_cdp/CLAUDE.md) 与 [`chrome_plugin_none_cdp/AGENTS.md`](./chrome_plugin_none_cdp/AGENTS.md)（内容一致）。

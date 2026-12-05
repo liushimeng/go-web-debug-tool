@@ -76,7 +76,7 @@ curl -X POST http://127.0.0.1:29100/v1/status \
   "data": {
     "extension_connected": true,
     "extension_id": "dmjbeokdnjmfaijgcalbplhceclaepgd",
-    "extension_version": "0.5.0",
+    "extension_version": "0.5.1",
     "mode": "chrome_extension_none_cdp"
   }
 }
@@ -158,12 +158,17 @@ curl -X POST http://127.0.0.1:29100/v1/status \
 - `local_storage`、`session_storage`：可能包含敏感信息，只按需读取。
 - `screenshot`：当前可见窗口 PNG；目标 Tab 必须 active，或传 `params.activate=true` 显式切换焦点。
   - `params.full_page=true` 时改为**全页截图**（滚动 + 分段拼接），参数见 §4.4。
+- `fetch`（≥ 0.5.1）：**同源 GET / 下载**，在隔离世界里用固定函数执行，不经过字符串求值，页面 CSP 禁止 `unsafe-eval` 时也能用（`eval_js` 在这种页面上会报 `EvalError`）。只允许与当前页面同源的地址，跨源请求走 `eval_js`。
+  - 文本：`{"url": "/api/list?page=2", "as_text": true, "credentials": "same-origin", "timeout_ms": 60000, "max_chars": 900000}` → `{"ok": true, "status": 200, "content_type": "…", "url": "…", "text": "…", "truncated": false}`。
+  - 二进制（PDF 等附件）：不传 `as_text`，可选 `max_bytes`（默认 60 MiB，上限 256 MiB）、`chunk_size`（默认 900000）。页内转 base64 后按片暂存，返回 `{"ok": true, "size": 123456, "chunks": 2, "token": "…"}`；再用 `fetch_chunk`（`token` + `index`）逐片取回拼接，最后 `fetch_clear`（`token`）清掉。页内最多同时保留两份下载，淘汰最旧的。
+  - `credentials` 默认 `omit`；`same-origin` 只用于站点自己的匿名会话（翻页令牌），不得用于读取登录态数据。
+  - 请求失败不抛错：`{"ok": false, "status": 403, "content_type": "", "url": "…"}`，`status=0` 表示网络中断、超时或超过 `max_bytes`（`error` 字段给出原因）。
 
 `elements` 的 `count`/`returned_count` 是实际返回条数；`truncated=true` 表示被 `max_items` 截断。`index` 越界会报错，不会静默点击最后一个元素。
 
 ### 4.3 `eval_js` 返回值
 
-固定 DOM 操作默认在 `ISOLATED` world。MV3 扩展 CSP 禁止隔离世界执行任意字符串 eval，因此 `eval_js` 只支持 `MAIN`（默认值），用于显式访问页面 JS 变量。MAIN world 的动态 eval 受页面 CSP 限制，失败时返回具体错误，固定 DOM 操作不受影响。
+固定 DOM 操作默认在 `ISOLATED` world。MV3 扩展 CSP 禁止隔离世界执行任意字符串 eval，因此 `eval_js` 只支持 `MAIN`（默认值），用于显式访问页面 JS 变量。MAIN world 的动态 eval 受页面 CSP 限制，失败时返回具体错误，固定 DOM 操作不受影响。**同源取数与附件下载请优先用 `look info=fetch`**（§4.2）：它不依赖字符串求值，在脚本策略很严的页面（央行、政府站点常见的 `script-src` 不含 `unsafe-eval`）上照常可用。
 
 ```json
 {
@@ -297,7 +302,8 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 | 页面仍在加载 | 导航成功但 `load_timeout=true` | 用 `wait`（`ready_state=complete` 或选择器）继续等，再读取 |
 | 登录 / 验证码 / 人机验证 | 页面可读，正文开头是验证页 | `wait-human` 等人工完成，**不绕过** |
 | 站点拦截（封禁页、`Access Denied`、403 页面） | 页面可读，正文开头是拦截说明 | 不换 IP、不改指纹重试；记录受阻并停下 |
-| 正常页面 | 页面可读 | `look text` / `dom` / `elements`，或页内 `eval_js` 做同源请求 |
+| 页面脚本策略禁止 `unsafe-eval` | `eval_js` 返回 `2002`，message 以 `EvalError: Evaluating a string as JavaScript violates the following Content Security Policy directive` 开头 | 不是站点拦截：同源取数 / 下载改用 `look info=fetch`，DOM 读取照旧；只有确需页面 JS 变量时才受限 |
+| 正常页面 | 页面可读 | `look text` / `dom` / `elements`，同源请求用 `look info=fetch`，跨源或要读页面 JS 变量时用 `eval_js` |
 
 判定依据取 `look text` 的**开头几千字符**（验证页、拦截页都很短且标志在开头）；长正文里出现「验证码」多半是文章本身在讨论它，不能据此判为验证页。
 
@@ -346,6 +352,7 @@ MCP 工具调用并发执行，长人工等待不阻塞 `ping` 或 `notification
 - 仅允许 loopback 监听和配置的 Host；普通网页 Origin 无法调用 REST 或取得配对信息。
 - WebSocket Origin 不是独立认证，仍需首包 Token；本地恶意进程可以伪造 Origin，因此 Token 配置文件也必须保护。
 - `manifest.key` 是固定扩展 ID 的公钥，不是私钥。
+- `fetch` 只允许与当前页面同源的地址，默认不带凭据（`omit`）；`same-origin` 只用于站点自己的匿名会话，不得用于读取登录态数据。页内暂存的下载分片最多两份，调用方取完后应 `fetch_clear`。
 - `<all_urls>` 仅用于页面注入和可见窗口截图；代码仍强制受管 HTTP/HTTPS Tab，不支持 `chrome://`、Chrome Web Store、受保护页面和跨源 iframe，首版只操作顶层 frame。
 - DOM 合成事件不是 CDP 可信输入；系统文件选择器等控件需要人工操作。
 - Service Worker 使用应用层 WebSocket 心跳和指数退避重连；断连后不会自动重放点击或 eval。
