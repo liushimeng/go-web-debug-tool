@@ -118,13 +118,19 @@ func TestBootstrapIsExtensionOnly(t *testing.T) {
 
 func dialExtension(t *testing.T, s *Server, ts *httptest.Server, token string) *websocket.Conn {
 	t.Helper()
+	return dialExtensionVersion(t, s, ts, token, "")
+}
+
+// dialExtensionVersion 以指定的扩展版本配对；空串表示不上报版本（早期扩展）。
+func dialExtensionVersion(t *testing.T, s *Server, ts *httptest.Server, token, version string) *websocket.Conn {
+	t.Helper()
 	url := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/extension/ws"
 	header := http.Header{"Origin": []string{s.cfg.ExtensionOrigin}}
 	conn, _, err := websocket.DefaultDialer.Dial(url, header)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := conn.WriteJSON(extensionHello{Type: "hello", Token: token, ExtensionID: strings.TrimPrefix(s.cfg.ExtensionOrigin, "chrome-extension://")}); err != nil {
+	if err := conn.WriteJSON(extensionHello{Type: "hello", Token: token, ExtensionID: strings.TrimPrefix(s.cfg.ExtensionOrigin, "chrome-extension://"), ExtensionVersion: version}); err != nil {
 		t.Fatal(err)
 	}
 	var reply map[string]any
@@ -273,6 +279,35 @@ func TestHelloPushesIdleConfig(t *testing.T) {
 	}
 	if msg["type"] != "config" || msg["idle_close_ms"] != float64(123000) {
 		t.Fatalf("config push = %#v", msg)
+	}
+}
+
+func TestStatusFlagsOutdatedExtension(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	statusData := func() map[string]any {
+		envelope := requestEnvelope(t, ts, "/v1/status", s.cfg.AuthToken, map[string]any{}, "")
+		data, _ := envelope.Data.(map[string]any)
+		return data
+	}
+	// 浏览器里的扩展没随源码重新加载：状态里明确标出来
+	dialExtensionVersion(t, s, ts, s.cfg.AuthToken, "0.4.1")
+	if data := statusData(); data["extension_outdated"] != true || data["bridge_version"] != ExtensionVersion ||
+		data["extension_version"] != "0.4.1" {
+		t.Fatalf("outdated status = %#v", data)
+	}
+	dialExtensionVersion(t, s, ts, s.cfg.AuthToken, ExtensionVersion)
+	if data := statusData(); data["extension_outdated"] != nil {
+		t.Fatalf("current status = %#v", data)
+	}
+	for a, b := range map[string]string{"": "0.5.1", "0.4.9": "0.5.0", "0.5": "0.5.1", "abc": "0.1"} {
+		if !versionLess(a, b) {
+			t.Fatalf("versionLess(%q, %q) = false", a, b)
+		}
+	}
+	for _, pair := range [][2]string{{"0.5.1", "0.5.1"}, {"0.6.0", "0.5.1"}, {"0.5.1", ""}, {"0.10.0", "0.9.9"}} {
+		if versionLess(pair[0], pair[1]) {
+			t.Fatalf("versionLess(%q, %q) = true", pair[0], pair[1])
+		}
 	}
 }
 

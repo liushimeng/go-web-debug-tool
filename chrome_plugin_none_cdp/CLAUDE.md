@@ -81,7 +81,7 @@ REST：`/v1/status`、`/v1/pages/list`、`/v1/pages/new`、`/v1/pages/control`�
 
 **同源取数 / 下载（≥ 0.5.1）**：`look info=fetch` 在隔离世界里用固定函数发同源 GET（文本或 base64 分片的二进制，`fetch_chunk` 取片、`fetch_clear` 清除），不依赖字符串求值，页面 CSP 禁止 `unsafe-eval` 时照常可用；只允许同源地址。
 
-**改了扩展脚本后**：重建桥接后调用 `POST /v1/extension/reload`，扩展自行重载并重连（需当前运行的扩展已是 ≥ 0.5.0；在途命令以 `2100` 失败，调用方按需重试）。`/v1/status` 的 `extension_version` 应随之变成新版本号。
+**改了扩展脚本后**：重建桥接后调用 `POST /v1/extension/reload`，扩展自行重载并重连（需当前运行的扩展已是 ≥ 0.5.0；在途命令以 `2100` 失败，调用方按需重试）。`/v1/status` 的 `extension_version` 应随之变成新版本号；浏览器里加载的扩展版本低于 `bridge_version` 时状态里带 `extension_outdated: true`（Chrome 重启前一直是旧版，需到 `chrome://extensions` 重新加载）。
 
 **资源回收（防泄漏）**：受管 Tab 超过 `managed_idle_close_ms`（默认 15 分钟，`0` 关闭）无命令触碰且无在途命令时由扩展自动关闭；`POST /v1/config {"idle_close_ms": N}` 可热更新。每条管线收尾先 `close` 自己的 Tab，再调 `/v1/pages/close-all`（MCP `plugin_close_all_pages`）兜底，`/v1/pages/list` 应返回空列表。
 

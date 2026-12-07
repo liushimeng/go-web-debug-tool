@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -256,8 +258,32 @@ func (h *Hub) Status() map[string]any {
 		status["extension_id"] = h.extensionID
 		status["extension_version"] = h.extensionVersion
 		status["extension_remote_addr"] = h.remoteAddr
+		// 浏览器里加载的扩展可能落后于桥接（改了源码没在 chrome://extensions 重新加载）：
+		// 旧扩展没有的新 info / 错误码不会出现，明确标出来，免得被当成站点问题排查
+		status["bridge_version"] = ExtensionVersion
+		if versionLess(h.extensionVersion, ExtensionVersion) {
+			status["extension_outdated"] = true
+		}
 	}
 	return status
+}
+
+// versionLess 按点分数字逐段比较，a 低于 b 时为 true；空串与无法解析的段按 0 计。
+func versionLess(a, b string) bool {
+	as, bs := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(as) || i < len(bs); i++ {
+		var x, y int
+		if i < len(as) {
+			x, _ = strconv.Atoi(as[i])
+		}
+		if i < len(bs) {
+			y, _ = strconv.Atoi(bs[i])
+		}
+		if x != y {
+			return x < y
+		}
+	}
+	return false
 }
 
 func (h *Hub) Close() {

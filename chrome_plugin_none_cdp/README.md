@@ -77,10 +77,15 @@ curl -X POST http://127.0.0.1:29100/v1/status \
     "extension_connected": true,
     "extension_id": "dmjbeokdnjmfaijgcalbplhceclaepgd",
     "extension_version": "0.5.1",
+    "bridge_version": "0.5.1",
     "mode": "chrome_extension_none_cdp"
   }
 }
 ```
+
+`bridge_version` 是桥接（磁盘上的源码）的版本。浏览器里加载的扩展落后于它时（改了源码没在 `chrome://extensions` 重新加载，Chrome 重启前一直是旧版）多出 `"extension_outdated": true`：旧扩展没有新版的 `info`（如 `fetch`）和错误码（如 `2004` / `2101`），先重载扩展，不要把它当成站点问题排查。
+
+配置文件在桥接运行期间被清理（如 `/tmp` 被清空）时，运行中的 Token 无法找回：重启桥接即可，新配置会生成新 Token，扩展自动重新配对并重连。
 
 ## 3. 受管标签页与明显标识
 
@@ -303,6 +308,7 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 | 登录 / 验证码 / 人机验证 | 页面可读，正文开头是验证页 | `wait-human` 等人工完成，**不绕过** |
 | 站点拦截（封禁页、`Access Denied`、403 页面） | 页面可读，正文开头是拦截说明 | 不换 IP、不改指纹重试；记录受阻并停下 |
 | 页面脚本策略禁止 `unsafe-eval` | `eval_js` 返回 `2002`，message 以 `EvalError: Evaluating a string as JavaScript violates the following Content Security Policy directive` 开头 | 不是站点拦截：同源取数 / 下载改用 `look info=fetch`，DOM 读取照旧；只有确需页面 JS 变量时才受限 |
+| 受管页突然读不了 | `eval_js` 返回 `2002`，message 为 `evaluation returned no result` | 瞬时状态：标签页被浏览器回收（内存紧张时）或页面正在重载，脚本注入没有返回。`close` 该页后重新 `new` / `navigate` 再读（退避几秒），不要因此放弃插件通道去撞直连 |
 | 正常页面 | 页面可读 | `look text` / `dom` / `elements`，同源请求用 `look info=fetch`，跨源或要读页面 JS 变量时用 `eval_js` |
 
 判定依据取 `look text` 的**开头几千字符**（验证页、拦截页都很短且标志在开头）；长正文里出现「验证码」多半是文章本身在讨论它，不能据此判为验证页。
