@@ -91,6 +91,8 @@ MCP 工具：`plugin_status`、`plugin_list_pages`、`plugin_new_page`、`plugin
 
 人工等待：`wait-human` 阻塞到条件成立或超时（上限 1 小时）；取消会通知扩展停止轮询。**不得自动绕过登录、短信、验证码或人工核验。**
 
+**扩展瞬断（`2100`）**：Service Worker 被浏览器回收后会自动重连，在途命令以 `2100` 失败且不会被执行两次；调用方等 `/v1/status` 的 `extension_connected` 恢复后重发读取 / 控制 / 关闭命令，`new` 按地址在 `pages/list` 对账后再决定是否重建（2026-12-08 采集实测：不重试会留下受管标签页并中断整批任务）。
+
 **站点不可达（`2004`）**：导航落在 Chrome 错误页（DNS 失败、主机不可达、连接重置 / 超时、证书错误）时 `new` / `new_tab` / `navigate` / `reload` / `back` / `forward` 立即返回 `2004`，对该页的后续 `look` / `eval_js` 同样返回 `2004`。`new` / `new_tab` 失败的标签页由扩展关闭（`keep_failed=true` 保留）。这是该地址的**终态**：不重试、不绕过，记录后停下或换通道，由人工排查网络。
 
 **超时仍未提交（`2101`，`data.reason=not_committed`）**：标签页保持打开并随错误返回 `page_id`，按 `page_id` 继续 `wait` 或 `close`，不要原样重试。`load_timeout=true` 才表示页面已提交、仍在加载。`pages/list` 按目标地址列出尚未提交的受管 Tab（`committed=false`），`close` 对任何受管 Tab 都有效。判定表与读取任意网站的通用流程见 [`README.md`](./README.md) §4.6。

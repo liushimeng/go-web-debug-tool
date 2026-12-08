@@ -284,6 +284,7 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 - `new` / `new_tab` 失败时调用方拿不到 `page_id`、无从关闭，扩展直接把该标签页关掉；需要人工在浏览器里查看错误页时传 `keep_failed=true` 保留。`navigate` 等已有 `page_id` 的命令不代为关闭，由调用方 `close`。
 - 标签页停在上一轮失败留下的错误页、而新导航尚未开始时，扩展最多等 1.5 秒：新导航开始就正常等待，否则才返回 `2004`。
 - `2004` 是该地址的**终态**：同一地址重试结果相同。调用方应记录「不可达」并停下或换通道，由人工检查网络 / 域名 / 证书后再试。
+- 连接超时的主机在超时之前不会出现错误页，只表现为 `2101`（`not_committed`）：同样按不可达处理，关掉标签页，不要原样重试（2026-12-08 实测：docs.iza.org 受管页 40 秒未提交，直连同样超时）。
 - `wait_for` / `wait-human` 不会因为错误页提前失败：它们等到各自超时（`2101` / `2102`），`wait_for` 超时的 message 里带上错误页原因，便于人工修复网络后刷新页面继续。
 
 **超时仍未提交**（`2101`）：到超时那一刻标签页还没提交到任何文档——站点很慢，或 DNS / 连接正在超时。返回
@@ -308,6 +309,7 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 | 登录 / 验证码 / 人机验证 | 页面可读，正文开头是验证页 | `wait-human` 等人工完成，**不绕过** |
 | 站点拦截（封禁页、`Access Denied`、403 页面） | 页面可读，正文开头是拦截说明 | 不换 IP、不改指纹重试；记录受阻并停下 |
 | 页面脚本策略禁止 `unsafe-eval` | `eval_js` 返回 `2002`，message 以 `EvalError: Evaluating a string as JavaScript violates the following Content Security Policy directive` 开头 | 不是站点拦截：同源取数 / 下载改用 `look info=fetch`，DOM 读取照旧；只有确需页面 JS 变量时才受限 |
+| 扩展瞬断 | `2100 Chrome extension disconnected`：MV3 的 Service Worker 被浏览器回收后自动重连，在途命令立即以 2100 失败（不会被执行两次） | 轮询 `/v1/status` 等 `extension_connected` 恢复（几秒到几十秒）后重发读取 / 控制 / 关闭命令；`new` 不要原样重发——响应丢失时无法判断标签页是否已建，按地址在 `pages/list` 里对账。短时间里反复断连说明浏览器内存紧张，放慢导航间隔 |
 | 受管页突然读不了 | `eval_js` 返回 `2002`，message 为 `evaluation returned no result` | 瞬时状态：标签页被浏览器回收（内存紧张时）或页面正在重载，脚本注入没有返回。`close` 该页后重新 `new` / `navigate` 再读（退避几秒），不要因此放弃插件通道去撞直连 |
 | 正常页面 | 页面可读 | `look text` / `dom` / `elements`，同源请求用 `look info=fetch`，跨源或要读页面 JS 变量时用 `eval_js` |
 
