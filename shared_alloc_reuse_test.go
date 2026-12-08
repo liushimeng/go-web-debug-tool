@@ -39,6 +39,7 @@ func TestSharedAllocReuse(t *testing.T) {
 
 	opts := CreatePageOpts{
 		Headless:    true,
+		NoSandbox:   true, // 沙箱受限环境（容器/CI/macOS 非 GUI 会话）必需
 		UserDataDir: profile,
 		Width:       1280,
 		Height:      800,

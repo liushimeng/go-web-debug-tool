@@ -449,6 +449,11 @@ type NewPageParams struct {
 type CreatePageOpts struct {
 	URL            string
 	Headless       bool
+	// NoSandbox 传递 Config.ChromeNoSandbox，控制是否给 Chrome 加 --no-sandbox。
+	// 沙箱受限环境（macOS 非 GUI 会话 / 容器 / CI）必须为 true，否则 Chrome
+	// 沙箱初始化失败会使其 DevTools 输出无法经 stdout pipe 到达 chromedp，
+	// 表现为建页稳定 20s 超时（2001 context canceled）。
+	NoSandbox      bool
 	UserDataDir    string
 	RemoteDebugURL string
 	UseRemote      bool
@@ -673,6 +678,7 @@ func (pm *PageManager) New(params NewPageParams) (string, string, string, error)
 	opts := CreatePageOpts{
 		URL:            params.URL,
 		Headless:       params.Headless || pm.cfg.ChromeHeadless,
+		NoSandbox:      pm.cfg.ChromeNoSandbox,
 		UserDataDir:    pm.cfg.ChromeUserDataDir,
 		RemoteDebugURL: pm.cfg.RemoteDebugURL,
 		UseRemote:      pm.cfg.AutoConnect && pm.cfg.RemoteDebugURL != "",
@@ -1294,6 +1300,7 @@ func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Cont
 	} else {
 		execOpts := append(chromedp.DefaultExecAllocatorOptions[:],
 			chromedp.Flag("headless", opts.Headless),
+			chromedp.Flag("no-sandbox", opts.NoSandbox),
 			chromedp.WindowSize(opts.Width, opts.Height),
 			// 禁用 Crashpad/Breakpad 崩溃报告：在 macOS 等受限环境下，
 			// Crashpad 尝试访问 ~/Library/Application Support/Google/Chrome/

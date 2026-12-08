@@ -23,6 +23,13 @@ type Config struct {
 	PIDFile            string   `json:"pid_file"`
 	PageTimeoutSeconds int      `json:"page_timeout_seconds"`
 	ChromeHeadless     bool     `json:"chrome_headless"`
+	// ChromeNoSandbox 启动时给 Chrome 加 --no-sandbox。
+	// 在沙箱受限环境（macOS 非 GUI 会话、Linux 容器、CI）中，Chrome 自身沙箱
+	// 初始化失败会导致其 "DevTools listening on" 输出无法经 stdout pipe 传给
+	// chromedp，表现为 NewChromePage 稳定 20s 超时 + 2001 context canceled。
+	// 默认 true：--no-sandbox 对正常桌面环境无副作用，且能覆盖上述场景；
+	// 需要恢复 Chrome 沙箱时显式设为 false。
+	ChromeNoSandbox    bool     `json:"chrome_no_sandbox"`
 	ChromeUserDataDir  string   `json:"chrome_user_data_dir"`
 	ChromeWidth        int      `json:"chrome_width"`
 	ChromeHeight       int      `json:"chrome_height"`
@@ -79,6 +86,7 @@ func DefaultConfig() *Config {
 		PIDFile:            "./GoWebDebugTool.pid",
 		PageTimeoutSeconds: 60,
 		ChromeHeadless:     false,
+		ChromeNoSandbox:    true,
 		ChromeUserDataDir:  "",
 		ChromeWidth:        1920,
 		ChromeHeight:       1080,
