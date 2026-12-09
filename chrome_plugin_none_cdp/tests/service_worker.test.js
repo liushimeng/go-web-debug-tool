@@ -62,9 +62,10 @@ class MockWebSocket {
   }
 }
 
-function createHarness() {
-  const tabs = new Map();
-  const store = {};
+// shared = { tabs, store }：模拟 Service Worker 重启时，新上下文沿用同一批标签页与 chrome.storage.local
+function createHarness(shared = {}) {
+  const tabs = shared.tabs || new Map();
+  const store = shared.store || {};
   const sockets = [];
   const timers = new Set();
   const removed = [];
@@ -280,6 +281,8 @@ function createHarness() {
       timers.clear();
     },
   };
+  shared.tabs = tabs;
+  shared.store = store;
   MockWebSocket.sockets = sockets;
   harnesses.push(harness);
   const context = vm.createContext({
@@ -578,6 +581,22 @@ test("list does not reset the idle timer; commands on a page do", async () => {
   assert.ok(third < second, `a command on the page should reset idle_ms, got ${second} then ${third}`);
 });
 
+test("a service worker restart does not make managed tabs look untouchable to the idle sweep", async () => {
+  const shared = {};
+  const first = createHarness(shared);
+  await bridgeReady(first);
+  first.plans.create = (url) => healthyPage(url, "Healthy", "doc-1");
+  const opened = await first.command("new", { url: HEALTHY });
+  // Service Worker 重启：新的 vm 上下文，受管集合（chrome.storage.local）与标签页保留，内存里的 lastUsed 丢失
+  const restarted = createHarness(shared);
+  await bridgeReady(restarted);
+  const idle = await idleOf(restarted, opened.page_id);
+  assert.ok(idle < 5000, `a managed tab must not look ancient after a service worker restart, got idle_ms=${idle}`);
+  // 紧接着的一次空闲扫描不会把它关掉
+  assert.equal(await vm.runInContext("sweepIdleTabs()", restarted.context), 0);
+  assert.deepEqual(restarted.removed, []);
+});
+
 test("healthy pages keep working: navigation result, eval_js expression and awaited script", async () => {
   const harness = createHarness();
   await bridgeReady(harness);
@@ -691,5 +710,73 @@ test("fetch inspection rejects cross-origin URLs and reports refusals without th
   assert.match(String(cross.error.message), /same-origin/);
   assert.equal(called, 0, "a cross-origin URL must be refused before any request is made");
   const refused = await harness.command("look", { info: "fetch", url: "/denied.pdf" }, pageID);
-  assert.deepEqual(plain(refused), { ok: false, status: 403, content_type: "", url: new URL("/denied.pdf", HEALTHY).href });
+  assert.deepEqual(plain(refused), { ok: false, status: 403, content_type: "", url: new URL("/denied.pdf", HEALTHY).href, error_text: "" });
+});
+
+test("fetch inspection sends a JSON body with the requested method and allow-listed headers", async () => {
+  const harness = createHarness();
+  const pageID = await openHealthy(harness);
+  let sent = null;
+  harness.context.fetch = async (url, init) => {
+    sent = { url, method: init.method, body: init.body, headers: init.headers, credentials: init.credentials };
+    return {
+      ok: true, status: 200, url,
+      headers: { get: () => "application/json", entries: () => [["Link", "</api/models?cursor=abc>; rel=\"next\""], ["X-Total-Count", "42"]] },
+      text: async () => "{\"Data\":{}}",
+    };
+  };
+  const body = { Query: "", PageSize: 30, PageNumber: 1 };
+  const result = await harness.command("look", {
+    info: "fetch", url: "/api/v1/dolphin/models", method: "PUT", body, as_text: true,
+    headers: { "X-Requested-With": "XMLHttpRequest", Accept: "application/json" }, response_headers: true,
+  }, pageID);
+  // 魔搭等站点的列表接口是 PUT + JSON：方法、请求体、内容类型都要原样送达，自定义头统一小写
+  assert.deepEqual(plain(sent), {
+    url: new URL("/api/v1/dolphin/models", HEALTHY).href, method: "PUT", body: JSON.stringify(body),
+    headers: { "content-type": "application/json", "x-requested-with": "XMLHttpRequest", accept: "application/json" },
+    credentials: "omit",
+  });
+  assert.equal(result.ok, true);
+  // 分页游标与总数只在响应头里
+  assert.deepEqual(plain(result.headers), { link: "</api/models?cursor=abc>; rel=\"next\"", "x-total-count": "42" });
+});
+
+test("fetch inspection refuses credential headers, unknown methods and GET bodies before any request", async () => {
+  const harness = createHarness();
+  const pageID = await openHealthy(harness);
+  let called = 0;
+  harness.context.fetch = async () => {
+    called += 1;
+    throw new Error("must not be called");
+  };
+  const cookie = await outcome(harness.command("look", { info: "fetch", url: "/api/me", headers: { Cookie: "session=1" } }, pageID));
+  assert.equal(cookie.ok, false);
+  assert.match(String(cookie.error.message), /header "Cookie" is not allowed/);
+  const trace = await outcome(harness.command("look", { info: "fetch", url: "/api/models", method: "TRACE" }, pageID));
+  assert.equal(trace.ok, false);
+  assert.match(String(trace.error.message), /method must be one of/);
+  const getBody = await outcome(harness.command("look", { info: "fetch", url: "/api/models", body: "{}" }, pageID));
+  assert.equal(getBody.ok, false);
+  assert.match(String(getBody.error.message), /GET cannot carry a body/);
+  assert.equal(called, 0);
+});
+
+test("fetch inspection reports the response head of a refused request and keeps texts above the old 900k cap", async () => {
+  const harness = createHarness();
+  const pageID = await openHealthy(harness);
+  let status = 429;
+  harness.context.fetch = async (url) => ({
+    ok: status < 400, status, url,
+    headers: { get: () => "application/json", entries: () => [["Retry-After", "20"]] },
+    text: async () => (status === 429 ? "{\"Message\":\"too many requests\"}" : "x".repeat(1000000)),
+  });
+  const refused = await harness.command("look", { info: "fetch", url: "/api/models?limit=100", response_headers: true }, pageID);
+  assert.equal(refused.ok, false);
+  assert.equal(refused.status, 429);
+  assert.equal(refused.error_text, "{\"Message\":\"too many requests\"}");
+  assert.deepEqual(plain(refused.headers), { "retry-after": "20" });
+  status = 200;
+  const big = await harness.command("look", { info: "fetch", url: "/api/models?limit=100", as_text: true, max_chars: 2000000 }, pageID);
+  assert.equal(big.truncated, false);
+  assert.equal(big.text.length, 1000000);
 });

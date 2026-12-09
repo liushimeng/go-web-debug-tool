@@ -576,3 +576,25 @@ func TestValidateIdleCloseRange(t *testing.T) {
 		t.Fatalf("default idle close = %d", DefaultConfig().ManagedIdleCloseMS)
 	}
 }
+
+// TestCommandTimeoutFollowsFetchDeadline verifies that a same-origin fetch may
+// wait for its own timeout_ms instead of being cut off by the generic command
+// timeout, while staying clamped to max_human_wait_ms.
+func TestCommandTimeoutFollowsFetchDeadline(t *testing.T) {
+	s, _ := testHTTPServer(t)
+	plain := s.commandTimeout("look", map[string]any{"info": "text"})
+	slow := s.commandTimeout("look", map[string]any{"info": "fetch", "timeout_ms": 150000})
+	if slow != 150*time.Second {
+		t.Fatalf("fetch deadline must be honoured: got %s", slow)
+	}
+	if slow <= plain {
+		t.Fatalf("fetch timeout %s must exceed the plain look timeout %s", slow, plain)
+	}
+	if got := s.commandTimeout("look", map[string]any{"info": "fetch", "timeout_ms": 200}); got != plain {
+		t.Fatalf("a short fetch timeout must not shorten the command timeout: got %s want %s", got, plain)
+	}
+	limit := time.Duration(s.cfg.MaxHumanWaitMS) * time.Millisecond
+	if got := s.commandTimeout("look", map[string]any{"info": "fetch", "timeout_ms": 999999999}); got != limit {
+		t.Fatalf("fetch timeout must stay clamped to max_human_wait_ms: got %s want %s", got, limit)
+	}
+}

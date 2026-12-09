@@ -234,3 +234,22 @@ go build -o /path/out/gowebplugin ./chrome_plugin_none_cdp/cmd/gowebplugin
 - 兼容：桥接对 `info` 透传，Go 侧只升级版本常量；旧扩展遇到该 `info` 返回 `unsupported non-CDP inspection`，调用方据此回退 `eval_js`。
 - 文档：`chrome_plugin_none_cdp/README.md` §4.2 / §4.3 / §4.6（判定表新增「页面脚本策略禁止 unsafe-eval」一行）、两份 Agent 入口同步。
 - 测试：`tests/service_worker.test.js` 新增 3 例（隔离世界注入与结果透传、二进制分片拼回原始字节并清除、跨源地址拒绝与被拒不抛错），共 21 例。
+
+## 增量记录（2026-12-09，0.6.0）：带请求体的同源取数、响应头、大正文与 Service Worker 重启不误回收
+
+- 问题（模型知识库采集实测）：魔搭社区列表接口是 `PUT /api/v1/dolphin/models` + JSON 请求体，而它的页面 CSP 禁止
+  `unsafe-eval`（`eval_js` 报 `EvalError`），`look info=fetch` 又只支持 GET——两条通道都走不通。HuggingFace 列表接口一页
+  100 条带文件清单约 70~110 万字符，超过 `fetch` 的 90 万字符上限；游标翻页靠响应头 `Link`，`fetch` 不回响应头；
+  默认 60 秒命令超时会掐断慢请求；接口偶尔把模型卡里未转义的引号拼进 JSON，整页解析失败。
+- 修复：`fetch` 新增 `method` / `body` / `content_type` / `headers`（白名单：内容协商类与 `x-*`，凭据头一律拒绝）、
+  `response_headers`、被拒时带回 `error_text`、`max_chars` 上限提到 800 万；桥接 `commandTimeout` 与 MCP `ToolTimeout`
+  跟随 `fetch` 的 `timeout_ms`（仍受 `max_human_wait_ms` 约束）。MCP 工具描述补充 `fetch` 系列 `info`。
+- 附带修复：受管 Tab 的最后触碰时间只在 Service Worker 内存里，SW 重启后下一次空闲扫描会把所有受管 Tab 当成「从未触碰」
+  整体关掉；现在启动时把重启时刻当作每个受管 Tab 的最后触碰。
+- 通用配方（重列表页站点）：页面 `load` 迟迟不触发时，页内同源请求会被页面自己的资源请求排队饿死（HuggingFace 镜像列表页
+  首个请求实测 82~289 秒）；受管页改用接口自身的轻量同源地址后 1 秒返回。接口返回非法 JSON 时按数组逐对象解析，
+  坏对象丢掉出错的成员后保留其余字段。
+- 验证：`node --test chrome_plugin_none_cdp/tests/service_worker.test.js`（25 例：新增 PUT + JSON 体与白名单请求头、
+  凭据头 / 未知方法 / GET 带体在发请求前拒绝、被拒请求带回响应头与正文开头、超过旧上限的正文不截断、SW 重启不误回收）、
+  `go test -race ./chrome_plugin_none_cdp/...`（新增 `commandTimeout` 与 MCP 超时跟随 `fetch` 截止时间）通过；
+  真实 Chrome 对魔搭（PUT）、HuggingFace 镜像（`Link` 游标 + 110 万字符）实测通过。

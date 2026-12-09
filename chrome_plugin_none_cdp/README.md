@@ -76,8 +76,8 @@ curl -X POST http://127.0.0.1:29100/v1/status \
   "data": {
     "extension_connected": true,
     "extension_id": "dmjbeokdnjmfaijgcalbplhceclaepgd",
-    "extension_version": "0.5.1",
-    "bridge_version": "0.5.1",
+    "extension_version": "0.6.0",
+    "bridge_version": "0.6.0",
     "mode": "chrome_extension_none_cdp"
   }
 }
@@ -136,6 +136,7 @@ curl -X POST http://127.0.0.1:29100/v1/status \
 2. **一键关闭**：`POST /v1/pages/close-all`（MCP：`plugin_close_all_pages`）。建议每条管线在 `finally` 里调用：先逐个 `close` 自己用的 Tab，再 `close-all` 兜底。
 
 `POST /v1/pages/list` 的每个页面带 `idle_ms`（已空闲毫秒数）与 `busy`（是否有在途命令），便于排查；`POST /v1/status` 带 `managed_idle_close_ms`。`idle_ms` 从该页**最后一条命令结束时**起算（`list` 自身不计入）：一条长命令（`wait`、`wait-human`、慢加载的 `navigate`）刚返回时 `idle_ms` 接近 0 是正常现象，不代表有别的调用方在占用该页。
+3. **Service Worker 重启不误回收**（≥ 0.6.0）：最后触碰时间只在内存里，Service Worker 重启（内存回收、`/v1/extension/reload`）后会清空；扩展把重启时刻当作每个受管 Tab 的最后触碰，仍在使用的 Tab 由下一条命令重新计时，被遗弃的 Tab 最晚在一个空闲周期后回收，不会在重启后的第一次扫描里被整体关掉。
 
 ### 4.1 Action
 
@@ -163,11 +164,15 @@ curl -X POST http://127.0.0.1:29100/v1/status \
 - `local_storage`、`session_storage`：可能包含敏感信息，只按需读取。
 - `screenshot`：当前可见窗口 PNG；目标 Tab 必须 active，或传 `params.activate=true` 显式切换焦点。
   - `params.full_page=true` 时改为**全页截图**（滚动 + 分段拼接），参数见 §4.4。
-- `fetch`（≥ 0.5.1）：**同源 GET / 下载**，在隔离世界里用固定函数执行，不经过字符串求值，页面 CSP 禁止 `unsafe-eval` 时也能用（`eval_js` 在这种页面上会报 `EvalError`）。只允许与当前页面同源的地址，跨源请求走 `eval_js`。
-  - 文本：`{"url": "/api/list?page=2", "as_text": true, "credentials": "same-origin", "timeout_ms": 60000, "max_chars": 900000}` → `{"ok": true, "status": 200, "content_type": "…", "url": "…", "text": "…", "truncated": false}`。
+- `fetch`（≥ 0.5.1）：**同源请求 / 下载**，在隔离世界里用固定函数执行，不经过字符串求值，页面 CSP 禁止 `unsafe-eval` 时也能用（`eval_js` 在这种页面上会报 `EvalError`）。只允许与当前页面同源的地址，跨源请求走 `eval_js`。
+  - 文本：`{"url": "/api/list?page=2", "as_text": true, "credentials": "same-origin", "timeout_ms": 60000, "max_chars": 900000}` → `{"ok": true, "status": 200, "content_type": "…", "url": "…", "text": "…", "truncated": false}`。`max_chars` 默认 90 万、上限 800 万（≥ 0.6.0；一页 100 条带文件清单的列表接口约 70 万字符）。
+  - 带请求体（≥ 0.6.0）：`method`（`GET` / `POST` / `PUT` / `PATCH` / `DELETE` / `HEAD`）+ `body`（字符串，或直接传 JSON 对象）+ `content_type`（有 `body` 且未指定时为 `application/json`）。不少站点的列表接口是 `POST` / `PUT` + JSON（如魔搭 `PUT /api/v1/dolphin/models`），而这些页面的 CSP 往往又禁止 `eval_js`，只能走这条通道：`{"url": "/api/v1/dolphin/models", "method": "PUT", "body": {"PageSize": 50, "PageNumber": 1}, "as_text": true}`。`GET` / `HEAD` 不允许带 `body`。
+  - 自定义请求头（≥ 0.6.0）：`headers` 对象，只放行 `accept` / `accept-language` / `content-type` / `cache-control` / `pragma` / `x-requested-with` 与 `x-*`；`Cookie` / `Authorization` 等凭据头一律拒绝（登录态数据由人工在页面上操作），名字统一转小写。
+  - 响应头（≥ 0.6.0）：`response_headers: true` 时结果带 `headers`（小写键）。分页游标（`Link: <…cursor=…>; rel="next"`）与限流信号（`Retry-After`、`RateLimit-*`）只在响应头里。
   - 二进制（PDF 等附件）：不传 `as_text`，可选 `max_bytes`（默认 60 MiB，上限 256 MiB）、`chunk_size`（默认 900000）。页内转 base64 后按片暂存，返回 `{"ok": true, "size": 123456, "chunks": 2, "token": "…"}`；再用 `fetch_chunk`（`token` + `index`）逐片取回拼接，最后 `fetch_clear`（`token`）清掉。页内最多同时保留两份下载，淘汰最旧的。
   - `credentials` 默认 `omit`；`same-origin` 只用于站点自己的匿名会话（翻页令牌），不得用于读取登录态数据。
-  - 请求失败不抛错：`{"ok": false, "status": 403, "content_type": "", "url": "…"}`，`status=0` 表示网络中断、超时或超过 `max_bytes`（`error` 字段给出原因）。
+  - 请求失败不抛错：`{"ok": false, "status": 403, "content_type": "", "url": "…", "error_text": "…"}`，`status=0` 表示网络中断、超时或超过 `max_bytes`（`error` 字段给出原因）；`error_text` 是响应正文开头 1000 字符（限流说明、参数错误 JSON），便于判断是该退避还是改参数。
+  - 超时：`timeout_ms` 默认 60000、上限 600000（页内 AbortController）；桥接的命令超时跟随 `timeout_ms`（上限 `max_human_wait_ms`），不会被默认 60 秒的命令超时提前掐断（≥ 0.6.0）。
 
 `elements` 的 `count`/`returned_count` 是实际返回条数；`truncated=true` 表示被 `max_items` 截断。`index` 越界会报错，不会静默点击最后一个元素。
 
@@ -311,6 +316,8 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 | 页面脚本策略禁止 `unsafe-eval` | `eval_js` 返回 `2002`，message 以 `EvalError: Evaluating a string as JavaScript violates the following Content Security Policy directive` 开头 | 不是站点拦截：同源取数 / 下载改用 `look info=fetch`，DOM 读取照旧；只有确需页面 JS 变量时才受限 |
 | 扩展瞬断 | `2100 Chrome extension disconnected`：MV3 的 Service Worker 被浏览器回收后自动重连，在途命令立即以 2100 失败（不会被执行两次） | 轮询 `/v1/status` 等 `extension_connected` 恢复（几秒到几十秒）后重发读取 / 控制 / 关闭命令；`new` 不要原样重发——响应丢失时无法判断标签页是否已建，按地址在 `pages/list` 里对账。短时间里反复断连说明浏览器内存紧张，放慢导航间隔 |
 | 受管页突然读不了 | `eval_js` 返回 `2002`，message 为 `evaluation returned no result` | 瞬时状态：标签页被浏览器回收（内存紧张时）或页面正在重载，脚本注入没有返回。`close` 该页后重新 `new` / `navigate` 再读（退避几秒），不要因此放弃插件通道去撞直连 |
+| 受管页已提交、同源 `fetch` 却迟迟不返回 | `new` 返回 `load_timeout=true`（页面 `load` 迟迟不触发），首个 `fetch` 要等几十秒到几分钟，之后的请求又变快 | 页面很重（子资源在当前网络下加载不完），页内请求被它自己的资源请求排队饿死。受管页改用**同源的轻量地址**（接口自身的 URL，如 `/api/models?limit=1`），再从里面发同源请求；两者同源，接口权限完全一致（2026-12-09 实测：HuggingFace 镜像列表页首个请求 82~289 秒，换轻量文档后 1 秒） |
+| 接口返回非法 JSON | 站点自己把模型卡里未转义的引号拼进了 JSON，整页解析失败 | 不是通道问题：按数组逐对象解析，坏对象丢掉出错的成员后保留其余字段；采集侧尽量不请求模型卡字段 |
 | 正常页面 | 页面可读 | `look text` / `dom` / `elements`，同源请求用 `look info=fetch`，跨源或要读页面 JS 变量时用 `eval_js` |
 
 判定依据取 `look text` 的**开头几千字符**（验证页、拦截页都很短且标志在开头）；长正文里出现「验证码」多半是文章本身在讨论它，不能据此判为验证页。

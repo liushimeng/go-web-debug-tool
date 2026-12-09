@@ -79,11 +79,11 @@ node --test chrome_plugin_none_cdp/tests/service_worker.test.js   # Service Work
 
 REST：`/v1/status`、`/v1/pages/list`、`/v1/pages/new`、`/v1/pages/control`、`/v1/pages/look`、`/v1/pages/close`、`/v1/pages/close-all`、`/v1/pages/wait-human`、`/v1/config`、`/v1/extension/reload`。统一信封 `{code,message,data}`，Token 见配置。
 
-**同源取数 / 下载（≥ 0.5.1）**：`look info=fetch` 在隔离世界里用固定函数发同源 GET（文本或 base64 分片的二进制，`fetch_chunk` 取片、`fetch_clear` 清除），不依赖字符串求值，页面 CSP 禁止 `unsafe-eval` 时照常可用；只允许同源地址。
+**同源取数 / 下载（≥ 0.5.1；≥ 0.6.0 支持带请求体）**：`look info=fetch` 在隔离世界里用固定函数发同源请求（默认 GET；`method` / `body` / `content_type` / `headers` 可发 POST / PUT / PATCH / DELETE + JSON，`response_headers` 带回分页游标与限流头；文本或 base64 分片的二进制，`fetch_chunk` 取片、`fetch_clear` 清除），不依赖字符串求值，页面 CSP 禁止 `unsafe-eval` 时照常可用；只允许同源地址，正文上限 800 万字符。受管页很重（`load` 迟迟不触发）时同源请求会被页面自己的资源请求排队饿死，改用同源的轻量地址做受管页。
 
 **改了扩展脚本后**：重建桥接后调用 `POST /v1/extension/reload`，扩展自行重载并重连（需当前运行的扩展已是 ≥ 0.5.0；在途命令以 `2100` 失败，调用方按需重试）。`/v1/status` 的 `extension_version` 应随之变成新版本号；浏览器里加载的扩展版本低于 `bridge_version` 时状态里带 `extension_outdated: true`（Chrome 重启前一直是旧版，需到 `chrome://extensions` 重新加载）。
 
-**资源回收（防泄漏）**：受管 Tab 超过 `managed_idle_close_ms`（默认 15 分钟，`0` 关闭）无命令触碰且无在途命令时由扩展自动关闭；`POST /v1/config {"idle_close_ms": N}` 可热更新。每条管线收尾先 `close` 自己的 Tab，再调 `/v1/pages/close-all`（MCP `plugin_close_all_pages`）兜底，`/v1/pages/list` 应返回空列表。
+**资源回收（防泄漏）**：受管 Tab 超过 `managed_idle_close_ms`（默认 15 分钟，`0` 关闭）无命令触碰且无在途命令时由扩展自动关闭；`POST /v1/config {"idle_close_ms": N}` 可热更新。每条管线收尾先 `close` 自己的 Tab，再调 `/v1/pages/close-all`（MCP `plugin_close_all_pages`）兜底，`/v1/pages/list` 应返回空列表。Service Worker 重启（内存回收 / 扩展自重载）后空闲计时从重启时刻重新起算（≥ 0.6.0），不会把仍在使用的受管 Tab 当成「从未触碰」立刻回收。
 
 `look` 的 `info=screenshot` 默认只返回当前可见窗口 PNG；传 `params.full_page=true` 时走**滚动 + 分段拼接**的全页截图（可选 `max_height` 默认 20000 CSS px、`scroll_step` 默认视口高度），最终 `data` 是拼接后的整页 PNG base64，并附带 `page_height` / `segments` 等几何信息。详见 [`README.md`](./README.md) §4.4。
 

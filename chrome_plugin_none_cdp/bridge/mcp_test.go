@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMCPInitializeListAndCall(t *testing.T) {
@@ -90,5 +91,17 @@ func TestMCPToolTransportErrorIsToolError(t *testing.T) {
 	result := response.Result.(map[string]any)
 	if result["isError"] != true {
 		t.Fatalf("response = %#v", response)
+	}
+}
+
+// TestToolTimeoutFollowsFetchDeadline verifies that the MCP round trip outlives
+// the in-page deadline of a same-origin fetch.
+func TestToolTimeoutFollowsFetchDeadline(t *testing.T) {
+	if plain := ToolTimeout("plugin_look_page", map[string]any{"info": "fetch"}); plain != 90*time.Second {
+		t.Fatalf("a fetch without timeout_ms keeps the default: got %s", plain)
+	}
+	slow := ToolTimeout("plugin_look_page", map[string]any{"info": "fetch", "params": map[string]any{"timeout_ms": 150000}})
+	if slow != 150*time.Second+20*time.Second {
+		t.Fatalf("the MCP timeout must cover the fetch deadline: got %s", slow)
 	}
 }

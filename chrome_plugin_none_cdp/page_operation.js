@@ -317,25 +317,71 @@ async function pageOperation(request) {
       return { scrolled: true };
     }
     case "fetch": {
-      // 同源 GET / 下载（固定函数，运行在隔离世界）。页面 CSP 不允许 unsafe-eval 时 eval_js 用不了
-      // （达拉斯联储等站点的页面脚本策略很严），这条通道不依赖字符串求值，仍然可以取接口数据和附件。
+      // 同源请求 / 下载（固定函数，运行在隔离世界）。页面 CSP 不允许 unsafe-eval 时 eval_js 用不了
+      // （达拉斯联储、魔搭社区等站点的页面脚本策略很严），这条通道不依赖字符串求值，仍然可以取接口数据和附件。
       // 只允许同源地址：跨源请求请走 eval_js，让页面的 CORS / CSP 规则自行裁决。
+      // 默认 GET；带 body 时按 method 发送（不少站点的列表接口是 POST / PUT + JSON，例如魔搭 /api/v1/dolphin/models）。
       // 文本直接返回；二进制转 base64 后按片暂存在隔离世界里，由 fetch_chunk 逐片取回、fetch_clear 清除。
       const target = new URL(String(params.url || ""), location.href);
       if (target.origin !== location.origin) throw new Error(`fetch only allows same-origin URLs: ${target.href}`);
+      const method = String(params.method || "GET").toUpperCase();
+      if (!["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"].includes(method)) {
+        throw new Error(`fetch method must be one of GET, POST, PUT, PATCH, DELETE, HEAD (got ${method})`);
+      }
+      const hasBody = params.body !== undefined && params.body !== null;
+      if (hasBody && (method === "GET" || method === "HEAD")) throw new Error(`fetch ${method} cannot carry a body`);
+      const headers = {};
+      if (hasBody) headers["content-type"] = String(params.content_type || "application/json");
+      if (params.headers !== undefined && params.headers !== null) {
+        if (typeof params.headers !== "object" || Array.isArray(params.headers)) {
+          throw new Error("fetch headers must be an object of name/value pairs");
+        }
+        for (const [name, value] of Object.entries(params.headers)) {
+          const key = String(name).toLowerCase();
+          // 只放行内容协商类与站点自定义的 x-* 头。Cookie / Authorization 等凭据头不放行：
+          // 登录态数据必须由人工在页面上操作，不经这条通道读取。
+          const allowed = ["accept", "accept-language", "content-type", "cache-control", "pragma", "x-requested-with"].includes(key) || key.startsWith("x-");
+          if (!allowed) throw new Error(`fetch header "${name}" is not allowed; use accept, accept-language, content-type, cache-control, pragma or x-* headers`);
+          headers[key] = String(value);
+        }
+      }
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), Math.max(1000, maxInt(params.timeout_ms, 60000, 600000)));
       try {
         const response = await fetch(target.href, {
+          method,
+          headers,
           credentials: params.credentials === "same-origin" ? "same-origin" : "omit",
           signal: controller.signal,
+          ...(hasBody ? { body: typeof params.body === "string" ? params.body : JSON.stringify(params.body) } : {}),
         });
         const contentType = response.headers.get("content-type") || "";
-        if (!response.ok) return { ok: false, status: response.status, content_type: contentType, url: response.url };
+        // response_headers：分页游标（Link）与限流信号（Retry-After / X-RateLimit-*）只在响应头里
+        const responseHeaders = {};
+        if (params.response_headers) {
+          for (const [name, value] of response.headers.entries()) responseHeaders[name.toLowerCase()] = value;
+        }
+        if (!response.ok) {
+          // 带上响应开头：站点的限流说明与参数错误（429 / 400 的 JSON）就在里面；读不到不影响失败信号
+          let head = "";
+          try {
+            head = await response.text();
+          } catch {
+            // The body is optional diagnostics only.
+          }
+          return {
+            ok: false, status: response.status, content_type: contentType, url: response.url,
+            error_text: head.slice(0, 1000), ...(params.response_headers ? { headers: responseHeaders } : {}),
+          };
+        }
         if (params.as_text) {
           const text = await response.text();
-          const maxChars = maxInt(params.max_chars, 900000, 900000);
-          return { ok: true, status: response.status, content_type: contentType, url: response.url, text: text.slice(0, maxChars), truncated: text.length > maxChars };
+          const maxChars = maxInt(params.max_chars, 900000, 8000000);
+          return {
+            ok: true, status: response.status, content_type: contentType, url: response.url,
+            text: text.slice(0, maxChars), truncated: text.length > maxChars,
+            ...(params.response_headers ? { headers: responseHeaders } : {}),
+          };
         }
         const bytes = new Uint8Array(await response.arrayBuffer());
         const maxBytes = maxInt(params.max_bytes, 60 * 1024 * 1024, 256 * 1024 * 1024);

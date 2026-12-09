@@ -232,7 +232,7 @@ func toolDefinitions() []map[string]any {
 		{"name": "plugin_control_page", "description": "Run a page action: navigate, activate, click, input_text, clear_input, select_option, key_press, scroll, scroll_to, wait, wait_for, eval_js, back, forward, reload, new_tab, close_tab, detach or attach.", "inputSchema": object(map[string]any{
 			"page_id": pageID, "action": stringProp("Action name"), "params": map[string]any{"type": "object"},
 		}, "page_id", "action")},
-		{"name": "plugin_look_page", "description": "Read page data: page_meta, text, dom, elements, attributes, local_storage, session_storage, screenshot, url, title or ping.", "inputSchema": object(map[string]any{
+		{"name": "plugin_look_page", "description": "Read page data: page_meta, text, dom, elements, attributes, local_storage, session_storage, screenshot, url, title, ping, or same-origin fetch / fetch_chunk / fetch_clear.", "inputSchema": object(map[string]any{
 			"page_id": pageID, "info": stringProp("Inspection name"), "params": map[string]any{"type": "object"},
 		}, "page_id", "info")},
 		{"name": "plugin_close_page", "description": "Close the specified Chrome tab.", "inputSchema": object(map[string]any{"page_id": pageID}, "page_id")},

@@ -27,6 +27,11 @@ const managedLoaded = (async () => {
   const stored = await chrome.storage.local.get(["managed_tab_ids", "idle_close_ms"]);
   managedTabs = new Set(stored.managed_tab_ids || []);
   if (Number.isInteger(stored.idle_close_ms) && stored.idle_close_ms >= 0) idleCloseMS = stored.idle_close_ms;
+  // lastUsed 只存在内存里，Service Worker 重启（内存回收、扩展自重载）后是空的；不补种的话，
+  // 下一次空闲扫描会把所有受管标签页当成「从未被触碰」而立刻全部关掉。把重启时刻当作最后一次
+  // 触碰：仍在被管线使用的标签页随后由下一条命令重新计时，真正被遗弃的标签页最晚在一个空闲周期后回收。
+  const restartedAt = Date.now();
+  for (const id of managedTabs) lastUsed.set(id, restartedAt);
   ensureIdleAlarm();
 })();
 

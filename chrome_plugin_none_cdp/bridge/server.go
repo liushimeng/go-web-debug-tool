@@ -396,6 +396,13 @@ func (s *Server) commandTimeout(action string, params map[string]any) time.Durat
 			ms = int(value)
 		}
 	}
+	// A same-origin fetch carries its own deadline: a slow JSON API or a
+	// large download must not be cut off by the generic command timeout.
+	if action == "look" && params["info"] == "fetch" {
+		if value, ok := numberParam(params, "timeout_ms"); ok && value > float64(ms) {
+			ms = int(value)
+		}
+	}
 	if ms > s.cfg.MaxHumanWaitMS {
 		ms = s.cfg.MaxHumanWaitMS
 	}

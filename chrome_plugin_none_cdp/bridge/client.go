@@ -66,6 +66,17 @@ func ToolTimeout(tool string, args map[string]any) time.Duration {
 		// answers, which takes longer than a single visible-window capture.
 		timeout = 200 * time.Second
 	}
+	if tool == "plugin_look_page" && args["info"] == "fetch" {
+		// The fetch waits for its own params.timeout_ms in the page, so the
+		// MCP round trip has to outlast it.
+		if params, ok := args["params"].(map[string]any); ok {
+			if value, ok := numberParam(params, "timeout_ms"); ok && value > 0 {
+				if wanted := time.Duration(value)*time.Millisecond + 20*time.Second; wanted > timeout {
+					timeout = wanted
+				}
+			}
+		}
+	}
 	return timeout
 }
 
