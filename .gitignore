@@ -36,3 +36,10 @@ chrome_plugin_none_cdp/bridge.conf
 chrome_plugin_none_cdp/bridge.conf.tmp
 chrome_plugin_none_cdp/gowebplugin
 chrome_plugin_none_cdp/gowebplugin.exe
+
+# 桥接二进制在根目录构建时同样忽略（go build -o ./gowebplugin[.exe]），以及它的运行日志
+/gowebplugin
+/gowebplugin.exe
+/gowebplugin.log
+/gowebplugin.out.log
+/gowebplugin.err.log
