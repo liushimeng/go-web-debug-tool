@@ -321,7 +321,12 @@ async function waitForTab(id, timeoutMS = 30000, previous = null, navigating = f
   // 超时时标签页已提交到某个文档（可能还在加载，或已是错误页）：按「加载超时」返回，由调用方决定继续等还是关闭
   try {
     const tab = await getTab(id);
-    return { page_id: pageID(tab.id), title: tab.title || "", final_url: tab.url, load_timeout: true };
+    // committed=false：文档代次没变，页面仍停在上一轮的旧文档（新地址一直没提交成功）。
+    // 调用方据此区分「新页面还在加载」和「导航根本没发生、look 读到的是旧内容」，
+    // 避免把旧文档的正文当成目标页内容继续解析。
+    const committed = !(previous && previous.url && previous.documentID && previous.url === (tab.url || ""));
+    return { page_id: pageID(tab.id), title: tab.title || "", final_url: tab.url,
+             load_timeout: true, committed, pending_url: lastPendingURL };
   } catch (error) {
     if (error.code !== 2000 || !error.transient) throw error;
     lastPendingURL = (error.data && error.data.pending_url) || lastPendingURL;

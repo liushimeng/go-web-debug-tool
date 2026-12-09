@@ -141,7 +141,7 @@ curl -X POST http://127.0.0.1:29100/v1/status \
 
 | Action | 主要参数 | 说明 |
 | --- | --- | --- |
-| `navigate` | `url, timeout_ms?` | 导航并比较文档代次，避免把旧文档当成新页面；落在 Chrome 错误页上返回 `2004`（见 §4.6） |
+| `navigate` | `url, timeout_ms?` | 导航并比较文档代次，避免把旧文档当成新页面；落在 Chrome 错误页上返回 `2004`（见 §4.6）。超时返回 `load_timeout=true`，其中 `committed=false` 表示新地址一直没提交、页面仍是旧文档 |
 | `back` / `forward` / `reload` | `timeout_ms?` | 历史与刷新；同样可能返回 `2004` |
 | `activate` | 无 | 显式激活 Tab 并聚焦窗口 |
 | `click` | `selector, index?` | 点击元素，支持开放 Shadow DOM 查询 |
@@ -305,7 +305,7 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 | --- | --- | --- |
 | 站点不可达 | 导航返回 `2004`，错误信封 `data.reason=error_page` | 不重试、不绕过；记录后停下，人工排查网络 |
 | 超时仍未提交 | 导航返回 `2101`，`data.reason=not_committed`，带 `page_id` | 按 `page_id` 继续等或 `close`；不要原样重试 |
-| 页面仍在加载 | 导航成功但 `load_timeout=true` | 用 `wait`（`ready_state=complete` 或选择器）继续等，再读取 |
+| 页面仍在加载 | 导航成功但 `load_timeout=true` | 先看 `committed`：`false` 表示文档代次没变、页面仍停在上一页（旧文档），此时 `look text/dom` 读到的是**旧内容**，不要当成目标页解析；用 `wait`（`ready_state=complete` 或选择器）继续等，再读取 |
 | 登录 / 验证码 / 人机验证 | 页面可读，正文开头是验证页 | `wait-human` 等人工完成，**不绕过** |
 | 站点拦截（封禁页、`Access Denied`、403 页面） | 页面可读，正文开头是拦截说明 | 不换 IP、不改指纹重试；记录受阻并停下 |
 | 页面脚本策略禁止 `unsafe-eval` | `eval_js` 返回 `2002`，message 以 `EvalError: Evaluating a string as JavaScript violates the following Content Security Policy directive` 开头 | 不是站点拦截：同源取数 / 下载改用 `look info=fetch`，DOM 读取照旧；只有确需页面 JS 变量时才受限 |

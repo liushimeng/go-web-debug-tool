@@ -541,8 +541,11 @@ test("a page that is still loading when the timeout passes reports load_timeout,
   harness.plans.navigate = (url) => healthyPage(url, "Slow", "doc-2", 600000);
   const started = Date.now();
   const slow = await harness.command("navigate", { url: "https://slow.example.net/", timeout_ms: 400 }, opened.page_id);
-  // 尚未提交：地址与标题仍是上一页的
-  assert.deepEqual(plain(slow), { page_id: opened.page_id, title: "Healthy", final_url: HEALTHY, load_timeout: true });
+  // 尚未提交：地址与标题仍是上一页的，committed=false 明确告诉调用方「读到的是旧文档」
+  assert.deepEqual(plain(slow), {
+    page_id: opened.page_id, title: "Healthy", final_url: HEALTHY,
+    load_timeout: true, committed: false, pending_url: "",
+  });
   assert.ok(Date.now() - started >= 400);
 });
 
