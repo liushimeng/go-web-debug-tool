@@ -27,6 +27,9 @@ type Config struct {
 	// addressed to a tab reset its timer, so an active pipeline never loses
 	// a tab it is still working on.
 	ManagedIdleCloseMS int `json:"managed_idle_close_ms"`
+	// RecordingDir 是网页录制的默认输出目录（start_recording/record），
+	// 空值 = 配置文件所在目录下的 recordings/。可用 output_path 逐次覆盖。
+	RecordingDir string `json:"recording_dir"`
 }
 
 func DefaultConfig() *Config {
@@ -57,6 +60,9 @@ func LoadConfig(path string) (*Config, error) {
 		if err := json.Unmarshal(raw, cfg); err != nil {
 			return nil, fmt.Errorf("parse config %s: %w", path, err)
 		}
+	}
+	if cfg.RecordingDir == "" {
+		cfg.RecordingDir = filepath.Join(filepath.Dir(path), "recordings")
 	}
 	if cfg.AuthToken == "" {
 		token, err := randomToken(32)

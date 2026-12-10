@@ -45,6 +45,9 @@ type HTTPServer struct {
 // NewHTTPServer wires up handlers and middleware.
 func NewHTTPServer(cfg *Config, logger *Logger, pm *PageManager) *HTTPServer {
 	s := &HTTPServer{cfg: cfg, logger: logger, pm: pm}
+	if cfg.RecordingDir != "" {
+		recorders.dir = cfg.RecordingDir
+	}
 	mux := http.NewServeMux()
 	mux.Handle("/NewChromePage", s.wrap(NewPageHandler(s)))
 	mux.Handle("/ControlChromePage", s.wrap(ControlPageHandler(s)))

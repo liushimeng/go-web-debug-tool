@@ -29,26 +29,26 @@ type Config struct {
 	// chromedp，表现为 NewChromePage 稳定 20s 超时 + 2001 context canceled。
 	// 默认 true：--no-sandbox 对正常桌面环境无副作用，且能覆盖上述场景；
 	// 需要恢复 Chrome 沙箱时显式设为 false。
-	ChromeNoSandbox    bool     `json:"chrome_no_sandbox"`
-	ChromeUserDataDir  string   `json:"chrome_user_data_dir"`
-	ChromeWidth        int      `json:"chrome_width"`
-	ChromeHeight       int      `json:"chrome_height"`
+	ChromeNoSandbox   bool   `json:"chrome_no_sandbox"`
+	ChromeUserDataDir string `json:"chrome_user_data_dir"`
+	ChromeWidth       int    `json:"chrome_width"`
+	ChromeHeight      int    `json:"chrome_height"`
 	// AntiDetect toggles the anti-bot flags + the navigator.webdriver shim
 	// that defaultCreateCtx applies to every freshly-spawned Chrome. Default
 	// true: most users want WAFs to see webdriver=false. Set false only when
 	// you need the original chromedp behavior (e.g. testing the flags
 	// themselves, or debugging a regression that the shim masks).
-	AntiDetect         bool     `json:"anti_detect"`
-	MaxPages           int      `json:"max_pages"`
+	AntiDetect bool `json:"anti_detect"`
+	MaxPages   int  `json:"max_pages"`
 	// BlockResources 全局默认要拦截的资源类型，如 ["image","stylesheet","font"]。
 	// 空数组/nil 表示不拦截任何资源（默认行为）。可在 /NewChromePage 请求中逐页覆盖。
-	BlockResources     []string `json:"block_resources"`
+	BlockResources []string `json:"block_resources"`
 	// DefaultUserAgent 全局默认 User-Agent 字符串。
 	// 空字符串表示使用 Chrome 原生 UA（默认行为）。可在 /NewChromePage 请求中逐页覆盖。
-	DefaultUserAgent   string   `json:"default_user_agent"`
+	DefaultUserAgent string `json:"default_user_agent"`
 	// HumanLike 启用人类行为模拟，包括后台鼠标抖动。
 	// 默认 false。启用后每个页面会启动一个后台 goroutine 定期发送微小的鼠标移动事件。
-	HumanLike          bool     `json:"human_like"`
+	HumanLike bool `json:"human_like"`
 	// ChromeIdleTimeoutSeconds 闲置超时：单个 entry 在 N 秒内无任何
 	// HTTP 调用（NewChromePage / ControlChromePage / LookChromePageInfo）
 	// 时被服务端 janitor 自动回收并 kill Chrome。<=0 表示禁用（永不因闲置关闭）。
@@ -70,35 +70,39 @@ type Config struct {
 	// 配合外部脚本（rebuild_restart_app.sh）的 pkill 兜底使用，用于上一次
 	// 服务进程被 SIGKILL 跳过 cleanup 后残留 Chrome 的兜底场景。默认 true。
 	KillStaleChromeOnStartup bool `json:"kill_stale_chrome_on_startup"`
+	// RecordingDir 是网页录制（start_recording/record）的默认输出目录，
+	// 可用 params.output_path 逐次覆盖。默认 ./recordings（相对服务启动目录）。
+	RecordingDir string `json:"recording_dir"`
 }
 
 // DefaultConfig returns a *Config with the spec's default values.
 func DefaultConfig() *Config {
 	return &Config{
-		ListenHost:         "localhost",
-		ListenPort:         28999,
-		AutoConnect:        false,
-		RemoteDebugURL:     "",
-		AuthToken:          "",
-		AllowOrigins:       []string{"*"},
-		LogFile:            "./GoWebDebugTool.log",
-		LogLevel:           "info",
-		PIDFile:            "./GoWebDebugTool.pid",
-		PageTimeoutSeconds: 60,
-		ChromeHeadless:     false,
-		ChromeNoSandbox:    true,
-		ChromeUserDataDir:  "",
-		ChromeWidth:        1920,
-		ChromeHeight:       1080,
-		AntiDetect:         true,
-		MaxPages:           32,
-		BlockResources:     nil, // 默认不拦截任何资源
-		DefaultUserAgent:   "",  // 默认使用 Chrome 原生 UA
-		HumanLike:          false, // 默认不启用人类行为模拟
-		ChromeIdleTimeoutSeconds:    300,  // 5 分钟无活动自动关闭
-		ChromeMaxLifetimeSeconds:   14400, // 单 Chrome 进程最多 4 小时(对齐超长会话端到端回归)
-		ChromeZombieScanIntervalSeconds: 30, // 30 秒扫描一次
-		KillStaleChromeOnStartup:   true, // 启动时清理残留 Chrome
+		ListenHost:                      "localhost",
+		ListenPort:                      28999,
+		AutoConnect:                     false,
+		RemoteDebugURL:                  "",
+		AuthToken:                       "",
+		AllowOrigins:                    []string{"*"},
+		LogFile:                         "./GoWebDebugTool.log",
+		LogLevel:                        "info",
+		PIDFile:                         "./GoWebDebugTool.pid",
+		PageTimeoutSeconds:              60,
+		ChromeHeadless:                  false,
+		ChromeNoSandbox:                 true,
+		ChromeUserDataDir:               "",
+		ChromeWidth:                     1920,
+		ChromeHeight:                    1080,
+		AntiDetect:                      true,
+		MaxPages:                        32,
+		BlockResources:                  nil,   // 默认不拦截任何资源
+		DefaultUserAgent:                "",    // 默认使用 Chrome 原生 UA
+		HumanLike:                       false, // 默认不启用人类行为模拟
+		ChromeIdleTimeoutSeconds:        300,   // 5 分钟无活动自动关闭
+		ChromeMaxLifetimeSeconds:        14400, // 单 Chrome 进程最多 4 小时(对齐超长会话端到端回归)
+		ChromeZombieScanIntervalSeconds: 30,    // 30 秒扫描一次
+		KillStaleChromeOnStartup:        true,  // 启动时清理残留 Chrome
+		RecordingDir:                    "./recordings",
 	}
 }
 
@@ -204,6 +208,9 @@ func (c *Config) Validate() error {
 	}
 	if c.ChromeZombieScanIntervalSeconds < 0 {
 		return fmt.Errorf("chrome_zombie_scan_interval_seconds must be >= 0 (got %d)", c.ChromeZombieScanIntervalSeconds)
+	}
+	if c.RecordingDir == "" {
+		c.RecordingDir = "./recordings"
 	}
 	return nil
 }

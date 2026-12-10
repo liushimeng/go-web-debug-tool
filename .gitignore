@@ -43,3 +43,9 @@ chrome_plugin_none_cdp/gowebplugin.exe
 /gowebplugin.log
 /gowebplugin.out.log
 /gowebplugin.err.log
+
+# 网页录制产物、帧目录与临时文件（可能包含受管页面内容）
+recordings/
+.rec-*/
+*.tmp.mp4
+*.tmp.avi

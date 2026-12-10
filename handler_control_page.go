@@ -59,10 +59,18 @@ func ControlPageHandler(s *HTTPServer) http.HandlerFunc {
 		// 但 eval_js / wait 等大循环 action 可能因 JS 阻塞导致），我们强制
 		// cancel entry.Ctx 让 chromedp 整个 page session 退出。下一次同 page
 		// 调用会得到 ErrCDPDisconnected，由前端决定是否重建 page。
-		actionCtx, actionCancel := context.WithTimeout(entry.Ctx, time.Duration(s.cfg.PageTimeoutSeconds)*time.Second)
+		// record（脚本化录制）是长任务：预算按步骤里的等待时长累加，
+		// 封顶 max_duration_ms + 编码余量，不能被普通 action 的 60s 掐断。
+		actionTimeout := time.Duration(s.cfg.PageTimeoutSeconds) * time.Second
+		hardKillAfter := 2 * actionTimeout
+		if req.Action == "record" {
+			actionTimeout = recordActionBudget(req.Params, actionTimeout)
+			hardKillAfter = actionTimeout + 30*time.Second
+		}
+		actionCtx, actionCancel := context.WithTimeout(entry.Ctx, actionTimeout)
 		defer actionCancel()
 
-		hardKill := time.AfterFunc(time.Duration(s.cfg.PageTimeoutSeconds*2)*time.Second, func() {
+		hardKill := time.AfterFunc(hardKillAfter, func() {
 			if entry.Cancel != nil {
 				entry.Cancel()
 			}
@@ -77,6 +85,8 @@ func ControlPageHandler(s *HTTPServer) http.HandlerFunc {
 			case errors.Is(err, ErrCDPDisconnected):
 				entry.setPageState(PageStateDisconnected)
 				WriteErr(w, CodeCDPDisconnected, err.Error())
+			case errors.Is(err, ErrRecordingFailed):
+				WriteErr(w, CodeRecordingFailed, err.Error())
 			case errors.Is(err, ErrActionFailed):
 				WriteErr(w, CodeActionFailed, err.Error())
 			default:

@@ -4,6 +4,8 @@
 > `GET /Screenshot`（直接返回图片字节）与 `GET /Screenshots`（截图画廊）。
 > Agent 自动化请继续使用 `POST /LookChromePageInfo info=screenshot`
 > （见 [`MCP_LookChromePageInfo_Def.md`](../MCP_LookChromePageInfo_Def.md)）。
+> 本文只覆盖静态截图；把操作过程录成视频用 `POST /ControlChromePage action=record`，
+> 见 [`RECORDING.md`](./RECORDING.md)。
 
 ---
 

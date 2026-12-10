@@ -12,7 +12,7 @@
 | `config.go` | 238 | 配置结构体定义、默认值、JSON 加载/校验/回写 | `Config`, `DefaultConfig()`, `LoadOrCreateConfig()`, `Validate()`, `writeConfig()` |
 | `logger.go` | 116 | 分级日志 (debug/info/warn/error)，同时写 stderr + 文件，debug 级附带 stack trace | `Logger`, `NewLogger()`, `Infof()`, `Warnf()`, `Errorf()`, `Debugf()` |
 | `pid_manager.go` | 96 | PID 文件原子读写、进程存活检查、SIGTERM→SIGKILL 杀进程 | `ReadPID()`, `WritePID()`, `ClearPID()`, `PIDAlive()`, `KillByPID()` |
-| `errors.go` | 53 | 错误码常量 (1000-3000) + sentinel error + `CodeForError` 映射 | `CodeOK`(0), `CodeInvalidJSON`(1000), `CodePageNotFound`(2000), `CodeCDPDisconnected`(2001), `CodeActionFailed`(2002), `CodePageCrashed`(2003), `CodeInternal`(3000) |
+| `errors.go` | 53 | 错误码常量 (1000-3000) + sentinel error + `CodeForError` 映射 | `CodeOK`(0), `CodeInvalidJSON`(1000), `CodePageNotFound`(2000), `CodeCDPDisconnected`(2001), `CodeActionFailed`(2002), `CodePageCrashed`(2003), `CodeRecordingFailed`(2104), `CodeInternal`(3000) |
 
 ---
 
@@ -44,9 +44,14 @@
 | 文件 | 行数 | 职责 | 关键符号 |
 |------|------|------|----------|
 | `chrome_actions.go` | 1799 | 所有 `action` 的具体实现：DOM 交互、导航、JS 执行、Cookie/Storage 管理等 | `DispatchAction()`, `DispatchActionWithCtx()`, `actClick()`, `actInputText()`, `actEvalJS()`（含 timeout_ms 覆盖）, `actNavigate()`, `actWait()`, `actScreenshot()`, `actHeartbeat()`, `wrapAction()`, 参数辅助 `pStr()/pStrReq()/pNum()` |
-| `chrome_actions_helpers.go` | 285 | 人类行为模拟辅助：Bezier 曲线鼠标移动 + 随机延迟打字 | `actHumanClick()`, `actHumanInput()`, `cubicBezier()` |
+| `chrome_actions_helpers.go` | 294 | 人类行为模拟辅助：Bezier 曲线鼠标移动 + 随机延迟打字；录制时同步光标轨迹 | `actHumanClick()`, `actHumanInput()`, `cubicBezier()` |
+| `chrome_recording.go` | 519 | CDP 网页录制：screencast 帧、会话、脚本步骤、光标叠层与生命周期收尾 | `startRecording()`, `stopRecording()`, `recordingStatus()`, `actRecordScript()`, `recordRunCDP()`, `recordCursorTo()` |
+| `recorder/recorder.go` | 385 | 双模式共享会话、帧队列、状态机与结果 | `Start()`, `Session.AddFrame()`, `Session.Stop()`, `Session.Wait()`, `Session.Status()` |
+| `recorder/encode.go` | 407 | 帧时间轴 → ffmpeg concat → H.264 MP4；编码参数与 html-video 对齐 | `Session.writeLoop()`, `Session.finalize()`, `Session.encode()`, `Session.runFfmpeg()` |
+| `recorder/overlay.go` | 302 | 虚拟光标与点击涟漪（只画帧，不注入页面） | `overlay.moveTo()`, `overlay.draw()`, `drawCursor()`, `drawRing()` |
+| `recorder/avi.go` | 183 | 无 ffmpeg 时的纯 Go MJPEG AVI 兜底 | `writeAVI()` |
 
-### Action 完整列表 (30 个)
+### Action 完整列表 (34 个)
 
 | Action | 类别 | 说明 |
 |--------|------|------|
@@ -82,6 +87,10 @@
 | `set_viewport` | 视口 | 调整视口尺寸 |
 | `screenshot` | 截图 | 委托给 inspectScreenshot (代码复用) |
 | `heartbeat` | 心跳 | 轻量保活，防止 janitor 回收闲置页 |
+| `start_recording` | 录制 | 开始后台网页录制，返回 `recording_id` |
+| `stop_recording` | 录制 | 停止采集并合成 MP4（或 AVI 兜底） |
+| `recording_status` | 录制 | 查询 `recording/encoding/ready/failed/idle` |
+| `record` | 录制 | 按步骤操作页面并录制，逐步返回 `{action,ok,ms,error?}` |
 
 ---
 
@@ -143,7 +152,10 @@
 | `config_test.go` | 171 | 配置加载/默认值/校验/JSON 语法错误定位 |
 | `reconnect_test.go` | 146 | runCDP 重试语义、ctx 超时 vs transport 断开分类 |
 | `http_envelope_test.go` | 71 | WriteOK/WriteErr 信封编码 |
-| `handler_screenshot_web_test.go` | 190 | 截图画廊 HTML 转义 / 不泄露 token、会话 Cookie、GET 认证与错误码、query 参数校验 |
+| `handler_screenshot_web_test.go` | 274 | 截图画廊 HTML 转义 / 不泄露 token、会话 Cookie、GET 认证与错误码、query 参数校验 |
+| `chrome_recording_test.go` | 291 | 录制参数/状态机、脚本步骤、关闭页面与 janitor 收尾、动作预算 |
+| `chrome_recording_e2e_test.go` | 179 | 真实 Chrome：输入/点击/滚动 → H.264 MP4 → 全解码与非黑帧（`GWDT_RECORD_E2E=1`） |
+| `recorder/recorder_test.go` | 313 | 真实编码、静帧保持、丢弃/失败、AVI 兜底、偶数尺寸与叠层像素 |
 
 ---
 
@@ -175,6 +187,7 @@ main.go
 |------|------|
 | [`MULTI_INSTANCE.md`](./MULTI_INSTANCE.md) | 多实例运行指南：端口自动分配、PID 隔离、Agent 接入多实例 |
 | [`SCREENSHOT_WEB.md`](./SCREENSHOT_WEB.md) | 浏览器直开截图与截图画廊：`GET /Screenshot`、`GET /Screenshots`、Cookie 认证模型 |
+| [`RECORDING.md`](./RECORDING.md) | CDP / 非 CDP 插件网页操作录制：动作、参数、授权/配额、结果、错误码与排错 |
 | [`rebuild_restart_app.sh`](../rebuild_restart_app.sh) | 一键重建并重启脚本，支持多实例端口自动分配 |
 
 ---

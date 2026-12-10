@@ -37,8 +37,11 @@ MCP Client ──stdio JSON-RPC┤
 
 | 文件 | 职责 |
 |------|------|
-| `manifest.json` | MV3 清单。权限 `tabs/scripting/storage/tabGroups`；**无 `debugger`、无常驻 content scripts、无 web_accessible_resources** |
+| `manifest.json` | MV3 清单（0.7.0）。权限 `tabs/scripting/storage/tabGroups/activeTab/offscreen/tabCapture`；**无 `debugger`、无常驻 content scripts、无 web_accessible_resources** |
 | `service_worker.js` | WebSocket、受管标签集合、红色标签组、按需注入、导航与取消（含错误页失败信号 `2004`）、全页截图的滚动分段采集 |
+| `record_capture.js` | 录制会话：`tab_capture` / `visible_tab` / `synthetic`、activeTab 授权、隐私检查与帧回传 |
+| `record_offscreen.html` / `record_offscreen.js` | 持有 tab capture 流并把 track 交给 Worker；Worker 不可用时本页回退 |
+| `record_worker.js` | `MediaStreamTrackProcessor` / 测试动画 → JPEG 帧，按视口比例裁剪 |
 | `page_operation.js` | 自包含 DOM 操作函数（`chrome.scripting.executeScript` 序列化注入）；全页截图用 `page_geometry` / `scroll_page` |
 | `options.html` / `options.js` | 桥接地址设置与连接状态 |
 | `bridge/config.go` | 配置、256 bit 随机 Token、loopback / Origin / Host 校验 |
@@ -107,6 +110,15 @@ curl -X POST http://127.0.0.1:29100/v1/pages/new \
 ```
 
 拿到 `page_id`（形如 `ext_693290908`）后，用 `/v1/pages/control` 的 `action` 操作页面，用 `/v1/pages/look` 读取结构化数据，最后 `/v1/pages/close` 释放；脚本 `finally` 里再 `/v1/pages/close-all` 兜底，确保没有 Tab 遗留。
+
+## 7.1 网页操作录制（0.7.0）
+
+- `/v1/pages/control` 新增 `start_recording` / `stop_recording` / `recording_status` / `record`，与 CDP 模式同名；`record` 顺序执行 `steps` 后产出 MP4，返回 `steps` 逐项结果。
+- `source=tab_capture`（平滑）需要 activeTab 手势：在受管 Tab **点扩展图标或按 `Alt+Shift+R`**；`consent_timeout_ms>0` 可等待人工。未授权时 `auto` 降级 `visible_tab`（Chrome 配额 ≤2 fps，`degraded=true`）；`synthetic` 是无需授权的自检源。
+- **隐私硬规则**：只录受管 Tab；目标非 active/minimized 时 `visible_tab` 不拍；`tab_capture` 起流后核对 tab id，绝不录其他标签页。光标/涟漪只在桥侧画到帧上，不注入页面。
+- 帧→WebSocket→桥→ffmpeg；无 ffmpeg 时出 MJPEG AVI。窗口被遮挡时帧率会下降，录制时保持窗口可见；macOS 首次可能需要系统「屏幕录制」权限。
+- 录制中帧泵持续 `touch(tabId)`；Tab 关闭/扩展断连时桥标记 `interrupted` 并合成已收帧，不丢素材。
+- 自检与真实浏览器 E2E（独立端口/扩展副本/profile，不接管生产 29100）：`BREEZE_WEB_RECORD_E2E=1` 跑父仓库 `tests/test_plugin_recording_e2e.py`。完整契约见根工程 [`docs/RECORDING.md`](../docs/RECORDING.md)。
 
 ## 8. 约束
 

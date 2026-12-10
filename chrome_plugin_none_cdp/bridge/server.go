@@ -36,6 +36,7 @@ type Server struct {
 	logger     *log.Logger
 	hub        *Hub
 	http       *http.Server
+	recordings *recordingManager
 }
 
 func NewServer(cfg *Config, logger *log.Logger) *Server {
@@ -43,6 +44,9 @@ func NewServer(cfg *Config, logger *log.Logger) *Server {
 		logger = log.New(io.Discard, "", 0)
 	}
 	s := &Server{cfg: cfg, logger: logger, hub: NewHub()}
+	s.recordings = newRecordingManager(cfg.RecordingDir)
+	s.hub.SetRecordingHooks(s.recordings.handleFrame, s.recordings.handleCursor, s.recordings.handleEnd)
+	s.hub.SetDisconnectHook(s.recordings.onExtensionDisconnected)
 	s.hub.SetIdleCloseMS(cfg.ManagedIdleCloseMS)
 	mux := http.NewServeMux()
 	mux.Handle("POST /v1/status", s.authorized(s.handleStatus))
@@ -228,6 +232,11 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.PageID == "" || req.Action == "" {
 		writeErr(w, CodeInvalidParam, "page_id and action are required")
+		return
+	}
+	switch req.Action {
+	case "start_recording", "stop_recording", "recording_status", "record":
+		s.handleRecordingControl(w, r, req)
 		return
 	}
 	if (req.Action == "navigate" || req.Action == "new_tab") && req.Params["url"] != nil {

@@ -128,6 +128,9 @@ func actHumanClick(e *PageEntry, p map[string]any) (any, error) {
 	// Generate points along the Bezier curve
 	points := cubicBezier(startX, startY, cp1X, cp1Y, cp2X, cp2Y, elemCenterX, elemCenterY, 12)
 
+	// 录制时把真实鼠标轨迹同步给虚拟光标（叠加层画在视频帧上，不进页面 DOM）
+	rec := recorders.active(e.ID)
+
 	// Move mouse along the curve with random delays
 	for i, pt := range points {
 		if i > 0 {
@@ -141,6 +144,9 @@ func actHumanClick(e *PageEntry, p map[string]any) (any, error) {
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to move mouse: %w", err)
+		}
+		if rec != nil {
+			rec.session.CursorSet(pt[0], pt[1])
 		}
 	}
 
@@ -171,6 +177,9 @@ func actHumanClick(e *PageEntry, p map[string]any) (any, error) {
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to release mouse button: %w", err)
+	}
+	if rec != nil {
+		rec.session.ClickRipple(elemCenterX, elemCenterY)
 	}
 
 	return map[string]any{

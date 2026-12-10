@@ -29,6 +29,7 @@ MV3 Service Worker ───── 按需脚本注入
 目录：
 
 - `manifest.json`、`service_worker.js`、`page_operation.js`：扩展。
+- `record_capture.js`、`record_offscreen.html`、`record_offscreen.js`、`record_worker.js`：网页录制（受管 Tab 采集、授权与帧回传）。
 - `options.html`、`options.js`：桥接地址和连接状态。
 - `bridge/`：配置、REST、WebSocket、HTTP client、MCP。
 - `cmd/gowebplugin/`：桥接和独立 MCP 的统一可执行入口。
@@ -45,7 +46,8 @@ go build -o /tmp/gowebplugin ./chrome_plugin_none_cdp/cmd/gowebplugin
 
 默认地址为 `127.0.0.1:29100`。首次启动生成 256 bit 随机 `auth_token`，配置文件权限为 `0600`。不要将 Token 写入网页、截图、日志或提交到仓库。
 
-可选配置项：`managed_idle_close_ms`（受管 Tab 空闲自动关闭阈值，默认 `900000` 即 15 分钟，`0` 关闭）。
+可选配置项：`managed_idle_close_ms`（受管 Tab 空闲自动关闭阈值，默认 `900000` 即 15 分钟，`0` 关闭）、
+`recording_dir`（网页录制默认输出目录，默认配置文件旁的 `recordings/`）。
 
 生产使用建议把配置放在仓库外；仓库内的 `./chrome_plugin_none_cdp/bridge.conf` 默认路径已加入 `.gitignore`。
 
@@ -76,8 +78,8 @@ curl -X POST http://127.0.0.1:29100/v1/status \
   "data": {
     "extension_connected": true,
     "extension_id": "dmjbeokdnjmfaijgcalbplhceclaepgd",
-    "extension_version": "0.6.0",
-    "bridge_version": "0.6.0",
+    "extension_version": "0.7.0",
+    "bridge_version": "0.7.0",
     "mode": "chrome_extension_none_cdp"
   }
 }
@@ -254,6 +256,48 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 - `sticky` / `fixed` 定位的页头页脚会在每一段中重复出现，这是滚动拼接方案的固有限制；需要严格整页请用根工程的 CDP 模式。
 - 全页截图期间 Tab 必须是可见窗口的当前标签页，且请勿在采集过程中切换标签页。
 
+### 4.4.1 网页操作录制（`action=record`，0.7.0）
+
+只录制**受管 Tab** 的操作过程，产出 H.264 MP4（`yuv420p`、`+faststart`，编码参数与 `html-video` 一致）；没有 ffmpeg 时退 MJPEG AVI。与根工程 CDP 模式使用相同的动作名、参数和结果结构，完整字段见 [`../docs/RECORDING.md`](../docs/RECORDING.md)。
+
+| action | 用途 |
+| --- | --- |
+| `start_recording` | 开始后台录制，立即返回 `recording_id` |
+| `stop_recording` | 停止并合成，最多等 `wait_ms`（封顶 55 s） |
+| `recording_status` | 查询 `recording / encoding / ready / failed / idle` |
+| `record` | `start` → 顺序执行 `steps` → `stop`，每步结果写入 `steps` |
+
+```json
+{
+  "page_id": "ext_693290908",
+  "action": "record",
+  "params": {
+    "source": "tab_capture", "fps": 15, "consent_timeout_ms": 120000,
+    "steps": [
+      {"action": "input_text", "params": {"selector": "#q", "text": "关键词", "per_char_ms": 80}},
+      {"action": "click", "params": {"selector": "#go"}},
+      {"action": "wait", "params": {"duration_ms": 1500}}
+    ]
+  }
+}
+```
+
+| `source` | 授权 | 帧率与用途 |
+| --- | --- | --- |
+| `tab_capture` | **activeTab 手势一次**：在受管 Tab 点 GoWebDebugTool 扩展图标，或按 `Alt+Shift+R` | 平滑采集；窗口被遮挡时 Chrome 会降到约 1 fps |
+| `visible_tab` | 无 | `captureVisibleTab`，Chrome 配额 **≤2 次/秒**；只能当降级源 |
+| `synthetic` | 无 | 确定性测试动画，验证「Worker → SW → 桥 → MP4」全链路 |
+| `auto`（默认） | 同上 | 先试 `tab_capture`，未授权则降级 `visible_tab`，结果 `degraded=true` |
+
+- 显式 `source=tab_capture` 未授权时返回 `2102`（`data.reason=capture_consent_timeout`）；`auto` 会降级并在 `reason` 说明。跨源导航后需要重新授权。
+- 隐私：`visible_tab` 每次拍摄前检查目标 Tab 为 active 且窗口未最小化；`tab_capture` 起流后用 `getCapturedTabs()` 核对 tab id，不一致立即停轨失败。不会录制其他标签页或整个屏幕。
+- 光标移动与点击涟漪只画在视频帧上，不注入页面 DOM/JS；`input_text` 支持 `per_char_ms` 逐字输入。
+- 页面关闭或扩展断连时 `interrupted=true`，已收到的帧仍会合成。macOS 首次可能需要系统「屏幕录制」权限，只能人工允许。
+- 默认输出到配置文件旁的 `recordings/`（`recording_dir` 可改）；`output_path` 必须是绝对路径。测试配置、Token 和录像放在仓库外。
+- 录制客户端只关闭自己创建的 `page_id`，**不调用 `/v1/pages/close-all`**：共享桥上它会把其他会话的受管 Tab 一并关掉。
+
+无需授权的自检：把上例 `source` 改成 `synthetic`、`steps` 只留 `wait`，应得到可解码的 MP4。
+
 ### 4.5 错误码
 
 统一信封 `{code,message,data}`，`code=0` 为成功。扩展随失败返回的 `data`（如导航失败的目标地址、`page_id`）会原样出现在错误信封里。
@@ -269,8 +313,9 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 | 2004 | **Navigation failed**：导航落在 Chrome 错误页上，站点不可达（见 §4.6） |
 | 2100 | Chrome extension disconnected |
 | 2101 | Command timeout：桥接等待扩展超时；或导航超时仍未提交（`data.reason=not_committed`，见 §4.6） |
-| 2102 | Human wait timeout |
+| 2102 | Human wait timeout；或 `tab_capture` 等待 activeTab 授权超时（`data.reason=capture_consent_timeout`） |
 | 2103 | **Capture failed**：可见窗口截图失败，或全页拼接画布超过像素上限 |
+| 2104 | **Recording failed**：会话不存在/冲突、采集或合成失败、输出目录不可写 |
 | 3000 | Internal server error |
 
 ### 4.6 站点不可达与反爬页面（通用处理）
@@ -368,7 +413,8 @@ MCP 工具调用并发执行，长人工等待不阻塞 `ping` 或 `notification
 - WebSocket Origin 不是独立认证，仍需首包 Token；本地恶意进程可以伪造 Origin，因此 Token 配置文件也必须保护。
 - `manifest.key` 是固定扩展 ID 的公钥，不是私钥。
 - `fetch` 只允许与当前页面同源的地址，默认不带凭据（`omit`）；`same-origin` 只用于站点自己的匿名会话，不得用于读取登录态数据。页内暂存的下载分片最多两份，调用方取完后应 `fetch_clear`。
-- `<all_urls>` 仅用于页面注入和可见窗口截图；代码仍强制受管 HTTP/HTTPS Tab，不支持 `chrome://`、Chrome Web Store、受保护页面和跨源 iframe，首版只操作顶层 frame。
+- `<all_urls>` 仅用于页面注入、可见窗口截图与受管 Tab 录制；代码仍强制受管 HTTP/HTTPS Tab，不支持 `chrome://`、Chrome Web Store、受保护页面和跨源 iframe，首版只操作顶层 frame。
+- 录制只采受管 Tab：`visible_tab` 检查 active/minimized，`tab_capture` 核对捕获 tab id；输出只写本地 `recording_dir` 或显式 `output_path`，不上传。
 - DOM 合成事件不是 CDP 可信输入；系统文件选择器等控件需要人工操作。
 - Service Worker 使用应用层 WebSocket 心跳和指数退避重连；断连后不会自动重放点击或 eval。
 - Console、Network 响应体、Performance Trace、Lighthouse 和可信输入请使用 CDP 模式。
@@ -380,7 +426,10 @@ go test -race ./chrome_plugin_none_cdp/...
 node --check chrome_plugin_none_cdp/service_worker.js
 node --check chrome_plugin_none_cdp/page_operation.js
 node --check chrome_plugin_none_cdp/options.js
-node --test chrome_plugin_none_cdp/tests/service_worker.test.js   # Service Worker 行为测试（chrome.* 与 WebSocket 用桩替换，含不可达站点 / 超时未提交 / 空闲计时 / 自重载）
+node --check chrome_plugin_none_cdp/record_capture.js
+node --check chrome_plugin_none_cdp/record_offscreen.js
+node --check chrome_plugin_none_cdp/record_worker.js
+node --test chrome_plugin_none_cdp/tests/service_worker.test.js   # Service Worker 行为测试（chrome.* 与 WebSocket 用桩替换，含录制 / 授权 / 不可达站点 / 空闲计时）
 ```
 
 真实网站用例、测试配置、Token、截图和采集结果必须放在子工程外。仓库测试不依赖真实 Chrome。

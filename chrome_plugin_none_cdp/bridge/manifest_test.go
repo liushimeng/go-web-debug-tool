@@ -30,6 +30,15 @@ func TestManifestMatchesNonCDPAndManagedTabContract(t *testing.T) {
 			t.Fatal("non-CDP extension must not request chrome.debugger")
 		}
 	}
+	for _, required := range []string{"activeTab", "offscreen", "tabCapture"} {
+		found := false
+		for _, permission := range manifest.Permissions {
+			found = found || permission == required
+		}
+		if !found {
+			t.Errorf("recording permission %q is missing from manifest", required)
+		}
+	}
 	if len(manifest.ContentScripts) != 0 || len(manifest.WebAccessibleResources) != 0 {
 		t.Fatal("extension must not install persistent content scripts or expose resources")
 	}

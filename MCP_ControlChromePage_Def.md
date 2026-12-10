@@ -58,6 +58,10 @@ Content-Type: application/json
 | `clear_storage` | `kind` (`"local"`/`"session"`, 默认 `"local"`), `keys` (string[] 可选, 不传则清空全部) | 清空 localStorage / sessionStorage（全部或指定 key） |
 | `set_viewport` | `width` (int), `height` (int), `device_scale_factor` (number, 默认 1), `mobile` (bool) | 调整浏览器视口大小（CSS 像素），同时影响后续截图分辨率 |
 | `screenshot` | `full_page` (bool, 默认 `false`), `format` (`"png"`/`"jpeg"`, 默认 `"png"`), `quality` (int 1-100, 仅 jpeg) | 立即截图 (与 `/LookChromePageInfo info=screenshot` 等价，提供给习惯 control 入口的 Agent) |
+| `start_recording` | `fps`(默认 15), `width`/`height`, `max_width`/`max_height`, `quality`, `cursor`, `output_path`, `max_duration_ms` | 开始后台录制，立即返回 `recording_id`；完整字段见 [`docs/RECORDING.md`](./docs/RECORDING.md)。 |
+| `stop_recording` | `wait_ms`(默认 30000，封顶 55000), `discard`(默认 false), `keep_frames` | 停止采集并合成；返回路径、帧数、时长、编码器与降级/中断标记。 |
+| `recording_status` | — | 查询 `recording / encoding / ready / failed / idle`；长录像用它在 `stop_recording` 返回中间态后继续轮询。 |
+| `record` | `steps` + `start_recording` 参数, `continue_on_error`(默认 false) | 一次性脚本录制：start → 逐步执行 → stop；每步结果写入 `steps[{action,ok,ms,error?}]`。 |
 | `heartbeat` | — | 轻量心跳：只读 `document.title`，无副作用；同时刷新 `entry.LastUsedAt` 防止 janitor 按 `chrome_idle_timeout_seconds` 闲置回收。长会话等待场景，每 4 分钟调用一次即可保活 5 分钟闲置阈值的 page。 |
 
 > 任何动作若需要选择器，遵循标准 CSS Selector 语法。`nth` 默认为 0 (即第一个匹配元素)。
@@ -97,6 +101,12 @@ Content-Type: application/json
 }
 ```
 
+### 5.3 录制结果（`record` / `stop_recording` / `recording_status`）
+
+`data.result` 包含 `recording_id/state/path/duration_ms/frames/dropped_frames/captured_fps/fps/width/height/encoder/size_bytes/source/degraded/reason/auto_stopped/interrupted/ffmpeg_missing/warning/steps`。
+`state=recording|encoding` 表示仍在采集或合成，应继续轮询 `recording_status` 到 `ready|failed`；
+`interrupted=true` 时已录部分仍会产出。无 ffmpeg 时 `path` 为 `.avi`，`warning` 带转码命令。
+
 ## 6. 行为说明
 
 1. 服务端先用 `page_id` 在 `page_manager` 查找对应的 chromedp context；找不到返回 `2000`。
@@ -116,6 +126,7 @@ Content-Type: application/json
 | 2001 | CDP 断开 |
 | 2002 | selector 未匹配 / 上传文件不存在 / `wait` 超时 / `eval_js` 抛异常 |
 | 2003 | 页面崩溃 |
+| 2104 | 录制会话不存在/冲突、采集失败、ffmpeg 合成失败或输出目录不可写 |
 | 3000 | 服务端内部错误 |
 
 错误响应示例：
@@ -453,3 +464,27 @@ adopt 已有标签、或需要补装其它 hook 时调用此 action。
   "params": { "keys": ["Control+A", "Delete"] }
 }
 ```
+
+### 8.13 录制网页操作
+
+```json
+{
+  "page_id": "p_8f2a3c91",
+  "action": "record",
+  "params": {
+    "fps": 15,
+    "width": 1280,
+    "height": 720,
+    "output_path": "/tmp/web-operation.mp4",
+    "wait_ms": 55000,
+    "steps": [
+      {"action": "input_text", "params": {"selector": "#q", "text": "Breeze TTS"}},
+      {"action": "click", "params": {"selector": "#go"}},
+      {"action": "wait", "params": {"duration_ms": 1500}}
+    ]
+  }
+}
+```
+
+长脚本的 HTTP 预算按步骤等待时长累加，不受普通 `page_timeout_seconds` 掐断；
+每步返回 `{action,ok,ms,error?}`。双模式差异、授权/配额与排错见 [`docs/RECORDING.md`](./docs/RECORDING.md)。

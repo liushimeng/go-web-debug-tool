@@ -13,6 +13,9 @@ const (
 	CodeActionFailed    = 2002
 	CodePageCrashed     = 2003
 	CodeInternal        = 3000
+	// CodeRecordingFailed 是网页录制专用错误：会话不存在/冲突、采集失败、
+	// ffmpeg 合成失败、输出目录不可写等。与插件模式同号，便于双模式共用客户端。
+	CodeRecordingFailed = 2104
 )
 
 // Typed errors used internally and mapped to envelope codes at the HTTP boundary.
@@ -25,6 +28,8 @@ var (
 	ErrActionFailed    = errors.New("action execution failed")
 	ErrPageCrashed     = errors.New("page crashed")
 	ErrInternal        = errors.New("internal server error")
+	// ErrRecordingFailed 录制专用失败（映射到 CodeRecordingFailed=2104）
+	ErrRecordingFailed = errors.New("recording failed")
 	ErrMaxPages        = errors.New("max_pages exceeded")
 )
 

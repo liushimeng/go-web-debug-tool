@@ -120,12 +120,19 @@ function createHarness(shared = {}) {
           matched: tab.matched === true, failures: tab.matched ? [] : ["selector not found"],
           url: tab.url, ready_state: "complete",
         };
+      case "click_point":
+        return { point: { x: 10, y: 20 } };
+      case "click":
+        return { clicked: true, point: { x: 10, y: 20 } };
+      case "input_text":
+        return { value: "hello", tag: "input" };
       default:
         throw new Error(`unexpected page operation in test: ${request.op}`);
     }
   };
 
   const listener = () => ({ addListener() {} });
+  const tabRemovedListeners = [];
   const chrome = {
     storage: {
       local: {
@@ -147,13 +154,39 @@ function createHarness(shared = {}) {
       onStartup: listener(),
       onInstalled: listener(),
       onMessage: listener(),
+      async getContexts() { return harness.offscreenDoc ? [{ contextType: "OFFSCREEN_DOCUMENT" }] : []; },
+      async sendMessage(message) {
+        harness.offscreenMessages = harness.offscreenMessages || [];
+        harness.offscreenMessages.push(message);
+        if (message.type === "rec_start") return harness.recStartReply || { ok: true, settings: { width: 1280, height: 720 } };
+        if (message.type === "rec_stop") return { stopped: true, frames: 3 };
+        return { ok: true };
+      },
     },
     alarms: {
       get: (name, callback) => callback(undefined),
       create() {},
       onAlarm: listener(),
     },
-    windows: { async update() {} },
+    windows: {
+      async update() {},
+      async get(id) { return { id, state: harness.windowState || "normal" }; },
+    },
+    offscreen: {
+      async createDocument(options) { harness.offscreenDoc = options; },
+      async closeDocument() { harness.offscreenClosed = (harness.offscreenClosed || 0) + 1; },
+    },
+    tabCapture: {
+      async getMediaStreamId({ targetTabId }) {
+        harness.streamRequests = harness.streamRequests || [];
+        harness.streamRequests.push(targetTabId);
+        if (!harness.allowStream) {
+          throw new Error("Extension has not been invoked for the current page (see activeTab permission). Chrome pages cannot be captured.");
+        }
+        return "stream-id-123";
+      },
+      async getCapturedTabs() { return [{ tabId: harness.capturedTabId ?? null, status: "capturing" }]; },
+    },
     tabGroups: {
       async update(groupID, properties) {
         return { id: groupID, ...properties };
@@ -221,6 +254,7 @@ function createHarness(shared = {}) {
         const doomed = [].concat(ids).filter((id) => tabs.has(id));
         for (const id of doomed) tabs.delete(id);
         removed.push(...doomed);
+        for (const fn of tabRemovedListeners) for (const id of doomed) fn(id);
       },
       async group({ tabIds }) {
         const groupID = nextGroupID++;
@@ -228,8 +262,13 @@ function createHarness(shared = {}) {
         return groupID;
       },
       onUpdated: listener(),
-      onRemoved: listener(),
+      onRemoved: { addListener(fn) { tabRemovedListeners.push(fn); } },
       onAttached: listener(),
+      async captureVisibleTab() {
+        harness.captures = (harness.captures || 0) + 1;
+        if (harness.captureError) throw new Error(harness.captureError);
+        return "data:image/jpeg;base64," + harness.captureData;
+      },
     },
     scripting: {
       async executeScript({ target, func, args = [], world = "ISOLATED" }) {
@@ -271,8 +310,11 @@ function createHarness(shared = {}) {
     timers.add(timer);
     return timer;
   };
+  harnessDefaults();
   const harness = {
     tabs, store, sockets, plans, removed, reloads, command: null, context: null,
+    captures: 0, captureData: Buffer.from([1, 2, 3, 4]).toString("base64"), captureError: "",
+    offscreenDoc: null, offscreenClosed: 0, offscreenMessages: [], streamRequests: [],
     dispose: () => {
       for (const timer of timers) {
         clearTimeout(timer);
@@ -314,6 +356,8 @@ function createHarness(shared = {}) {
   vm.runInContext(read("service_worker.js"), context, { filename: "service_worker.js" });
   return harness;
 }
+
+function harnessDefaults() {}
 
 // vm 沙箱里的 Promise / Object 属于另一个 realm：Promise 转成宿主结果对象再断言
 async function outcome(promise) {
@@ -779,4 +823,170 @@ test("fetch inspection reports the response head of a refused request and keeps 
   const big = await harness.command("look", { info: "fetch", url: "/api/models?limit=100", as_text: true, max_chars: 2000000 }, pageID);
   assert.equal(big.truncated, false);
   assert.equal(big.text.length, 1000000);
+});
+
+// ---- 网页录制：start_recording / stop_recording / recording_status ----
+
+const socketMessages = (socket, type) => socket.sent.filter((message) => message.type === type);
+
+test("recording: visible_tab captures frames without any gesture and stops cleanly", async () => {
+  const harness = createHarness();
+  const socket = await bridgeReady(harness);
+  const pageID = await openHealthy(harness);
+  const started = await harness.command("start_recording", { source: "visible_tab", fps: 2, recording_id: "rec_v1" }, pageID);
+  assert.equal(started.state, "recording");
+  assert.equal(started.source, "visible_tab");
+  assert.equal(started.degraded, false);
+  await sleep(1300);
+  const stopped = await harness.command("stop_recording", {}, pageID);
+  assert.equal(stopped.recording_id, "rec_v1");
+  assert.ok(stopped.frames >= 1, `expected frames, got ${stopped.frames}`);
+  const frames = socketMessages(socket, "frame");
+  assert.ok(frames.length >= 1);
+  assert.equal(frames[0].recording_id, "rec_v1");
+  assert.ok(frames[0].data.length > 0);
+  assert.equal(socketMessages(socket, "recording_end").length, 1);
+  const status = await harness.command("recording_status", {}, pageID);
+  assert.equal(status.recording, false);
+});
+
+test("recording: visible_tab never captures an inactive or minimized tab", async () => {
+  const harness = createHarness();
+  const socket = await bridgeReady(harness);
+  const pageID = await openHealthy(harness);
+  harness.tabs.get(tabNumberOf(pageID)).active = false;
+  await harness.command("start_recording", { source: "visible_tab" }, pageID);
+  await sleep(700);
+  const stopped = await harness.command("stop_recording", {}, pageID);
+  assert.equal(stopped.frames, 0);
+  assert.ok(stopped.hidden >= 1);
+  assert.equal(socketMessages(socket, "frame").length, 0);
+});
+
+test("recording: tab_capture without the user gesture reports 2102", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const pageID = await openHealthy(harness);
+  const failed = await outcome(harness.command("start_recording", { source: "tab_capture" }, pageID));
+  assert.equal(failed.ok, false);
+  assert.equal(failed.error.code, 2102);
+  assert.equal(failed.error.data.reason, "capture_consent_timeout");
+  assert.equal(failed.error.data.consent, "required");
+});
+
+test("recording: the arm gesture ignores tabs that are not managed", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const result = await vm.runInContext(`armRecordingForTab({ id: 999999 })`, harness.context);
+  assert.equal(result.armed, false);
+  assert.equal(result.reason, "tab_not_managed");
+  assert.equal(await vm.runInContext(`armedTabs.has(999999)`, harness.context), false);
+});
+
+test("recording: the arm gesture enables tab_capture and starts the offscreen worker", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const pageID = await openHealthy(harness);
+  const tabID = tabNumberOf(pageID);
+  harness.capturedTabId = tabID;
+  harness.allowStream = true;
+  await vm.runInContext(`armRecordingForTab({ id: ${tabID} })`, harness.context);
+  const started = await harness.command("start_recording", { source: "tab_capture", fps: 20 }, pageID);
+  assert.equal(started.source, "tab_capture");
+  assert.deepEqual(harness.streamRequests, [tabID]);
+  const start = harness.offscreenMessages.find((message) => message.type === "rec_start");
+  assert.ok(start, "offscreen rec_start was not sent");
+  assert.equal(start.options.kind, "tab_capture");
+  assert.equal(start.options.streamId, "stream-id-123");
+  const stopped = await harness.command("stop_recording", {}, pageID);
+  assert.equal(stopped.recording_id, started.recording_id);
+  assert.equal(harness.offscreenClosed, 1);
+});
+
+test("recording: revoked activeTab consent is reported as 2102 and requires a new gesture", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const pageID = await openHealthy(harness);
+  const tabID = tabNumberOf(pageID);
+  await vm.runInContext(`armRecordingForTab({ id: ${tabID} })`, harness.context);
+  harness.allowStream = false;
+  const started = await outcome(harness.command("start_recording", { source: "tab_capture" }, pageID));
+  assert.equal(started.error.code, 2102);
+  assert.equal(started.error.data.reason, "capture_consent_timeout");
+  assert.equal(await vm.runInContext(`armedTabs.has(${tabID})`, harness.context), false);
+});
+
+test("recording: source=auto degrades to visible_tab when no gesture was given", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const pageID = await openHealthy(harness);
+  const started = await harness.command("start_recording", { source: "auto" }, pageID);
+  assert.equal(started.source, "visible_tab");
+  assert.equal(started.degraded, true);
+  assert.match(started.reason, /2 fps/);
+  await harness.command("stop_recording", {}, pageID);
+});
+
+test("recording: synthetic source uses the offscreen worker without tabCapture", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const pageID = await openHealthy(harness);
+  const started = await harness.command("start_recording", { source: "synthetic" }, pageID);
+  assert.equal(started.source, "synthetic");
+  const start = harness.offscreenMessages.find((message) => message.type === "rec_start");
+  assert.equal(start.options.kind, "synthetic");
+  assert.equal(start.options.streamId, undefined);
+  assert.deepEqual(harness.streamRequests, []);
+  const again = await outcome(harness.command("start_recording", { source: "synthetic" }, pageID));
+  assert.equal(again.error.code, 2104);
+  await harness.command("stop_recording", {}, pageID);
+});
+
+test("recording: offscreen frames are forwarded to the bridge with the recording id", async () => {
+  const harness = createHarness();
+  const socket = await bridgeReady(harness);
+  const pageID = await openHealthy(harness);
+  const started = await harness.command("start_recording", { source: "synthetic", recording_id: "rec_off" }, pageID);
+  harness.context.recordingId = started.recording_id;
+  // offscreen → SW 的帧消息（chrome.runtime.onMessage 监听在 service_worker.js 注册）
+  const listeners = harness.context;
+  await vm.runInContext(`(async () => {
+    for (const rec of recordings.values()) {
+      if (rec.id === "rec_off") sendRecordingFrame(rec, "QUJD", 1280, 720);
+    }
+  })()`, listeners);
+  const frames = socketMessages(socket, "frame");
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].recording_id, "rec_off");
+  assert.equal(frames[0].width, 1280);
+  await harness.command("stop_recording", {}, pageID);
+});
+
+test("recording: click and input emit cursor events instead of injecting a page cursor", async () => {
+  const harness = createHarness();
+  const socket = await bridgeReady(harness);
+  const pageID = await openHealthy(harness);
+  await harness.command("start_recording", { source: "synthetic", recording_id: "rec_cur" }, pageID);
+  await harness.command("click", { selector: "#go" }, pageID);
+  await harness.command("input_text", { selector: "#q", text: "hi" }, pageID);
+  const cursors = socketMessages(socket, "cursor");
+  assert.ok(cursors.some((message) => message.kind === "move"));
+  assert.ok(cursors.some((message) => message.kind === "ripple"));
+  assert.equal(cursors[0].recording_id, "rec_cur");
+  assert.equal(cursors[0].x, 10);
+  assert.equal(cursors[0].y, 20);
+  await harness.command("stop_recording", {}, pageID);
+});
+
+test("recording: closing the managed tab ends the recording", async () => {
+  const harness = createHarness();
+  const socket = await bridgeReady(harness);
+  const pageID = await openHealthy(harness);
+  await harness.command("start_recording", { source: "visible_tab" }, pageID);
+  await harness.command("close", {}, pageID);
+  const ends = socketMessages(socket, "recording_end");
+  assert.equal(ends.length, 1);
+  assert.equal(ends[0].reason, "tab_closed");
+  const failed = await outcome(harness.command("stop_recording", {}, pageID));
+  assert.equal(failed.error.code, 2104);
 });

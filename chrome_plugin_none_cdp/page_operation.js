@@ -263,21 +263,55 @@ async function pageOperation(request) {
       }
       return { values, count };
     }
+    case "click_point": {
+      // 录制光标定位：只滚动并回报元素中心（CSS 视口坐标），不触发任何事件
+      const element = locate(params);
+      element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      const rect = element.getBoundingClientRect();
+      return { point: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 } };
+    }
     case "click": {
       const element = locate(params);
       element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
       if (element instanceof HTMLElement) element.focus({ preventScroll: true });
+      const rect = element.getBoundingClientRect();
+      const point = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
       for (const type of ["pointerover", "mouseover", "pointermove", "mousemove", "pointerdown", "mousedown", "pointerup", "mouseup"]) {
         const EventClass = type.startsWith("pointer") ? PointerEvent : MouseEvent;
         element.dispatchEvent(new EventClass(type, { bubbles: true, cancelable: true, view: window, button: 0 }));
       }
       element.click();
-      return { clicked: true, tag: element.tagName.toLowerCase(), text: (element.innerText || element.value || "").slice(0, 500) };
+      return { clicked: true, tag: element.tagName.toLowerCase(), text: (element.innerText || element.value || "").slice(0, 500), point };
     }
     case "input_text":
     case "clear_input": {
       const element = locate(params);
       const value = op === "clear_input" ? "" : String(params.text ?? "");
+      const perCharMS = op === "input_text" ? Math.max(0, Math.min(2000, Number(params.per_char_ms) || 0)) : 0;
+      if (perCharMS > 0 && value) {
+        // 逐字输入：既有真人击键节奏（风控友好），也让录屏观众看得清输入过程。
+        // 只有第一次定位用完整的 setValue（滚动 + 聚焦），之后逐字只改值与事件，避免重复跳动。
+        setValue(element, "");
+        const writeChar = (text) => {
+          if (element.isContentEditable) {
+            element.textContent = text;
+          } else if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
+            const proto = element instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+            const descriptor = Object.getOwnPropertyDescriptor(proto, "value");
+            if (descriptor && descriptor.set) descriptor.set.call(element, text);
+            else element.value = text;
+          }
+          element.dispatchEvent(inputEvent("input", text, "insertText"));
+        };
+        let typed = "";
+        for (const ch of value) {
+          typed += ch;
+          writeChar(typed);
+          await new Promise((resolve) => setTimeout(resolve, perCharMS * (0.6 + Math.random() * 0.8)));
+        }
+        element.dispatchEvent(event("change"));
+        return { value: typed, tag: element.tagName.toLowerCase(), per_char: true, chars: [...value].length };
+      }
       setValue(element, value);
       return { value, tag: element.tagName.toLowerCase() };
     }

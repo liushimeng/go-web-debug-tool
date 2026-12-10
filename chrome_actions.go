@@ -36,6 +36,18 @@ func DispatchActionWithCtx(ctx context.Context, e *PageEntry, action string, par
 	if params == nil {
 		params = map[string]any{}
 	}
+	// 录制类动作不能走下面的统一 actionMu：record 期间要逐步执行其它 action，
+	// stop 的合成时间也可能远长于 page_timeout_seconds（见 chrome_recording.go）。
+	switch action {
+	case "start_recording":
+		return startRecording(e, params)
+	case "stop_recording":
+		return stopRecording(e, params)
+	case "recording_status":
+		return recordingStatus(e)
+	case "record":
+		return actRecordScript(ctx, e, params)
+	}
 	e.actionMu.Lock()
 	defer e.actionMu.Unlock()
 
@@ -178,6 +190,8 @@ func actClick(e *PageEntry, p map[string]any) (any, error) {
 	if v, ok := pNum(p, "timeout_ms"); ok && v > 0 {
 		clickBudget = time.Duration(v) * time.Millisecond
 	}
+	// 录制时先把虚拟光标移过去再点：视频里能看到「光标到位 → 点击 → 页面响应」
+	recordCursorTo(e, sel, true)
 	cdpCtx, cancel := context.WithTimeout(e.Ctx, clickBudget)
 	err = runCDP(cdpCtx, chromedp.Click(sel, chromedp.ByQuery))
 	cancel()
@@ -640,6 +654,9 @@ func actInputText(e *PageEntry, p map[string]any) (any, error) {
 		return nil, err
 	}
 	text, _ := pStr(p, "text")
+
+	// 录制时把光标移到输入框，观众能跟上「在这里输入」的视线
+	recordCursorTo(e, sel, false)
 
 	// 支持 clear 参数，默认 true
 	clearField := true

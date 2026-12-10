@@ -55,6 +55,7 @@ RESTful 接口,完成页面浏览、调试与自动化采集。
 - **自动追踪新开 Tab**:`spawned_page_id` 直接回传,主 Agent 无需轮询。
 - **环形缓冲采集**:Console / Network 日志按 60 秒健康度标记,杜绝证据链断裂。
 - **Action × Inspect 双通道**:Action 是「对页面做点什么」,Inspect 是「看看页面有什么」。
+- **网页操作录制（双模式）**:`record` 按步骤操作页面并录成 H.264 MP4,带可选光标/点击涟漪;插件模式支持需一次授权的 `tab_capture` 与无授权的 `visible_tab` 降级源,见 [`docs/RECORDING.md`](./docs/RECORDING.md)。
 - **守护进程 + PID 互锁**:`-d` 后台保活,`--u` 优雅停止,自动清理残留 Chrome 子进程。
 - **多实例隔离**:同时跑 N 个 GoWebDebugTool,各自端口 + 配置目录 + 进程组完全隔离。
 
@@ -213,6 +214,7 @@ Chrome 子进程组完全隔离(详见 [`docs/MULTI_INSTANCE.md`](./docs/MULTI_I
 | [`AGENTS.md`](./AGENTS.md) | SubAgent 拆分策略(Orchestrator 必读) |
 | [`docs/INDEX.md`](./docs/INDEX.md) | 知识库总目录(架构 / 生命周期 / 反检测 / 重连 / 多实例) |
 | [`docs/SCREENSHOT_WEB.md`](./docs/SCREENSHOT_WEB.md) | 浏览器直开截图与截图画廊(`GET /Screenshot`、`GET /Screenshots`) |
+| [`docs/RECORDING.md`](./docs/RECORDING.md) | CDP / 非 CDP 插件网页操作录制：参数、授权、降级、错误码与示例 |
 | [`chrome_plugin_none_cdp/README.md`](./chrome_plugin_none_cdp/README.md) | **非 CDP 插件模式**：日常 Chrome、受管 Tab、独立 MCP、人工等待 |
 
 ---
@@ -225,7 +227,9 @@ go test ./...
 ```
 
 CDP 真实端到端请自行准备一台带 Chrome 的环境,然后通过 `/NewChromePage` +
-`/ControlChromePage action=eval_js` 自检。
+`/ControlChromePage action=eval_js` 自检。真实录制用
+`GWDT_RECORD_E2E=1 go test -run TestRecordingRealChrome -v .`；插件真实浏览器录制在父仓库
+用 `BREEZE_WEB_RECORD_E2E=1` 跑 `tests/test_plugin_recording_e2e.py`。
 
 ---
 
@@ -246,6 +250,8 @@ CDP 真实端到端请自行准备一台带 Chrome 的环境,然后通过 `/NewC
 ├── handler_list_pages.go         POST /ListChromePages
 ├── handler_screenshot_web.go     GET /Screenshot 与 GET /Screenshots(浏览器直开截图 / 画廊)
 ├── chrome_actions.go             所有 action 的具体实现 (click/input/eval_js/...)
+├── chrome_recording.go           CDP 网页录制（screencast / 脚本步骤 / 光标叠层）
+├── recorder/                     双模式共享录制引擎（时间轴 / ffmpeg MP4 / AVI 兜底）
 ├── chrome_inspect.go             所有 info 的具体实现 (console/network/dom/...)
 ├── chrome_inspect_screenshot.go  截图捕获实现(POST base64 与原始字节共用)
 ├── chrome_plugin_none_cdp/       非 CDP MV3 插件、独立 Go 桥接与 stdio MCP

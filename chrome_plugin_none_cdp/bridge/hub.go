@@ -31,6 +31,12 @@ type Hub struct {
 	pending          map[string]chan CommandResult
 	closeOnce        sync.Once
 	idleCloseMS      int64
+
+	// 录制帧 / 光标 / 采集结束回调（由 Server 注入录制管理器）
+	onFrame        func(FrameMessage)
+	onCursor       func(CursorMessage)
+	onRecordingEnd func(RecordingEndMessage)
+	onDisconnect   func()
 }
 
 func NewHub() *Hub {
@@ -131,19 +137,50 @@ func (h *Hub) Run(conn *websocket.Conn, expectedToken string) error {
 	go h.pingLoop(conn, pingDone)
 
 	for {
-		var result CommandResult
-		if err := conn.ReadJSON(&result); err != nil {
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
 			return err
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
-		if result.Type != "result" || result.ID == "" {
+		var head struct {
+			Type string `json:"type"`
+			ID   string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &head); err != nil {
 			continue
 		}
-		h.mu.RLock()
-		ch := h.pending[result.ID]
-		h.mu.RUnlock()
-		if ch != nil {
-			complete(ch, result)
+		switch head.Type {
+		case "frame":
+			var msg FrameMessage
+			if err := json.Unmarshal(raw, &msg); err == nil && h.onFrame != nil {
+				h.onFrame(msg)
+			}
+		case "cursor":
+			var msg CursorMessage
+			if err := json.Unmarshal(raw, &msg); err == nil && h.onCursor != nil {
+				h.onCursor(msg)
+			}
+		case "recording_end":
+			var msg RecordingEndMessage
+			if err := json.Unmarshal(raw, &msg); err == nil && h.onRecordingEnd != nil {
+				h.onRecordingEnd(msg)
+			}
+		case "result":
+			if head.ID == "" {
+				continue
+			}
+			var result CommandResult
+			if err := json.Unmarshal(raw, &result); err != nil {
+				continue
+			}
+			h.mu.RLock()
+			ch := h.pending[result.ID]
+			h.mu.RUnlock()
+			if ch != nil {
+				complete(ch, result)
+			}
+		default:
+			// pong / hello 等其它消息沿用旧行为：忽略
 		}
 	}
 }
@@ -175,8 +212,12 @@ func (h *Hub) detach(conn *websocket.Conn) bool {
 		h.extensionVersion = ""
 		h.remoteAddr = ""
 	}
+	onDisconnect := h.onDisconnect
 	h.mu.Unlock()
 	_ = conn.Close()
+	if current && onDisconnect != nil {
+		onDisconnect()
+	}
 	return current
 }
 
@@ -332,4 +373,18 @@ func normalizeParams(params map[string]any) (map[string]any, error) {
 		return nil, err
 	}
 	return normalized, nil
+}
+
+// SetRecordingHooks 注册录制帧、光标与采集结束的处理器。
+func (h *Hub) SetRecordingHooks(onFrame func(FrameMessage), onCursor func(CursorMessage), onEnd func(RecordingEndMessage)) {
+	h.mu.Lock()
+	h.onFrame, h.onCursor, h.onRecordingEnd = onFrame, onCursor, onEnd
+	h.mu.Unlock()
+}
+
+// SetDisconnectHook 注册扩展断连回调（用于把在录会话标记为中断并合成已收帧）。
+func (h *Hub) SetDisconnectHook(fn func()) {
+	h.mu.Lock()
+	h.onDisconnect = fn
+	h.mu.Unlock()
 }

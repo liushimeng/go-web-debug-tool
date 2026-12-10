@@ -447,8 +447,8 @@ type NewPageParams struct {
 
 // CreatePageOpts feeds CreateCtxFunc.
 type CreatePageOpts struct {
-	URL            string
-	Headless       bool
+	URL      string
+	Headless bool
 	// NoSandbox 传递 Config.ChromeNoSandbox，控制是否给 Chrome 加 --no-sandbox。
 	// 沙箱受限环境（macOS 非 GUI 会话 / 容器 / CI）必须为 true，否则 Chrome
 	// 沙箱初始化失败会使其 DevTools 输出无法经 stdout pipe 到达 chromedp，
@@ -583,6 +583,10 @@ func (pm *PageManager) janitorScan() {
 		}
 		// 闲置：HTTP 调用入口刷新 LastUsedAt。
 		if idleTimeout > 0 && !e.LastUsedAt.IsZero() && now.Sub(e.LastUsedAt) > idleTimeout {
+			// 正在录制的页面不是闲置页：录制可能长时间没有任何动作（录一段静态演示）
+			if recorders.active(e.ID) != nil {
+				continue
+			}
 			cands = append(cands, cand{e, closeReasonIdle})
 		}
 	}
@@ -825,6 +829,9 @@ func (pm *PageManager) cleanupEntry(e *PageEntry, reason closeReason) {
 		e.jitterCancel()
 	}
 
+	// 正在录制的页面：先收尾，已录素材照常产出，不能随页面一起丢掉
+	recorders.onPageClosed(e)
+
 	// 取消 page-level CDP context，释放 chromedp 资源
 	if e.Cancel != nil {
 		e.Cancel()
@@ -1017,7 +1024,9 @@ func (pm *PageManager) Shutdown() {
 	}
 	pm.mu.Unlock()
 
-	// 3. 取消所有 page-level ctx（触发 detach）。
+	// 3. 取消所有 page-level ctx（触发 detach）。先停录制，让已录素材有机会落盘。
+	recorders.stopAll(3 * time.Second)
+
 	for _, e := range snapshot {
 		if e.jitterCancel != nil {
 			e.jitterCancel()
@@ -1124,6 +1133,9 @@ func (pm *PageManager) attachListeners(e *PageEntry) {
 			e.mu.Unlock()
 		case *fetch.EventRequestPaused:
 			pm.handleRequestPaused(e, v)
+		case *page.EventScreencastFrame:
+			// 录屏帧：交给录制管理器（ack 在内部异步发出，绝不阻塞读循环）
+			recorders.handleFrame(e, v)
 		case *target.EventTargetCreated:
 			if pm.logger != nil {
 				pm.logger.Debugf("target.Created type=%s url=%s", v.TargetInfo.Type, v.TargetInfo.URL)

@@ -4,6 +4,7 @@
 // Agent 入口文档：./CLAUDE.md 与 ./AGENTS.md（内容一致）。
 
 importScripts("page_operation.js");
+importScripts("record_capture.js");
 
 const DEFAULT_BRIDGE = "http://127.0.0.1:29100";
 let socket = null;
@@ -718,12 +719,20 @@ async function handleCommand(command) {
       await sleep(waitMS);
       return { waited_ms: waitMS };
     }
+    case "start_recording":
+      return startRecording(id, params, command.id);
+    case "stop_recording":
+      return stopRecording(id, params);
+    case "recording_status":
+      return recordingStatus(id);
     case "look":
       return lookPage(id, params);
     case "eval_js":
       return evaluate(id, params);
     case "click":
+      return recordingPacedClick(id, params);
     case "input_text":
+      return recordingPacedInput(id, params);
     case "clear_input":
     case "select_option":
     case "key_press":
@@ -859,6 +868,7 @@ chrome.tabs.onUpdated.addListener((id, changeInfo) => {
   });
 });
 chrome.tabs.onRemoved.addListener((id) => {
+  recordingTabRemoved(id);
   managedLoaded.then(() => {
     lastUsed.delete(id);
     if (managedTabs.delete(id)) return saveManagedTabs();
@@ -893,6 +903,45 @@ chrome.runtime.onStartup.addListener(() => {
   });
 });
 chrome.runtime.onInstalled.addListener(connect);
+
+// offscreen document / Worker 回传的帧与采集状态
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!message || !message.type) return false;
+  if (message.type === "rec_frame") {
+    for (const rec of recordings.values()) {
+      if (rec.id === message.recordingId) {
+        sendRecordingFrame(rec, message.data, message.width, message.height);
+        break;
+      }
+    }
+    return false;
+  }
+  if (message.type === "rec_track_ended" || message.type === "rec_error") {
+    for (const rec of recordings.values()) {
+      if (rec.id === message.recordingId) {
+        endRecording(rec, message.type === "rec_error" ? `capture_error: ${message.error}` : "capture_ended");
+        recordings.delete(rec.tabID);
+        break;
+      }
+    }
+    return false;
+  }
+  return false;
+});
+
+// 人工授权入口：点击扩展图标，或按快捷键（manifest.commands.arm_record，默认 Alt+Shift+R）。
+// activeTab 手势是 chrome.tabCapture 的硬性前置条件；授权只对当前受管 Tab 生效。
+if (chrome.action && chrome.action.onClicked) {
+  chrome.action.onClicked.addListener((tab) => { armRecordingForTab(tab); });
+}
+if (chrome.commands && chrome.commands.onCommand) {
+  chrome.commands.onCommand.addListener((command) => {
+    if (command !== "arm_record") return;
+    chrome.tabs.query({ active: true, currentWindow: true }).then((tabs) => {
+      if (tabs.length) armRecordingForTab(tabs[0]);
+    });
+  });
+}
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === "bridge_status") {
     chrome.storage.local.get(["bridge_url", "bridge_connected", "bridge_last_error"]).then((stored) => {

@@ -28,6 +28,9 @@
 - 内置 PID 文件 + 守护进程模式，支持热重启 (`-d`)、优雅停止 (`-u`)。
 - 自动追踪新开标签页 (`target.Created`)，把新页面的 `page_id` 通过 `spawned_page_id` 字段回传。
 - Console / Network 环形缓冲 (各 500 条)，供 Agent 按需拉取。
+- **网页操作录制**：`/ControlChromePage` 的 `record` 按步骤驱动页面并产出 H.264 MP4；也可用
+  `start_recording` / `stop_recording` / `recording_status` 手动控制。编码参数与 `html-video` 对齐，
+  光标/点击涟漪只画在视频帧上；详见 [`docs/RECORDING.md`](./docs/RECORDING.md)。
 
 ### 1.1 非 CDP 插件模式
 
@@ -152,6 +155,7 @@ cd /path/to/project-b/go-web-debug-tool
 | 2000 | page_id not found | 先调用 `/ListChromePages` 恢复页面索引 |
 | 2001 | CDP disconnected / browser unreachable（**仅**在 websocket 真的断开 / 连接被拒 / 进程消失时返回）；或导航超时且**文档未提交**（地址仍是 `about:blank` / 根节点缺失） | 等待重连或重新调用 `/NewChromePage` |
 | 2003 | Page crashed | 关闭该 page，重新打开 |
+| 2104 | Recording failed（会话不存在/冲突、采集或合成失败、输出目录不可写） | 看 `message` 与 `reason`；参数问题不要原样重试 |
 | 2002 | Action execution failed（含 **per-action 超时** `context.DeadlineExceeded` —— 即 chromedp.SendKeys / Click 在 React 受控组件上的 stable-wait 死循环直到 `page_timeout_seconds` 到期；**页面状态保持 active**，可直接重试或切到 `input_text use_js=true` 绕过） | 检查 selector / 参数，可有限重试 |
 | 3000 | Internal server error | 查看服务日志，必要时上报 |
 
@@ -296,6 +300,7 @@ JS 调用 `window.close()`、标签页崩溃等情况），关闭时自动清理
 | `chrome_max_lifetime_seconds` | int | `14400` | 单 Chrome 进程最长存活秒数（自 allocator 创建起计）；`<= 0` 禁用。默认 4h 对齐超长会话端到端回归需求（旧 3600s 默认在跨 cron 长测试 1h 处会强制中断）|
 | `chrome_zombie_scan_interval_seconds` | int | `30` | 后台 janitor 扫描周期（同时驱动闲置 / 寿命 / 僵尸三类回收）；`<= 0` 禁用 janitor |
 | `kill_stale_chrome_on_startup` | bool | `true` | 启动时主动扫描并清理祖先链能追溯到本服务的残留 Chrome 子进程；防止 SIGKILL 后 Chrome 孤儿 |
+| `recording_dir` | string | `"./recordings"` | 网页录制默认输出目录；可用 `output_path` 逐次覆盖（绝对路径） |
 
 ### 10.1 Chrome 进程生命周期兜底清理
 

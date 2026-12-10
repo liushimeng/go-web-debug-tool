@@ -1,6 +1,6 @@
 package bridge
 
-const ExtensionVersion = "0.6.0"
+const ExtensionVersion = "0.7.0"
 
 const (
 	CodeOK                    = 0
@@ -22,6 +22,9 @@ const (
 	// page never finishes loading and no script can run on it.
 	CodeNavigationFailed = 2004
 	CodeInternal         = 3000
+	// CodeRecordingFailed 录制专用失败：会话不存在/冲突、采集失败、合成失败、输出目录不可写。
+	// 与根工程 CDP 模式同号，客户端可以共用一套错误处理。
+	CodeRecordingFailed = 2104
 )
 
 // Envelope is shared by the REST API and the MCP HTTP client.
@@ -85,4 +88,36 @@ type waitHumanRequest struct {
 	TimeoutMS int            `json:"timeout_ms,omitempty"`
 	Message   string         `json:"message,omitempty"`
 	Ready     map[string]any `json:"ready"`
+}
+
+// FrameMessage 是扩展 Worker 逐帧回传的 JPEG 画面（base64）。
+// t 为扩展侧录制起点以来的毫秒数；桥按到达时刻写入录制器时间轴。
+type FrameMessage struct {
+	Type        string `json:"type"`
+	RecordingID string `json:"recording_id"`
+	Seq         int    `json:"seq"`
+	T           int64  `json:"t"`
+	Width       int    `json:"width"`
+	Height      int    `json:"height"`
+	Data        string `json:"data"`
+}
+
+// CursorMessage 把动作的 CSS 坐标传给桥，供虚拟光标/点击涟漪叠层使用。
+type CursorMessage struct {
+	Type        string  `json:"type"`
+	RecordingID string  `json:"recording_id"`
+	Kind        string  `json:"kind"` // move | set | ripple
+	X           float64 `json:"x"`
+	Y           float64 `json:"y"`
+}
+
+// RecordingEndMessage 表示采集侧结束（正常停止、Tab 关闭、采集轨结束、错误）。
+type RecordingEndMessage struct {
+	Type          string `json:"type"`
+	RecordingID   string `json:"recording_id"`
+	Reason        string `json:"reason"`
+	Frames        int    `json:"frames"`
+	Dropped       int    `json:"dropped"`
+	Hidden        int    `json:"hidden"`
+	CaptureErrors int    `json:"capture_errors"`
 }

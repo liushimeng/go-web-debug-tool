@@ -22,6 +22,7 @@ OpenCode / pi / OpenClaw / MCP 等) 完成页面浏览、调试与自动化采�
 - **同源取数 / 下载（插件模式，≥ 0.5.1）**：`look info=fetch` 在隔离世界里用固定函数发同源请求、下载附件（base64 分片：`fetch_chunk` / `fetch_clear`），不依赖字符串求值；≥ 0.6.0 支持 `method` / `body` / `headers`（POST / PUT + JSON）、`response_headers`（`Link` 游标 / 限流头）与 800 万字符正文上限，受管页很重时改用同源轻量地址做受管页；页面 CSP 禁止 `unsafe-eval`（`eval_js` 报 `EvalError … Content Security Policy`）时改用它，那不是站点拦截。
 - **受管 Tab 资源回收**：超过 `managed_idle_close_ms`（默认 15 分钟）无命令触碰且无在途命令的受管 Tab 由扩展自动关闭；`POST /v1/pages/close-all`（MCP `plugin_close_all_pages`）一键清空，`POST /v1/config` 热更新阈值。管线 `finally` 里先关自己的 Tab、再 `close-all` 兜底。Service Worker 重启后空闲计时从重启时刻重新起算（≥ 0.6.0），不会把在用的受管 Tab 当成从未触碰而立刻回收。
 - **扩展自重载**：`POST /v1/extension/reload` 让扩展重新读取磁盘上的脚本后重连桥接，修改 Service Worker 后不必人工到 `chrome://extensions` 点「重新加载」（需当前运行的扩展 ≥ 0.5.0）。
+- **网页操作录制（双模式，0.7.0）**：两模式共用 `start_recording` / `stop_recording` / `recording_status` / `record` 与同一结果结构，产出 H.264 MP4（无 ffmpeg 时退 MJPEG AVI）。CDP 用 `Page.startScreencast`；插件 `tab_capture` 平滑录制需在受管 Tab 点扩展图标或按 `Alt+Shift+R` 完成一次 activeTab 授权，未授权时 `auto` 降级 `visible_tab`（Chrome 配额 ≤2 fps）。**只录受管 Tab**；光标/涟漪只画在帧上，不注入页面；登录/验证码仍只等人工。完整参数、错误码与排错见 [`docs/RECORDING.md`](./docs/RECORDING.md)。
 - 插件安装、构建与 API 唯一入口：[`chrome_plugin_none_cdp/README.md`](./chrome_plugin_none_cdp/README.md)；Agent Tools 自动加载入口：[`chrome_plugin_none_cdp/CLAUDE.md`](./chrome_plugin_none_cdp/CLAUDE.md) 与 [`chrome_plugin_none_cdp/AGENTS.md`](./chrome_plugin_none_cdp/AGENTS.md)（内容一致）。
 
 ### 技术栈
@@ -43,7 +44,8 @@ OpenCode / pi / OpenClaw / MCP 等) 完成页面浏览、调试与自动化采�
 | 运行 (前台) | `./GoWebDebugTool` |
 | 运行 (守护) | `./GoWebDebugTool -d` |
 | 停止 | `./GoWebDebugTool -u` |
-| 单元测试 | `go test ./...` (不依赖真实 Chrome) |
+| 单元测试 | `go test -race ./...` (不依赖真实 Chrome) |
+| 真实录制 E2E | `GWDT_RECORD_E2E=1 go test -run TestRecordingRealChrome -v .`（CDP；插件真实浏览器 E2E 在父仓库 `tests/test_plugin_recording_e2e.py`） |
 | 一键重建并重启 | `./rebuild_restart_app.sh` (脚本内：`go build` → `./GoWebDebugTool -u` → `./GoWebDebugTool -d`) |
 | 插件桥接编译 | `go build -o /tmp/gowebplugin ./chrome_plugin_none_cdp/cmd/gowebplugin` |
 | 插件桥接 / MCP | `/tmp/gowebplugin -c /tmp/plugin.conf` / `/tmp/gowebplugin -mcp -c /tmp/plugin.conf` |
@@ -83,6 +85,8 @@ OpenCode / pi / OpenClaw / MCP 等) 完成页面浏览、调试与自动化采�
 ├── handler_list_pages.go         POST /ListChromePages
 ├── handler_screenshot_web.go     GET /Screenshot 与 GET /Screenshots（浏览器直开截图 / 截图画廊）
 ├── chrome_actions.go             所有 action 的具体实现 (click/input/eval_js/...)
+├── chrome_recording.go           CDP 录制：screencast 帧、会话、脚本步骤与光标叠层
+├── recorder/                     双模式共享录制引擎（帧队列/时间轴/ffmpeg MP4/AVI 兜底）
 ├── chrome_inspect.go             所有 info 的具体实现 (console/network/dom/...)
 ├── chrome_inspect_screenshot.go  截图捕获实现（POST base64 与原始字节共用同一逻辑）
 ├── chrome_plugin_none_cdp/       非 CDP MV3 插件、独立桥接与 MCP（详见目录内 README）
@@ -150,6 +154,7 @@ CI 与 review 都会强制此规则。
 - **接口主文档**：[`MCP_Proc_Def.md`](./MCP_Proc_Def.md) — 概览、CLI、认证、错误码、典型流程。
 - **单接口文档**：`MCP_{New,Control,Look,Close,List}ChromePage_Def.md`。
 - **知识库**：[`docs/INDEX.md`](./docs/INDEX.md)，包含架构、生命周期、Action/Inspect 详解、反检测、重连策略。
+- **网页录制**：[`docs/RECORDING.md`](./docs/RECORDING.md)，双模式动作、参数、授权/配额、结果与排错。
 
 ---
 
@@ -304,6 +309,7 @@ CI 与 review 都会强制此规则。
 | `2001` | CDP 断开 | 等待 1-3 秒后重试一次；连续 3 次失败则向主 Agent 报「需要重建页面」。 |
 | `2002` | 动作执行失败 | 视具体 message 决定：selector 没找到 → 让 `/LookChromePageInfo info=elements` 重新定位再试；其他通常不重试。 |
 | `2003` | 页面崩溃 | 立刻调用 `/CloseChromePage` 清理；本任务失败，由主 Agent 决定是否重开页面重做。 |
+| `2104` | 录制会话不存在/冲突、采集或合成失败 | 校对 `message/reason`；输出目录或参数问题不要原样重试，详见 `docs/RECORDING.md` |
 
 主 Agent 的重试预算应是 **有限的**：建议同一原子任务最多 3 次重连，超出后把错误上抛给用户，而不是无限循环。
 
