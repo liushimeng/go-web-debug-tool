@@ -85,6 +85,8 @@ curl -X POST http://127.0.0.1:29100/v1/status \
 }
 ```
 
+**桥接重启后 `extension_connected:false` 的常见原因**：MV3 Service Worker 已休眠，旧的重连退避早就走完，没有新事件再唤醒它。此时**不需要重装扩展、也不需要重启 Chrome**，在 Chrome 里打开一次扩展选项页 `chrome-extension://<extension_id>/options.html` 即可唤醒 Service Worker 并立即重连（选项页脚本会发 `bridge_status` 消息）。桥接换配置（新 Token）不会导致配对失败——扩展每次连接都先走 `/v1/extension/bootstrap` 取当前 Token。
+
 `bridge_version` 是桥接（磁盘上的源码）的版本。浏览器里加载的扩展落后于它时（改了源码没在 `chrome://extensions` 重新加载，Chrome 重启前一直是旧版）多出 `"extension_outdated": true`：旧扩展没有新版的 `info`（如 `fetch`）和错误码（如 `2004` / `2101`），先重载扩展，不要把它当成站点问题排查。
 
 配置文件在桥接运行期间被清理（如 `/tmp` 被清空）时，运行中的 Token 无法找回：重启桥接即可，新配置会生成新 Token，扩展自动重新配对并重连。
