@@ -193,7 +193,10 @@ func mcpInstructions(ctx context.Context, client *Client) string {
 		"Login, CAPTCHA and identity checks require manual completion; use plugin_wait_human. " +
 		"VERSION MATCHING: call plugin_check_version before a pipeline; code 2105 means the Chrome extension, " +
 		"bridge or MCP binary do not match - stop and follow data.hint verbatim (reload the extension at " +
-		"chrome://extensions or POST /v1/extension/reload; rebuild the bridge or restart the MCP client when they lag)."
+		"chrome://extensions or POST /v1/extension/reload; rebuild the bridge or restart the MCP client when they lag). " +
+		"MULTIPLE PROFILES: only one Chrome profile's extension instance is active at a time; plugin_status lists " +
+		"extension_instances (state active/waiting). Call plugin_prefer_extension with the instance_id of the profile " +
+		"whose logins you need before opening pages."
 	reportCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	report := client.VersionReport(reportCtx)
@@ -243,14 +246,15 @@ func writeMCP(writer *bufio.Writer, response mcpResponse) error {
 }
 
 var toolPaths = map[string]string{
-	"plugin_status":          "/v1/status",
-	"plugin_list_pages":      "/v1/pages/list",
-	"plugin_new_page":        "/v1/pages/new",
-	"plugin_control_page":    "/v1/pages/control",
-	"plugin_look_page":       "/v1/pages/look",
-	"plugin_close_page":      "/v1/pages/close",
-	"plugin_wait_human":      "/v1/pages/wait-human",
-	"plugin_close_all_pages": "/v1/pages/close-all",
+	"plugin_status":           "/v1/status",
+	"plugin_list_pages":       "/v1/pages/list",
+	"plugin_new_page":         "/v1/pages/new",
+	"plugin_control_page":     "/v1/pages/control",
+	"plugin_look_page":        "/v1/pages/look",
+	"plugin_close_page":       "/v1/pages/close",
+	"plugin_wait_human":       "/v1/pages/wait-human",
+	"plugin_close_all_pages":  "/v1/pages/close-all",
+	"plugin_prefer_extension": "/v1/extension/prefer",
 }
 
 func toolDefinitions() []map[string]any {
@@ -279,5 +283,8 @@ func toolDefinitions() []map[string]any {
 		{"name": "plugin_wait_human", "description": "Pause until page conditions become true after a person completes login, CAPTCHA, SMS or another manual step. Never bypasses the check.", "inputSchema": object(map[string]any{
 			"page_id": pageID, "timeout_ms": map[string]any{"type": "integer", "minimum": 1000, "maximum": 3600000}, "message": stringProp("Instruction shown to the agent/user"), "ready": map[string]any{"type": "object", "description": "Conditions: selector, text, url_contains, ready_state; all supplied conditions must match"},
 		}, "page_id", "ready")},
+		{"name": "plugin_prefer_extension", "description": "When the same unpacked extension is loaded in several Chrome profiles, make one instance the preferred one: it takes over at its next connection and the others wait. instance_id comes from plugin_status (extension_instances); an empty string clears the preference. Managed tabs open in the profile of the active instance.", "inputSchema": object(map[string]any{
+			"instance_id": stringProp("Instance ID from plugin_status, or an empty string to clear the preference"),
+		}, "instance_id")},
 	}
 }

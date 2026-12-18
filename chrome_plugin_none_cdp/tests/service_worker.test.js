@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import path from "node:path";
+import { webcrypto } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -19,6 +20,7 @@ const read = (name) => readFileSync(path.join(HERE, "..", name), "utf8");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const UNREACHABLE = "https://unreachable.invalid/path?q=1";
 const HEALTHY = "https://healthy.example.org/article?id=7";
+const EXTENSION_VERSION = JSON.parse(read("manifest.json")).version;
 // Chrome 在错误页上拒绝脚本注入时的报错文案
 const errorPageMessage = (url) => `Frame with ID 0 is showing error page in: ${new URL(url).hostname}. Extensions cannot access it.`;
 const errorPage = (url, after = 120) => ({
@@ -68,6 +70,7 @@ function createHarness(shared = {}) {
   const store = shared.store || {};
   const sockets = [];
   const timers = new Set();
+  const scheduled = [];
   const removed = [];
   const reloads = { count: 0 };
   let nextTabID = 11;
@@ -307,6 +310,8 @@ function createHarness(shared = {}) {
   };
 
   const later = (fn, ms) => {
+    // 记录每次排定的延时：断言退避节奏（1 秒断线重连 / 15 秒多实例等待）时不必真的等
+    scheduled.push(ms);
     const timer = setTimeout(() => {
       timers.delete(timer);
       fn();
@@ -325,7 +330,7 @@ function createHarness(shared = {}) {
   };
   harnessDefaults();
   const harness = {
-    tabs, store, sockets, plans, removed, reloads, command: null, context: null,
+    tabs, store, sockets, plans, removed, reloads, command: null, context: null, scheduled,
     captures: 0, captureData: Buffer.from([1, 2, 3, 4]).toString("base64"), captureError: "",
     offscreenDoc: null, offscreenClosed: 0, offscreenMessages: [], streamRequests: [],
     runtimeMessageListeners, actionCalls, createdURLs: [],
@@ -359,6 +364,7 @@ function createHarness(shared = {}) {
     AbortController,
     URL,
     btoa,
+    crypto: webcrypto,
     // Service Worker 自带的 location；fetch 系列用例把它当作受管页面的地址
     location: { href: HEALTHY, origin: new URL(HEALTHY).origin },
   });
@@ -1038,13 +1044,13 @@ test("version: an outdated extension is flagged on the toolbar, in storage and o
   const tab = harness.tabs.get(tabNumberOf(pageID));
   assert.equal(tab.badgeRequests.at(-1).params.notice, "", "a matching bridge leaves the title prefix unchanged");
   socket.onmessage({ data: matchingHelloOK({
-    bridge_version: "0.9.0", version_match: "extension_outdated", compatible: true, reload_advised: true,
-    hint: "Chrome 插件版本过旧：扩展 0.8.0 低于桥接 0.9.0。",
+    bridge_version: "9.0.0", version_match: "extension_outdated", compatible: true, reload_advised: true,
+    hint: `Chrome 插件版本过旧：扩展 ${EXTENSION_VERSION} 低于桥接 9.0.0。`,
   }) });
   for (let round = 0; round < 100 && tab.badgeRequests.at(-1).params.notice !== "插件过旧"; round += 1) await sleep(10);
   assert.equal(harness.store.bridge_version_status.match, "extension_outdated");
-  assert.equal(harness.store.bridge_version_status.bridge_version, "0.9.0");
-  assert.equal(harness.store.bridge_version_status.extension_version, "0.8.0");
+  assert.equal(harness.store.bridge_version_status.bridge_version, "9.0.0");
+  assert.equal(harness.store.bridge_version_status.extension_version, EXTENSION_VERSION);
   assert.equal(harness.store.bridge_version_status.reload_advised, true);
   // 受管 Tab 的标题前缀带上提示；之后每次重新打标（标题变化）都带着它
   assert.equal(tab.badgeRequests.at(-1).params.notice, "插件过旧");
@@ -1054,7 +1060,7 @@ test("version: an outdated extension is flagged on the toolbar, in storage and o
   // 工具栏红色「!」角标与说明
   assert.deepEqual(harness.actionCalls.filter((call) => call.api === "setBadgeText").at(-1), { api: "setBadgeText", text: "!" });
   const title = harness.actionCalls.filter((call) => call.api === "setTitle").at(-1).title;
-  assert.match(title, /插件过旧.*0\.8\.0.*0\.9\.0/);
+  assert.match(title, new RegExp(`插件过旧.*${EXTENSION_VERSION.replace(/\./g, "\\.")}.*9\\.0\\.0`));
   // 扩展自己不重载：重载由桥接发 extension_reload 命令（或选项页按钮）触发
   assert.equal(harness.reloads.count, 0);
   // 恢复匹配后提示清除
@@ -1099,4 +1105,82 @@ test("version: options page messages reload the extension, open chrome://extensi
   const opened = await send({ type: "open_extensions_page" });
   assert.equal(opened.opened, true);
   assert.deepEqual(harness.createdURLs, ["chrome://extensions/"]);
+});
+
+// ---- 多实例：同一份扩展加载在多个 Chrome 配置文件里时，hello 上报 instance_id；被 hello_busy 劝退后退避等待；
+// 选项页「设为首选」让本配置文件接管桥接 ----
+
+test("instances: hello reports a stable instance_id that survives a service worker restart", async () => {
+  const shared = {};
+  const harness = createHarness(shared);
+  const socket = await bridgeReady(harness);
+  const hello = socket.sent.find((message) => message.type === "hello");
+  assert.match(hello.instance_id, /^[0-9a-f]{16}$/);
+  assert.equal(hello.prefer, false);
+  assert.equal(harness.store.bridge_instance_id, hello.instance_id);
+  assert.equal(harness.store.bridge_waiting_for, "");
+  harness.dispose();
+  // 重启后的新上下文沿用 chrome.storage.local 里的实例 ID
+  const restarted = createHarness(shared);
+  const again = await bridgeReady(restarted);
+  const next = again.sent.find((message) => message.type === "hello");
+  assert.equal(next.instance_id, hello.instance_id);
+});
+
+test("instances: hello_busy makes the instance back off instead of fighting the active one", async () => {
+  const harness = createHarness();
+  const socket = await bridgeReady(harness);
+  assert.equal(harness.store.bridge_connected, true);
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "hello_busy", reason: "another_instance_active", retry_after_ms: 15000, active_instance_id: "aaaabbbbccccdddd",
+    }),
+  });
+  assert.equal(harness.store.bridge_connected, false);
+  assert.equal(harness.store.bridge_waiting_for, "aaaabbbbccccdddd");
+  assert.equal(socket.readyState, MockWebSocket.CLOSED, "the rejected socket must be closed");
+  const [delay] = harness.scheduled.slice(-1);
+  assert.ok(delay >= 15000 && delay < 16000, `the retry must follow the bridge's retry_after_ms, got ${delay} ms`);
+  // close 事件稍后才到：不能再按断线的 1 秒节奏排一次重连
+  const scheduled = harness.scheduled.length;
+  socket.onclose();
+  assert.equal(harness.scheduled.length, scheduled, "a rejected socket must not schedule a second reconnect");
+  // 桥接没带 retry_after_ms 时用默认的 15 秒
+  const legacy = createHarness();
+  const other = await bridgeReady(legacy);
+  other.onmessage({ data: JSON.stringify({ type: "hello_busy" }) });
+  const [fallback] = legacy.scheduled.slice(-1);
+  assert.ok(fallback >= 15000 && fallback < 16000, `the default wait must be 15 s, got ${fallback} ms`);
+});
+
+test("instances: an ordinary disconnect still reconnects after about a second", async () => {
+  const harness = createHarness();
+  const socket = await bridgeReady(harness);
+  const scheduled = harness.scheduled.length;
+  socket.onclose();
+  assert.equal(harness.scheduled.length, scheduled + 1);
+  const [delay] = harness.scheduled.slice(-1);
+  assert.ok(delay >= 1000 && delay < 1250, `an ordinary disconnect must reconnect in about a second, got ${delay} ms`);
+  assert.equal(harness.store.bridge_waiting_for, "");
+});
+
+test("instances: the options page can make this profile the preferred instance, once per request", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const send = (message) => new Promise((resolve) => {
+    for (const listener of harness.runtimeMessageListeners) listener(message, {}, resolve);
+  });
+  const status = await send({ type: "bridge_status" });
+  assert.equal(status.instance_id, harness.store.bridge_instance_id);
+  assert.equal(status.waiting_for, "");
+  assert.deepEqual(plain(await send({ type: "bridge_prefer" })), { ok: true, instance_id: status.instance_id });
+  for (let round = 0; round < 200 && harness.sockets.length < 2; round += 1) await sleep(10);
+  const hello = harness.sockets[1].sent.find((message) => message.type === "hello");
+  assert.equal(hello.prefer, true, "the next hello must ask the bridge to prefer this instance");
+  assert.equal(hello.instance_id, status.instance_id);
+  // prefer 只随这一次 hello 发出；之后的重连是普通连接
+  await send({ type: "bridge_reconnect", bridge_url: "http://127.0.0.1:29100" });
+  for (let round = 0; round < 200 && harness.sockets.length < 3; round += 1) await sleep(10);
+  const next = harness.sockets[2].sent.find((message) => message.type === "hello");
+  assert.equal(next.prefer, false);
 });

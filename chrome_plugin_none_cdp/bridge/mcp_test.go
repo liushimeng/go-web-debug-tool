@@ -57,8 +57,8 @@ func TestMCPInitializeListAndCall(t *testing.T) {
 	if initResult["serverInfo"].(map[string]any)["version"] != ExtensionVersion {
 		t.Fatalf("initialize serverInfo = %#v", initResult["serverInfo"])
 	}
-	// initialize 的指引带版本匹配的实时摘要：MCP / 桥接 / 扩展 / match
-	for _, required := range []string{"plugin_check_version", "2105", "mcp=" + ExtensionVersion, "bridge=" + ExtensionVersion, "match=ok"} {
+	// initialize 的指引带版本匹配的实时摘要：MCP / 桥接 / 扩展 / match，以及多配置文件时如何选实例
+	for _, required := range []string{"plugin_check_version", "2105", "mcp=" + ExtensionVersion, "bridge=" + ExtensionVersion, "match=ok", "plugin_prefer_extension"} {
 		if !strings.Contains(initResult["instructions"].(string), required) {
 			t.Fatalf("initialize instructions miss %q: %s", required, initResult["instructions"])
 		}
@@ -68,8 +68,16 @@ func TestMCPInitializeListAndCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := list.Result.(map[string]any)
-	if len(result["tools"].([]any)) != 8 {
-		t.Fatalf("tool count = %d", len(result["tools"].([]any)))
+	tools := result["tools"].([]any)
+	if len(tools) != 9 {
+		t.Fatalf("tool count = %d", len(tools))
+	}
+	names := make(map[string]bool, len(tools))
+	for _, tool := range tools {
+		names[tool.(map[string]any)["name"].(string)] = true
+	}
+	if !names["plugin_prefer_extension"] || !names["plugin_status"] {
+		t.Fatalf("tools/list misses the instance tools: %#v", names)
 	}
 	var call mcpResponse
 	if err := json.Unmarshal([]byte(lines[2]), &call); err != nil {

@@ -13,6 +13,13 @@ let socketAuthenticated = false;
 let reconnectTimer = null;
 let reconnectDelay = 1000;
 let bridgeURL = DEFAULT_BRIDGE;
+// 多实例：同一份解压扩展可以加载在多个 Chrome 配置文件里（扩展 ID 相同），每个配置文件的 Service Worker
+// 都会来连桥接。instance_id 是本配置文件的随机身份，桥接据此区分实例：同一时刻只让一个实例在线，
+// 其余实例收到 hello_busy 后按 retry_after_ms 退避等待，不再互相顶替（否则每秒互换一次，在途命令全部 2100）。
+let instanceID = "";
+// 选项页「设为首选」：下一次 hello 带 prefer=true，桥接把本实例设为首选并让它顶替当前在线的实例。
+let preferRequested = false;
+const DEFAULT_BUSY_RETRY_MS = 15000;
 const cancelledCommands = new Set();
 const activeCommands = new Set();
 const pageQueues = new Map();
@@ -837,6 +844,25 @@ async function bridgeSettings() {
   return bridgeURL.replace(/\/$/, "");
 }
 
+// 每个浏览器配置文件生成一次并存在 chrome.storage.local 里；Service Worker 重启、扩展重载后保持不变。
+async function loadInstanceID() {
+  if (instanceID) return instanceID;
+  const stored = await chrome.storage.local.get("bridge_instance_id");
+  if (stored.bridge_instance_id) {
+    instanceID = stored.bridge_instance_id;
+    return instanceID;
+  }
+  const bytes = new Uint8Array(8);
+  if (globalThis.crypto && globalThis.crypto.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  instanceID = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  await chrome.storage.local.set({ bridge_instance_id: instanceID });
+  return instanceID;
+}
+
 async function connect() {
   if (socket && [WebSocket.CONNECTING, WebSocket.OPEN].includes(socket.readyState)) return;
   clearTimeout(reconnectTimer);
@@ -860,8 +886,11 @@ async function connect() {
     }
     const envelope = await response.json();
     if (!response.ok || envelope.code !== 0) throw new Error(envelope.message || `bootstrap HTTP ${response.status}`);
+    const instance = await loadInstanceID();
     const ws = new WebSocket(envelope.data.ws_url);
     socket = ws;
+    // 这条连接被桥接以 hello_busy 劝退时要等多久再试；0 表示没有被劝退
+    let busyRetryMS = 0;
     ws.onopen = () => {
       // 版本匹配：hello 上报扩展版本、协议版本与能力清单，桥接据此判定并做命令门禁（不匹配 → 2105）
       ws.send(JSON.stringify({
@@ -869,15 +898,30 @@ async function connect() {
         extension_version: chrome.runtime.getManifest().version,
         protocol_version: EXTENSION_PROTOCOL_VERSION,
         capabilities: extensionCapabilities(),
+        instance_id: instance, prefer: preferRequested,
       }));
+      preferRequested = false;
     };
     ws.onmessage = (event) => {
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
+      if (message.type === "hello_busy") {
+        // 另一个配置文件里的扩展实例在线：本实例退避等待，不去顶替它（在线实例消失后桥接自然放行）
+        busyRetryMS = Number.isFinite(message.retry_after_ms) && message.retry_after_ms > 0
+          ? message.retry_after_ms : DEFAULT_BUSY_RETRY_MS;
+        if (socket === ws) socket = null;
+        socketAuthenticated = false;
+        chrome.storage.local.set({
+          bridge_connected: false, bridge_waiting_for: String(message.active_instance_id || ""),
+        });
+        scheduleReconnect(busyRetryMS);
+        try { ws.close(); } catch { /* 已经关闭 */ }
+        return;
+      }
       if (message.type === "hello_ok") {
         socketAuthenticated = true;
         reconnectDelay = 1000;
-        chrome.storage.local.set({ bridge_connected: true, bridge_last_error: "" });
+        chrome.storage.local.set({ bridge_connected: true, bridge_last_error: "", bridge_waiting_for: "" });
         // 桥接带回版本匹配结果：不匹配时提示到选项页、工具栏角标与每个受管 Tab 的标题
         applyVersionStatus(message).catch(() => {});
         return;
@@ -917,6 +961,8 @@ async function connect() {
       if (socket === ws) socket = null;
       socketAuthenticated = false;
       chrome.storage.local.set({ bridge_connected: false });
+      // 被 hello_busy 劝退的连接已经在处理里排好了下一次尝试，这里不再按断线重连
+      if (busyRetryMS > 0) return;
       scheduleReconnect();
     };
   } catch (error) {
@@ -931,8 +977,14 @@ function sendResult(result) {
   if (socket && socket.readyState === WebSocket.OPEN && socketAuthenticated) socket.send(JSON.stringify(result));
 }
 
-function scheduleReconnect() {
+// delayMS > 0：等待这么久再试（桥接以 hello_busy 给出的 retry_after_ms），不改断线重连的退避节奏；
+// 否则按断线退避（1 秒起、逐次加倍到 30 秒，连上后回到 1 秒）。
+function scheduleReconnect(delayMS = 0) {
   clearTimeout(reconnectTimer);
+  if (delayMS > 0) {
+    reconnectTimer = setTimeout(() => connect(), delayMS + Math.floor(Math.random() * 1000));
+    return;
+  }
   reconnectTimer = setTimeout(() => {
     reconnectDelay = Math.min(reconnectDelay * 2, 30000);
     connect();
@@ -1023,13 +1075,23 @@ if (chrome.commands && chrome.commands.onCommand) {
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || !message.type) return false;
   if (message.type === "bridge_status") {
-    chrome.storage.local.get(["bridge_url", "bridge_connected", "bridge_last_error", "bridge_version_status"]).then((stored) => {
+    chrome.storage.local.get(["bridge_url", "bridge_connected", "bridge_last_error", "bridge_version_status", "bridge_waiting_for"]).then((stored) => {
       sendResponse({
         ...stored, version_status: stored.bridge_version_status || null,
+        instance_id: instanceID, waiting_for: stored.bridge_waiting_for || "",
         socket_connected: !!(socket && socket.readyState === WebSocket.OPEN && socketAuthenticated),
       });
     });
     return true;
+  }
+  // 选项页「设为首选」：重新连接并在 hello 里带 prefer=true，桥接把本配置文件设为首选、顶替当前在线的实例
+  if (message.type === "bridge_prefer") {
+    preferRequested = true;
+    clearTimeout(reconnectTimer);
+    if (socket) socket.close();
+    connect();
+    sendResponse({ ok: true, instance_id: instanceID });
+    return false;
   }
   if (message.type === "bridge_reconnect") {
     if (socket) socket.close();

@@ -5,12 +5,14 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -65,6 +67,7 @@ func NewServer(cfg *Config, logger *log.Logger) *Server {
 	mux.Handle("POST /v1/pages/close-all", s.authorized(s.handleCloseAll))
 	mux.Handle("POST /v1/config", s.authorized(s.handleConfig))
 	mux.Handle("POST /v1/extension/reload", s.authorized(s.handleExtensionReload))
+	mux.Handle("POST /v1/extension/prefer", s.authorized(s.handleExtensionPrefer))
 	mux.HandleFunc("POST /v1/extension/bootstrap", s.handleBootstrap)
 	mux.HandleFunc("OPTIONS /v1/extension/bootstrap", s.handleBootstrapPreflight)
 	mux.HandleFunc("GET /v1/extension/ws", s.handleWebSocket)
@@ -206,6 +209,34 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 // chrome://extensions. In-flight commands fail with 2100 while it reconnects.
 func (s *Server) handleExtensionReload(w http.ResponseWriter, r *http.Request) {
 	s.call(w, r, "extension_reload", "", nil)
+}
+
+// instanceIDPattern 是 /v1/extension/prefer 接受的实例 ID：扩展生成的是 16 位十六进制，这里放宽到同类字符。
+var instanceIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// handleExtensionPrefer 指定首选扩展实例（同一份扩展加载在多个 Chrome 配置文件里时用）：
+// 它下次来连接时顶替当前在线的实例，其它实例一律等待；instance_id 为空串表示取消指定（先到先得）。
+func (s *Server) handleExtensionPrefer(w http.ResponseWriter, r *http.Request) {
+	var req preferRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.InstanceID == nil {
+		writeErr(w, CodeInvalidParam, "instance_id is required (an empty string clears the preference)")
+		return
+	}
+	if *req.InstanceID != "" && !instanceIDPattern.MatchString(*req.InstanceID) {
+		writeErr(w, CodeInvalidParam, "instance_id must match [A-Za-z0-9_-]{1,64}, or be empty to clear the preference")
+		return
+	}
+	s.hub.Prefer(*req.InstanceID)
+	status := s.hub.Status()
+	writeOK(w, map[string]any{
+		"preferred_instance_id": *req.InstanceID,
+		"active_instance_id":    status["extension_instance_id"],
+		"extension_connected":   status["extension_connected"],
+		"extension_instances":   status["extension_instances"],
+	})
 }
 
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
@@ -359,7 +390,8 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
-	if err := s.hub.Run(conn, s.cfg.AuthToken); err != nil {
+	// 被劝退的实例（另一实例在线）是正常等待，不算连接异常：hub 已按「实例组合」记过日志，这里不再逐次记录
+	if err := s.hub.Run(conn, s.cfg.AuthToken); err != nil && !errors.Is(err, errExtensionBusy) {
 		s.logger.Printf("extension websocket closed: %v", err)
 	}
 }

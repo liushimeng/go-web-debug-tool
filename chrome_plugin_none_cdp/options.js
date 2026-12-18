@@ -81,6 +81,8 @@ async function refresh() {
       bridge_url: state?.bridge_url || input.value,
       version_match: state?.version_status?.match || "",
       last_error: state?.bridge_last_error || "",
+      instance_id: state?.instance_id || "",
+      waiting_for: state?.waiting_for ? `等待中：另一配置文件的实例 ${state.waiting_for} 正在使用桥接` : "",
     }, null, 2);
     renderVersion(state?.version_status || (state && state.bridge_version_status) || null);
   });
@@ -103,6 +105,10 @@ document.querySelector("#save").addEventListener("click", async () => {
 });
 
 document.querySelector("#refresh").addEventListener("click", refresh);
+// 多实例：让本配置文件成为桥接的首选实例，顶替当前在线的其它配置文件
+document.querySelector("#prefer").addEventListener("click", () => {
+  chrome.runtime.sendMessage({ type: "bridge_prefer" }, refresh);
+});
 document.querySelector("#reload-extension").addEventListener("click", () => {
   if (!confirm("重新加载扩展会中断在途命令（2100），受管标签页保留。继续？")) return;
   chrome.runtime.sendMessage({ type: "extension_reload" }, (reply) => {
@@ -120,7 +126,10 @@ document.querySelector("#open-extensions").addEventListener("click", () => {
 // Service Worker 在每次连上桥接后写入 bridge_version_status；监听变化让横幅实时更新
 if (chrome.storage.onChanged) {
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === "local" && changes.bridge_version_status) renderVersion(changes.bridge_version_status.newValue);
+    if (area !== "local") return;
+    if (changes.bridge_version_status) renderVersion(changes.bridge_version_status.newValue);
+    // 上线或被劝退等待：连接状态随之刷新
+    if (changes.bridge_connected || changes.bridge_waiting_for) refresh();
   });
 }
 refresh();

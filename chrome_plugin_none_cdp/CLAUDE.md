@@ -37,7 +37,7 @@ MCP Client ──stdio JSON-RPC┤
 
 | 文件 | 职责 |
 |------|------|
-| `manifest.json` | MV3 清单（0.8.0）。权限 `tabs/scripting/storage/tabGroups/activeTab/offscreen/tabCapture`；**无 `debugger`、无常驻 content scripts、无 web_accessible_resources** |
+| `manifest.json` | MV3 清单（0.8.1，带固定 `key`，扩展 ID 与加载路径无关）。权限 `tabs/scripting/storage/tabGroups/activeTab/offscreen/tabCapture`；**无 `debugger`、无常驻 content scripts、无 web_accessible_resources** |
 | `service_worker.js` | WebSocket、受管标签集合、红色标签组、按需注入、导航与取消（含错误页失败信号 `2004`）、全页截图的滚动分段采集；命令分派表 `pageCommands` 派生 hello 的能力清单；`hello_ok` 的版本匹配结果驱动工具栏角标与受管 Tab 标题提示 |
 | `version.js` | 扩展 ↔ 桥接协议常量 `EXTENSION_PROTOCOL_VERSION`，与 `bridge/compat.go` 一致（`bridge/manifest_test.go` 断言） |
 | `record_capture.js` | 录制会话：`tab_capture` / `visible_tab` / `synthetic`、activeTab 授权、隐私检查与帧回传 |
@@ -85,7 +85,9 @@ node --test chrome_plugin_none_cdp/tests/service_worker.test.js   # Service Work
 
 ## 6. REST 与 MCP
 
-REST：`GET /`（诊断页，无 Token）、`/v1/status`、`/v1/pages/list`、`/v1/pages/new`、`/v1/pages/control`、`/v1/pages/look`、`/v1/pages/close`、`/v1/pages/close-all`、`/v1/pages/wait-human`、`/v1/config`、`/v1/extension/reload`。统一信封 `{code,message,data}`，Token 见配置。
+REST：`GET /`（诊断页，无 Token）、`/v1/status`、`/v1/pages/list`、`/v1/pages/new`、`/v1/pages/control`、`/v1/pages/look`、`/v1/pages/close`、`/v1/pages/close-all`、`/v1/pages/wait-human`、`/v1/config`、`/v1/extension/reload`、`/v1/extension/prefer`。统一信封 `{code,message,data}`，Token 见配置。
+
+**多实例（≥ 0.8.1，详见 [`README.md`](./README.md) §4.8）**：同一份解压扩展可以同时加载在多个 Chrome 配置文件里。桥接同一时刻只服务一个实例（hello 的 `instance_id` 区分）：在线实例还回应 ping 时，其它实例收到 `hello_busy` 后每 15 秒重试，不再互相顶替（≤ 0.8.0 两个配置文件同时开着时每秒互换一次，在途命令全部 `2100`）；在线实例没有回包、或来的是同一实例的重连 / 首选实例时才顶替。默认先到先得；**受管 Tab 开在在线实例所属配置文件的窗口里**，需要某个配置文件的登录态时先设首选：`POST /v1/extension/prefer {"instance_id": …}`、MCP `plugin_prefer_extension`，或在该配置文件的扩展选项页点「设为首选」。`/v1/status` 的 `extension_instances`（`active` / `waiting`）与 `extension_busy_rejects` 表明还有别的配置文件开着扩展——属正常等待，不是故障。
 
 **版本匹配（≥ 0.8.0，方案见 [`../docs/EXTENSION_VERSION_MATCH.md`](../docs/EXTENSION_VERSION_MATCH.md)）**：桥接是权威——hello 上报扩展版本 / 协议 / 能力清单，`/v1/status` 的 `version_match.match`（`ok` / `extension_outdated` / `extension_too_old` / `bridge_outdated` / `protocol_mismatch` / `unknown` / `disconnected`）与 `hint`（中文处理步骤）。不匹配时旧扩展不认识的命令不出桥接，直接 `2105`（`data.reason` / `data.hint` / `data.status_page`）；`list` / `close` / `close_tab` / `close_all` 永远放行。扩展 ≥ 0.5.0 但落后于桥接时桥接自动发一次 `extension_reload`（`auto_reload_outdated_extension`，默认开；在途命令 `2100`）。Chrome 侧提示（扩展 ≥ 0.8.0）：选项页横幅 + 处理步骤 + 一键重载、工具栏红色 `!` 角标、受管 Tab 标题 `GoWebDebugTool ⚠插件过旧 | …`（或 `⚠桥接过旧` / `⚠版本不匹配`）与橙色 `!` 图标；旧扩展没有这些界面，靠 `GET http://127.0.0.1:29100/` 诊断页与 Agent 转告。**Agent 处理**：`2105` 不重试——原文转告 `data.hint`、停下等用户；MCP 开工前先调 `plugin_check_version`，工具结果末尾出现 `⚠ 版本警告` 时同样停下。
 
@@ -97,7 +99,7 @@ REST：`GET /`（诊断页，无 Token）、`/v1/status`、`/v1/pages/list`、`/
 
 `look` 的 `info=screenshot` 默认只返回当前可见窗口 PNG；传 `params.full_page=true` 时走**滚动 + 分段拼接**的全页截图（可选 `max_height` 默认 20000 CSS px、`scroll_step` 默认视口高度），最终 `data` 是拼接后的整页 PNG base64，并附带 `page_height` / `segments` 等几何信息。详见 [`README.md`](./README.md) §4.4。
 
-MCP 工具：`plugin_status`、`plugin_check_version`（三方版本匹配报告）、`plugin_list_pages`、`plugin_new_page`、`plugin_control_page`、`plugin_look_page`、`plugin_close_page`、`plugin_close_all_pages`、`plugin_wait_human`。`initialize` 的 `instructions` 带版本摘要；已知不匹配时每次工具结果末尾追加一条 `⚠ 版本警告`（`content[0]` 仍是原信封）。
+MCP 工具：`plugin_status`、`plugin_check_version`（三方版本匹配报告）、`plugin_list_pages`、`plugin_new_page`、`plugin_control_page`、`plugin_look_page`、`plugin_close_page`、`plugin_close_all_pages`、`plugin_wait_human`、`plugin_prefer_extension`（多配置文件时指定首选实例）。`initialize` 的 `instructions` 带版本摘要；已知不匹配时每次工具结果末尾追加一条 `⚠ 版本警告`（`content[0]` 仍是原信封）。
 
 人工等待：`wait-human` 阻塞到条件成立或超时（上限 1 小时）；取消会通知扩展停止轮询。**不得自动绕过登录、短信、验证码或人工核验。**
 

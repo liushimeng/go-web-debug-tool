@@ -32,6 +32,8 @@ func testHTTPServer(t *testing.T) (*Server, *httptest.Server) {
 	cfg := testConfig()
 	cfg.ListenPort = listener.Addr().(*net.TCPAddr).Port
 	s := NewServer(cfg, nil)
+	// 新连接到来时桥接会探测在线连接是否还活着；测试里的连接不回应 JSON ping，缩短探测时限让用例不必等 2 秒
+	s.hub.probeTimeout = 100 * time.Millisecond
 	ts := httptest.NewUnstartedServer(s.http.Handler)
 	ts.Listener = listener
 	ts.Start()

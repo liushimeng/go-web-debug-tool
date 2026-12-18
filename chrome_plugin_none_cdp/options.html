@@ -47,6 +47,7 @@
   <input id="bridge-url" type="url" value="http://127.0.0.1:29100" required>
   <button id="save" type="button">保存并重连</button>
   <button id="refresh" type="button">刷新状态</button>
+  <button id="prefer" type="button">设为首选（接管桥接）</button>
   <div id="status" role="status">读取中…</div>
 
   <h2>版本匹配</h2>
@@ -60,6 +61,8 @@
   </table>
   <p class="note">扩展版本过旧：到 <code>chrome://extensions</code> 重新加载，或移除后重新「加载已解压的扩展程序」选择 <code>chrome_plugin_none_cdp</code> 目录；
     桥接版本过旧：重新编译并重启 <code>gowebplugin</code>。诊断页 <code>http://127.0.0.1:29100/</code> 在扩展没装 / 没连上时也能打开。</p>
+  <p class="note">多个 Chrome 配置文件都加载了本扩展时，桥接同一时刻只连其中一个（先到先得），其余配置文件里的扩展显示「等待中」并每 15 秒重试一次。
+    要让本配置文件接管：点「设为首选（接管桥接）」；Agent 也可以调用 <code>POST /v1/extension/prefer</code>，<code>instance_id</code> 取上方状态里的值。</p>
   <script src="version.js"></script>
   <script src="options.js"></script>
 </body>

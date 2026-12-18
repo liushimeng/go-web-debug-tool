@@ -48,6 +48,10 @@ const statusPageTemplate = `<!doctype html>
   <tr><th>扩展连接</th><td>{{if .Connected}}已连接（{{.ExtensionID}}）{{else}}未连接{{end}}</td></tr>
   {{if .Connected}}
   <tr><th>扩展版本</th><td><code>{{.ExtensionVersion}}</code>（协议 {{.ExtensionProtocol}}{{if .Capabilities}}，上报能力 {{.Capabilities}} 项{{end}}）</td></tr>
+  <tr><th>在线扩展实例</th><td>{{if .InstanceID}}<code>{{.InstanceID}}</code>{{else}}早期扩展，未上报实例 ID{{end}}{{if .PreferredInstance}}；首选 <code>{{.PreferredInstance}}</code>{{if .PreferredPending}}（尚未连上）{{end}}{{else}}；未指定首选，先到先得{{end}}</td></tr>
+  {{end}}
+  {{if .Waiting}}
+  <tr><th>等待中的扩展实例</th><td>{{range .Waiting}}<code>{{.ID}}</code>（扩展 {{.Version}}）{{end}}<br>它们在其它 Chrome 配置文件里，每 15 秒重试一次。需要某个实例时调用 <code>POST /v1/extension/prefer</code>，或在那个配置文件的扩展选项页点「设为首选」。</td></tr>
   {{end}}
 </table>
 <p class="note">Agent 请用 <code>POST /v1/status</code>（Bearer Token）读取 JSON 的 <code>version_match</code>；版本不匹配时命令返回
@@ -71,6 +75,10 @@ type statusPageView struct {
 	ExtensionVersion    string
 	ExtensionProtocol   int
 	Capabilities        int
+	InstanceID          string
+	PreferredInstance   string
+	PreferredPending    bool
+	Waiting             []extensionInstance
 }
 
 var statusPage = template.Must(template.New("status").Parse(statusPageTemplate))
@@ -109,6 +117,7 @@ func statusPageSteps(match string) []string {
 		return []string{
 			"确认已按 README 在 chrome://extensions 加载 chrome_plugin_none_cdp。",
 			"打开一次扩展选项页 chrome-extension://<扩展 ID>/options.html 唤醒 Service Worker，扩展会自动重连。",
+			"同一份扩展加载在多个 Chrome 配置文件里时，等待中的实例 15 秒左右会自动接上；要指定某个配置文件，调用 POST /v1/extension/prefer。",
 			"等 20~60 秒后刷新本页。",
 		}
 	}
@@ -158,6 +167,17 @@ func (s *Server) handleStatusPage(w http.ResponseWriter, _ *http.Request) {
 	}
 	if id, ok := status["extension_id"].(string); ok {
 		view.ExtensionID = id
+	}
+	// 多实例：在线实例、首选实例与等待中的其它配置文件里的实例
+	view.InstanceID, _ = status["extension_instance_id"].(string)
+	view.PreferredInstance, _ = status["preferred_instance_id"].(string)
+	view.PreferredPending = status["preferred_instance_pending"] == true
+	if instances, ok := status["extension_instances"].([]extensionInstance); ok {
+		for _, instance := range instances {
+			if instance.State != "active" {
+				view.Waiting = append(view.Waiting, instance)
+			}
+		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")

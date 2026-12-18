@@ -82,14 +82,19 @@ curl -X POST http://127.0.0.1:29100/v1/status \
   "data": {
     "extension_connected": true,
     "extension_id": "dmjbeokdnjmfaijgcalbplhceclaepgd",
-    "extension_version": "0.8.0",
-    "bridge_version": "0.8.0",
+    "extension_version": "0.8.1",
+    "bridge_version": "0.8.1",
     "status_page": "http://127.0.0.1:29100/",
     "auto_reload_outdated_extension": true,
+    "extension_instance_id": "ded19708a9de0d8f",
+    "extension_instances": [
+      {"instance_id": "ded19708a9de0d8f", "extension_version": "0.8.1", "state": "active", "last_seen": "2026-12-18T14:42:01Z"}
+    ],
+    "extension_busy_rejects": 0,
     "version_match": {
       "match": "ok", "compatible": true, "reload_advised": false,
-      "bridge_version": "0.8.0", "protocol_version": 1, "min_extension_version": "0.5.0",
-      "extension_version": "0.8.0", "extension_protocol_version": 1, "extension_capabilities": ["…"], "hint": ""
+      "bridge_version": "0.8.1", "protocol_version": 1, "min_extension_version": "0.5.0",
+      "extension_version": "0.8.1", "extension_protocol_version": 1, "extension_capabilities": ["…"], "hint": ""
     },
     "mode": "chrome_extension_none_cdp"
   }
@@ -123,7 +128,7 @@ curl -X POST http://127.0.0.1:29100/v1/status \
 | 路径 | 请求字段 | 用途 |
 | --- | --- | --- |
 | `GET /` | 无（无 Token） | **版本匹配诊断页**（给人看）：桥接 / 扩展版本、匹配结果与分场景处理步骤，每 5 秒自动刷新；不含 Token 与受管页地址 |
-| `/v1/status` | `{}` | 桥接与扩展连接状态、`version_match`（见 §4.7） |
+| `/v1/status` | `{}` | 桥接与扩展连接状态、`version_match`（见 §4.7）、扩展实例列表（见 §4.8） |
 | `/v1/pages/list` | `{}` | 仅列出受管 Tab |
 | `/v1/pages/new` | `url, active?, timeout_ms?, keep_failed?` | 新建受管 Tab（导航落在错误页时默认关闭该 Tab，`keep_failed=true` 保留） |
 | `/v1/pages/control` | `page_id, action, params?` | 页面操作 |
@@ -133,6 +138,7 @@ curl -X POST http://127.0.0.1:29100/v1/status \
 | `/v1/pages/wait-human` | `page_id, ready, timeout_ms?, message?` | 等待人工处理后的条件 |
 | `/v1/config` | `idle_close_ms` | 运行期设置「受管 Tab 空闲自动关闭」阈值并推送到扩展（毫秒，`0` 关闭） |
 | `/v1/extension/reload` | `{}` | 让扩展自行重载，磁盘上的新脚本生效后重连桥接（需当前运行的扩展 ≥ 0.5.0；在途命令会以 `2100` 失败） |
+| `/v1/extension/prefer` | `instance_id`（必填，空串取消） | 指定首选扩展实例（≥ 0.8.1，见 §4.8）：它下次来连接时顶替当前在线的实例，其余实例等待 |
 
 `page_id` 格式为 `ext_<tab_id>`，只在当前浏览器会话中有效。
 
@@ -142,6 +148,7 @@ curl -X POST http://127.0.0.1:29100/v1/status \
 先读完请求体后，连接在任何情况下关闭时都已读空，调用方无需为此改用长连接或合并发送。
 
 扩展重连（新连接顶替旧连接）时，旧连接上尚未返回的命令会立即以 `2100` 失败，而不是各自等到自己的超时。
+顶替只发生在同一实例重连、首选实例到来、或在线实例已经没有回包时（见 §4.8）；别的配置文件里的实例来连接不会顶替健康的在线连接。
 桥接在发出 `hello_ok` 之前就发布新连接，因此调用方看到 `hello_ok` 后立即发出的命令不会被误判为「扩展未连接」。
 
 ### 4.0 受管 Tab 的资源回收（防泄漏）
@@ -402,6 +409,19 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 | 扩展已重载、桥接二进制未重建 | `bridge_outdated`，受管 Tab 标题「⚠桥接过旧」 | `go build -o /tmp/gowebplugin ./chrome_plugin_none_cdp/cmd/gowebplugin` 后重启桥接 |
 | 桥接已重启、MCP 二进制未替换 | `plugin_check_version` 的 `mcp_matches_bridge=false`，工具结果带警告 | 替换 MCP 二进制并重启 Agent / MCP 客户端 |
 
+### 4.8 多个 Chrome 配置文件里的扩展实例（≥ 0.8.1）
+
+同一份解压扩展（manifest 带固定 `key`，扩展 ID 与加载路径无关）可以同时加载在多个 Chrome 配置文件里，每个配置文件的 Service Worker 都会来连桥接。桥接同一时刻只服务**一个实例**，其余实例等待。
+
+- **旧版问题（≤ 0.8.0）**：新连接一律顶替旧连接，被顶掉的实例 1 秒后重连再顶回来。两个配置文件同时开着时每秒互换一次，在途命令几乎必然 `2100`（`extension reconnected while the command was in flight`），桥接日志每秒一对 `extension connected` / `extension websocket closed`。
+- **实例身份**：扩展首次运行时生成随机 `instance_id`（16 位十六进制，存 `chrome.storage.local`，重载与 Service Worker 重启后不变），hello 里上报；选项页的状态里能看到。
+- **仲裁（桥接）**：没有实例在线、同一实例重连、或来的是首选实例 → 接管。否则向在线连接发一条 ping：2 秒内有回包 → 新连接被劝退（`hello_busy`，带 `retry_after_ms=15000`、`active_instance_id`、`reason`），在线连接与在途命令不受影响；没有回包（Service Worker 被冻结、连接半死）→ 当作失效，允许接管。不上报 `instance_id` 的早期扩展同样按「另一实例」劝退：它仍每秒重试一次，但不再互换。
+- **退避（扩展）**：收到 `hello_busy` 后关闭连接，按 `retry_after_ms`（加 1 秒内抖动）再试；在线实例消失后 15 秒左右自动接上。普通断线仍是 1 秒起、逐次加倍到 30 秒。
+- **被劝退的过旧实例**也各有一次自动重载（按扩展版本计一次，磁盘源码仍是旧版不会循环）：重建并重启桥接后，其它配置文件里的扩展会自动跟上，不必逐个手动重载。
+- **选实例**：默认先到先得。要指定某个配置文件，在那个配置文件的扩展选项页点「设为首选（接管桥接）」，或 `POST /v1/extension/prefer {"instance_id": "<实例 ID>"}`（实例 ID 取 `/v1/status` 的 `extension_instances`）；首选实例下次来连接时顶替当前实例，其余实例等待，`{"instance_id": ""}` 取消。**受管 Tab 开在在线实例所属配置文件的窗口里**——管线依赖某个配置文件的登录态时先设首选再开页。
+- **状态**：`/v1/status` 增加 `extension_instance_id`（在线实例，早期扩展为空串）、`preferred_instance_id`、`preferred_instance_pending`（已设首选但尚未连上）、`extension_instances`（本次运行见过的实例：`instance_id` / `extension_version` / `state` 为 `active` 或 `waiting` / `last_seen`）、`extension_busy_rejects`（被劝退的 hello 次数）；诊断页同样列出在线与等待中的实例。
+- **调用方处理**：`extension_instances` 里有 `waiting` 的实例、`extension_busy_rejects` 缓慢增长，说明还有别的配置文件开着扩展，属于正常等待，不是故障；`2100` 仍按「扩展瞬断」处理（等 `/v1/status` 恢复后按地址对账重发）。MCP 侧 `plugin_status` 原样带回以上字段，`plugin_prefer_extension` 对应 `/v1/extension/prefer`。
+
 ## 5. 人工等待
 
 ```json
@@ -438,7 +458,7 @@ MCP 客户端配置示例（路径按实际替换）：
 }
 ```
 
-工具：`plugin_status`、`plugin_check_version`、`plugin_list_pages`、`plugin_new_page`、`plugin_control_page`、`plugin_look_page`、`plugin_close_page`、`plugin_close_all_pages`、`plugin_wait_human`。
+工具：`plugin_status`、`plugin_check_version`、`plugin_list_pages`、`plugin_new_page`、`plugin_control_page`、`plugin_look_page`、`plugin_close_page`、`plugin_close_all_pages`、`plugin_wait_human`、`plugin_prefer_extension`（对应 `/v1/extension/prefer`，见 §4.8）。
 
 MCP 工具调用并发执行，长人工等待不阻塞 `ping` 或 `notifications/cancelled`。截图为 MCP `image` content，不会只作为大段 base64 文本返回。
 
@@ -459,7 +479,7 @@ MCP 工具调用并发执行，长人工等待不阻塞 `ping` 或 `notification
 ## 8. 测试
 
 ```bash
-go test -race ./chrome_plugin_none_cdp/...          # 含 bridge/compat_test.go：版本判定矩阵、命令门禁、自动重载只发一次、诊断页
+go test -race ./chrome_plugin_none_cdp/...          # 含 bridge/compat_test.go（版本判定矩阵、命令门禁、自动重载只发一次、诊断页）与 bridge/hub_instance_test.go（多实例仲裁：健康实例不被顶替、劝退与首选、过旧实例各重载一次、故障切换）
 node --check chrome_plugin_none_cdp/service_worker.js
 node --check chrome_plugin_none_cdp/version.js
 node --check chrome_plugin_none_cdp/page_operation.js
@@ -467,7 +487,7 @@ node --check chrome_plugin_none_cdp/options.js
 node --check chrome_plugin_none_cdp/record_capture.js
 node --check chrome_plugin_none_cdp/record_offscreen.js
 node --check chrome_plugin_none_cdp/record_worker.js
-node --test chrome_plugin_none_cdp/tests/service_worker.test.js   # Service Worker 行为测试（chrome.* 与 WebSocket 用桩替换，含录制 / 授权 / 不可达站点 / 空闲计时 / 版本匹配提示），需 Node ≥ 18
+node --test chrome_plugin_none_cdp/tests/service_worker.test.js   # Service Worker 行为测试（chrome.* 与 WebSocket 用桩替换，含录制 / 授权 / 不可达站点 / 空闲计时 / 版本匹配提示 / 多实例退避），需 Node ≥ 18
 ```
 
 真实网站用例、测试配置、Token、截图和采集结果必须放在子工程外。仓库测试不依赖真实 Chrome。
