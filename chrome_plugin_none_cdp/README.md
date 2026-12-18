@@ -45,6 +45,8 @@ go build -o /tmp/gowebplugin ./chrome_plugin_none_cdp/cmd/gowebplugin
 /tmp/gowebplugin -c /tmp/gowebplugin-bridge.conf
 ```
 
+**升级 / 重启共享桥接用脚本，不要手工 `go build -o /tmp/gowebplugin`**：本机 `go build -o` 是**原地覆盖**（inode 不变），在旧桥接运行时直接重建，macOS 会让运行中的旧进程因代码签名失效被 SIGKILL，等于把在途管线打断。`chrome_plugin_none_cdp/scripts/upgrade_bridge.sh`（默认 `-c /tmp/gowebplugin-bridge.conf -o /tmp/gowebplugin`）会：编译到 `<二进制>.new` → 查 `/v1/pages/list`，还有别人的受管页就拒绝（`-f` 强制）→ 停旧进程 → `mv` 换二进制 → 后台启动（日志 `/tmp/gowebplugin-bridge.log`）→ 等扩展重连并打印 `version_match`（扩展过旧时桥接已自动让它重载）。退出码：0 匹配；3 有受管页在用；5 桥接已起但扩展尚未连上 / 匹配。
+
 默认地址为 `127.0.0.1:29100`。首次启动生成 256 bit 随机 `auth_token`，配置文件权限为 `0600`。不要将 Token 写入网页、截图、日志或提交到仓库。
 
 可选配置项：`managed_idle_close_ms`（受管 Tab 空闲自动关闭阈值，默认 `900000` 即 15 分钟，`0` 关闭）、

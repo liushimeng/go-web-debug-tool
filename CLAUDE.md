@@ -48,7 +48,8 @@ OpenCode / pi / OpenClaw / MCP 等) 完成页面浏览、调试与自动化采�
 | 单元测试 | `go test -race ./...` (不依赖真实 Chrome) |
 | 真实录制 E2E | `GWDT_RECORD_E2E=1 go test -run TestRecordingRealChrome -v .`（CDP；插件真实浏览器 E2E 在父仓库 `tests/test_plugin_recording_e2e.py`） |
 | 一键重建并重启 | `./rebuild_restart_app.sh` (脚本内：`go build` → `./GoWebDebugTool -u` → `./GoWebDebugTool -d`) |
-| 插件桥接编译 | `go build -o /tmp/gowebplugin ./chrome_plugin_none_cdp/cmd/gowebplugin` |
+| 插件桥接编译 | `go build -o /tmp/gowebplugin ./chrome_plugin_none_cdp/cmd/gowebplugin`（桥接运行中时不要原地覆盖，用下一行的脚本） |
+| 插件桥接升级 / 重启 | `chrome_plugin_none_cdp/scripts/upgrade_bridge.sh`（编译到 `.new`、有别人的受管页就拒绝、停旧换新、后台启动、打印 `version_match`） |
 | 插件桥接 / MCP | `/tmp/gowebplugin -c /tmp/plugin.conf` / `/tmp/gowebplugin -mcp -c /tmp/plugin.conf` |
 
 > CI 与本地开发都禁止依赖真实 Chrome 跑测试；`page_manager` 测试通过 mock CDP context 完成。

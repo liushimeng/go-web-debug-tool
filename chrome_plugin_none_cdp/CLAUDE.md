@@ -68,7 +68,9 @@ go test -race ./chrome_plugin_none_cdp/...      # 单元测试，不依赖真实
 node --test chrome_plugin_none_cdp/tests/service_worker.test.js   # Service Worker 行为测试
 ```
 
-安装到**日常 Chrome**：打开 `chrome://extensions` → 开发者模式 → “加载已解压的扩展程序” → 选择本目录。修改源码后需点一次“重新加载”。品牌 Chrome 会忽略 `--load-extension`，不要用命令行加载代替人工安装。
+安装到**日常 Chrome**：打开 `chrome://extensions` → 开发者模式 → “加载已解压的扩展程序” → 选择本目录。修改源码后需点一次“重新加载”（运行中的扩展 ≥ 0.5.0 时，版本落后于桥接会被桥接自动重载）。品牌 Chrome 会忽略 `--load-extension`，不要用命令行加载代替人工安装。
+
+**升级 / 重启共享桥接**用 `scripts/upgrade_bridge.sh`（默认 `-c /tmp/gowebplugin-bridge.conf -o /tmp/gowebplugin`）：编译到 `.new`、有别人的受管页就拒绝（`-f` 强制）、停旧进程、`mv` 换二进制、后台启动、等扩展重连并打印 `version_match`。**不要**在旧桥接运行时手工 `go build -o /tmp/gowebplugin`——本机是原地覆盖，会让运行中的旧进程被 SIGKILL。
 
 ## 5. 受管标签页规则（重要）
 

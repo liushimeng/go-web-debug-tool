@@ -226,7 +226,9 @@
 | 桥接已重启、MCP 二进制未替换 | `plugin_check_version.mcp_matches_bridge=false`，每次工具结果带警告 | 替换 MCP 二进制并重启 Agent / MCP 客户端 |
 | 扩展完全没装 / 没连上 | `extension_connected=false`，`match=disconnected` | 打开诊断页；按 README 安装；打开一次扩展选项页唤醒 Service Worker |
 
-**本次 0.7.0 → 0.8.0 的实际步骤**：`git pull` → 重建并重启桥接（扩展 ≥ 0.5.0，自动重载）→ 几秒后 `POST /v1/status` 看 `version_match.match=ok` → 替换 MCP 二进制并重启 Agent。
+**本次 0.7.0 → 0.8.0 的实际步骤**：`git pull` → `chrome_plugin_none_cdp/scripts/upgrade_bridge.sh`（编译到新文件名、确认没有别人的受管页、停旧进程、换二进制、后台启动、等扩展重连并打印 `version_match`；扩展 ≥ 0.5.0 时自动重载）→ 看到 `版本匹配：扩展 0.8.0 = 桥接 0.8.0` → 替换 MCP 二进制并重启 Agent / MCP 客户端。
+
+> 不要在旧桥接运行时手工 `go build -o /tmp/gowebplugin`：本机 `go build -o` 是原地覆盖（inode 不变），macOS 会让运行中的旧进程因代码签名失效被 SIGKILL。总是先编译到新文件名，停旧进程后再 `mv`。
 
 ## 10. 测试与验收
 

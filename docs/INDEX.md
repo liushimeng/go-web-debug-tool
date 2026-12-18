@@ -205,6 +205,7 @@ main.go
 | `chrome_plugin_none_cdp/bridge/compat.go` | 版本匹配：`MatchVersion` 七种判定、`CheckCommand` 命令门禁（`2105`）、中文 `hint` |
 | `chrome_plugin_none_cdp/bridge/status_page.go` | `GET /` 版本匹配诊断页（无 Token、不依赖扩展） |
 | [`../20261130_144451_chrome_plugin_none_cdp_solution.md`](../20261130_144451_chrome_plugin_none_cdp_solution.md) | 双模式完整方案、能力边界与验收矩阵 |
+| [`../chrome_plugin_none_cdp/scripts/upgrade_bridge.sh`](../chrome_plugin_none_cdp/scripts/upgrade_bridge.sh) | 共享桥接升级脚本：编译到新文件名 → 有受管页就拒绝 → 停旧换新 → 后台启动 → 等扩展重连并核对 `version_match` |
 
 ---
 
