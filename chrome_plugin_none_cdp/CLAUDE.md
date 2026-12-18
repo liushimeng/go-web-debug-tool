@@ -37,20 +37,23 @@ MCP Client ──stdio JSON-RPC┤
 
 | 文件 | 职责 |
 |------|------|
-| `manifest.json` | MV3 清单（0.7.0）。权限 `tabs/scripting/storage/tabGroups/activeTab/offscreen/tabCapture`；**无 `debugger`、无常驻 content scripts、无 web_accessible_resources** |
-| `service_worker.js` | WebSocket、受管标签集合、红色标签组、按需注入、导航与取消（含错误页失败信号 `2004`）、全页截图的滚动分段采集 |
+| `manifest.json` | MV3 清单（0.8.0）。权限 `tabs/scripting/storage/tabGroups/activeTab/offscreen/tabCapture`；**无 `debugger`、无常驻 content scripts、无 web_accessible_resources** |
+| `service_worker.js` | WebSocket、受管标签集合、红色标签组、按需注入、导航与取消（含错误页失败信号 `2004`）、全页截图的滚动分段采集；命令分派表 `pageCommands` 派生 hello 的能力清单；`hello_ok` 的版本匹配结果驱动工具栏角标与受管 Tab 标题提示 |
+| `version.js` | 扩展 ↔ 桥接协议常量 `EXTENSION_PROTOCOL_VERSION`，与 `bridge/compat.go` 一致（`bridge/manifest_test.go` 断言） |
 | `record_capture.js` | 录制会话：`tab_capture` / `visible_tab` / `synthetic`、activeTab 授权、隐私检查与帧回传 |
 | `record_offscreen.html` / `record_offscreen.js` | 持有 tab capture 流并把 track 交给 Worker；Worker 不可用时本页回退 |
 | `record_worker.js` | `MediaStreamTrackProcessor` / 测试动画 → JPEG 帧，按视口比例裁剪 |
-| `page_operation.js` | 自包含 DOM 操作函数（`chrome.scripting.executeScript` 序列化注入）；全页截图用 `page_geometry` / `scroll_page` |
-| `options.html` / `options.js` | 桥接地址设置与连接状态 |
+| `page_operation.js` | 自包含 DOM 操作函数（`chrome.scripting.executeScript` 序列化注入）；全页截图用 `page_geometry` / `scroll_page`；`badge` 的 `notice` 参数把版本提示写进受管 Tab 标题 / 图标 |
+| `options.html` / `options.js` | 桥接地址、连接状态、版本匹配横幅（处理步骤 + 一键重载 / 打开 `chrome://extensions`） |
 | `bridge/config.go` | 配置、256 bit 随机 Token、loopback / Origin / Host 校验 |
-| `bridge/types.go` | 统一信封、错误码、扩展版本常量 |
-| `bridge/hub.go` | 单扩展连接、请求 ID 路由、超时、取消、心跳 |
+| `bridge/types.go` | 统一信封、错误码（含 `2105`）、扩展版本常量 |
+| `bridge/compat.go` | **版本匹配**：协议版本、最低扩展版本、`MatchVersion` 七种判定、按命令的最低版本表与 `CheckCommand` 门禁、中文 `hint` |
+| `bridge/hub.go` | 单扩展连接、请求 ID 路由、超时、取消、心跳；hello 计算 `VersionMatch`、`hello_ok` 带回、命令发出前门禁（`2105`）、对过旧扩展自动重载一次 |
 | `bridge/server.go` | REST 路由、POST 配对、WebSocket 升级；`look` 返回全页分段时调用 `StitchScreenshot` 合成 |
+| `bridge/status_page.go` | `GET /` 诊断页（无 Token、不依赖扩展）：版本匹配结果与分场景处理步骤 |
 | `bridge/screenshot.go` | 全页截图分段拼接（标准库 `image/png`，无新增依赖）与像素上限 |
-| `bridge/client.go` | MCP 到桥接的 HTTP 客户端 |
-| `bridge/mcp.go` | 并发 stdio MCP（initialize / tools / call / cancel） |
+| `bridge/client.go` | MCP 到桥接的 HTTP 客户端；`VersionReport` / `VersionWarning`（MCP 二进制 vs 桥接 vs 扩展） |
+| `bridge/mcp.go` | 并发 stdio MCP（initialize / tools / call / cancel）；`plugin_check_version` 工具与结果末尾的版本警告 |
 | `cmd/gowebplugin/main.go` | 默认桥接服务；`-mcp` 为独立 MCP 进程 |
 | `tests/service_worker.test.js` | Service Worker 行为测试（`node:test` + vm，`chrome.*` 与 WebSocket 用桩替换，不依赖真实 Chrome） |
 
@@ -73,14 +76,16 @@ node --test chrome_plugin_none_cdp/tests/service_worker.test.js   # Service Work
 - 非受管 Tab **不注入、不读取、不列出**，也没有任何插件标识。
 - 受管 Tab 的可见标识有三重：
   1. Chrome 原生**红色标签组**，标题 `GoWebDebugTool`；
-  2. 页面标题前缀 `GoWebDebugTool | `；
-  3. 页面 favicon 替换为红色 G 图标。
+  2. 页面标题前缀 `GoWebDebugTool | `（桥接 / 扩展版本不匹配时为 `GoWebDebugTool ⚠插件过旧 | ` / `⚠桥接过旧 | ` / `⚠版本不匹配 | `）；
+  3. 页面 favicon 替换为红色 G 图标（版本不匹配时换成橙色 `!`）。
 - 受管文档在扩展隔离世界内监听标题变化，防止 SPA 覆盖标题；`detach` 会断开监听、移除图标与标签组。
 - 受管集合存于 `chrome.storage.local`，浏览器启动事件清空，避免复用失效 Tab ID。
 
 ## 6. REST 与 MCP
 
-REST：`/v1/status`、`/v1/pages/list`、`/v1/pages/new`、`/v1/pages/control`、`/v1/pages/look`、`/v1/pages/close`、`/v1/pages/close-all`、`/v1/pages/wait-human`、`/v1/config`、`/v1/extension/reload`。统一信封 `{code,message,data}`，Token 见配置。
+REST：`GET /`（诊断页，无 Token）、`/v1/status`、`/v1/pages/list`、`/v1/pages/new`、`/v1/pages/control`、`/v1/pages/look`、`/v1/pages/close`、`/v1/pages/close-all`、`/v1/pages/wait-human`、`/v1/config`、`/v1/extension/reload`。统一信封 `{code,message,data}`，Token 见配置。
+
+**版本匹配（≥ 0.8.0，方案见 [`../docs/EXTENSION_VERSION_MATCH.md`](../docs/EXTENSION_VERSION_MATCH.md)）**：桥接是权威——hello 上报扩展版本 / 协议 / 能力清单，`/v1/status` 的 `version_match.match`（`ok` / `extension_outdated` / `extension_too_old` / `bridge_outdated` / `protocol_mismatch` / `unknown` / `disconnected`）与 `hint`（中文处理步骤）。不匹配时旧扩展不认识的命令不出桥接，直接 `2105`（`data.reason` / `data.hint` / `data.status_page`）；`list` / `close` / `close_tab` / `close_all` 永远放行。扩展 ≥ 0.5.0 但落后于桥接时桥接自动发一次 `extension_reload`（`auto_reload_outdated_extension`，默认开；在途命令 `2100`）。Chrome 侧提示（扩展 ≥ 0.8.0）：选项页横幅 + 处理步骤 + 一键重载、工具栏红色 `!` 角标、受管 Tab 标题 `GoWebDebugTool ⚠插件过旧 | …`（或 `⚠桥接过旧` / `⚠版本不匹配`）与橙色 `!` 图标；旧扩展没有这些界面，靠 `GET http://127.0.0.1:29100/` 诊断页与 Agent 转告。**Agent 处理**：`2105` 不重试——原文转告 `data.hint`、停下等用户；MCP 开工前先调 `plugin_check_version`，工具结果末尾出现 `⚠ 版本警告` 时同样停下。
 
 **同源取数 / 下载（≥ 0.5.1；≥ 0.6.0 支持带请求体）**：`look info=fetch` 在隔离世界里用固定函数发同源请求（默认 GET；`method` / `body` / `content_type` / `headers` 可发 POST / PUT / PATCH / DELETE + JSON，`response_headers` 带回分页游标与限流头；文本或 base64 分片的二进制，`fetch_chunk` 取片、`fetch_clear` 清除），不依赖字符串求值，页面 CSP 禁止 `unsafe-eval` 时照常可用；只允许同源地址，正文上限 800 万字符。受管页很重（`load` 迟迟不触发）时同源请求会被页面自己的资源请求排队饿死，改用同源的轻量地址做受管页。
 
@@ -90,7 +95,7 @@ REST：`/v1/status`、`/v1/pages/list`、`/v1/pages/new`、`/v1/pages/control`�
 
 `look` 的 `info=screenshot` 默认只返回当前可见窗口 PNG；传 `params.full_page=true` 时走**滚动 + 分段拼接**的全页截图（可选 `max_height` 默认 20000 CSS px、`scroll_step` 默认视口高度），最终 `data` 是拼接后的整页 PNG base64，并附带 `page_height` / `segments` 等几何信息。详见 [`README.md`](./README.md) §4.4。
 
-MCP 工具：`plugin_status`、`plugin_list_pages`、`plugin_new_page`、`plugin_control_page`、`plugin_look_page`、`plugin_close_page`、`plugin_close_all_pages`、`plugin_wait_human`。
+MCP 工具：`plugin_status`、`plugin_check_version`（三方版本匹配报告）、`plugin_list_pages`、`plugin_new_page`、`plugin_control_page`、`plugin_look_page`、`plugin_close_page`、`plugin_close_all_pages`、`plugin_wait_human`。`initialize` 的 `instructions` 带版本摘要；已知不匹配时每次工具结果末尾追加一条 `⚠ 版本警告`（`content[0]` 仍是原信封）。
 
 人工等待：`wait-human` 阻塞到条件成立或超时（上限 1 小时）；取消会通知扩展停止轮询。**不得自动绕过登录、短信、验证码或人工核验。**
 
@@ -122,7 +127,7 @@ curl -X POST http://127.0.0.1:29100/v1/pages/new \
 
 ## 8. 约束
 
-- 扩展版本必须与 `bridge/types.go` 的 `ExtensionVersion` 一致（`bridge/manifest_test.go` 会断言）。
+- 扩展版本必须与 `bridge/types.go` 的 `ExtensionVersion` 一致，`version.js` 的协议常量必须与 `bridge/compat.go` 的 `ProtocolVersion` 一致（`bridge/manifest_test.go` 会断言）。新增命令时同步登记 `bridge/compat.go` 的 `commandMinVersion`（旧扩展不上报能力清单时靠它门禁）。
 - `eval_js` 仅支持 MAIN world 且受页面 CSP 限制；固定 DOM 操作默认隔离世界。`eval_js` 报 `EvalError: Evaluating a string as JavaScript violates the following Content Security Policy directive` 说明页面脚本策略禁止 `unsafe-eval`——这不是站点拦截，同源取数 / 下载改用 `look info=fetch`，DOM 读取照旧。
 - 全页截图靠滚动 + 分段拼接：`sticky` / `fixed` 页头页脚会在每段重复；拼接画布超过 `MaxStitchedPixels` 返回 `2103`，需调小 `max_height`。
 - 真实网站用例、测试配置、Token、截图和采集结果**不得**放进本目录，放子工程外；仓库内只保留不依赖真实 Chrome 的 mock 单元测试（`bridge/*_test.go`、`tests/`）。

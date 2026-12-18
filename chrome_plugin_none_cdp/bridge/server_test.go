@@ -118,19 +118,32 @@ func TestBootstrapIsExtensionOnly(t *testing.T) {
 
 func dialExtension(t *testing.T, s *Server, ts *httptest.Server, token string) *websocket.Conn {
 	t.Helper()
-	return dialExtensionVersion(t, s, ts, token, "")
+	return dialExtensionVersion(t, s, ts, token, ExtensionVersion)
 }
 
 // dialExtensionVersion 以指定的扩展版本配对；空串表示不上报版本（早期扩展）。
 func dialExtensionVersion(t *testing.T, s *Server, ts *httptest.Server, token, version string) *websocket.Conn {
 	t.Helper()
+	conn, _ := dialExtensionHello(t, s, ts, extensionHello{Type: "hello", Token: token, ExtensionVersion: version})
+	return conn
+}
+
+// dialExtensionHello 用完整的 hello 报文配对，并返回桥接的 hello_ok（含版本匹配结果）。
+func dialExtensionHello(t *testing.T, s *Server, ts *httptest.Server, hello extensionHello) (*websocket.Conn, map[string]any) {
+	t.Helper()
+	if hello.Type == "" {
+		hello.Type = "hello"
+	}
+	if hello.ExtensionID == "" {
+		hello.ExtensionID = strings.TrimPrefix(s.cfg.ExtensionOrigin, "chrome-extension://")
+	}
 	url := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/extension/ws"
 	header := http.Header{"Origin": []string{s.cfg.ExtensionOrigin}}
 	conn, _, err := websocket.DefaultDialer.Dial(url, header)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := conn.WriteJSON(extensionHello{Type: "hello", Token: token, ExtensionID: strings.TrimPrefix(s.cfg.ExtensionOrigin, "chrome-extension://"), ExtensionVersion: version}); err != nil {
+	if err := conn.WriteJSON(hello); err != nil {
 		t.Fatal(err)
 	}
 	var reply map[string]any
@@ -141,24 +154,36 @@ func dialExtensionVersion(t *testing.T, s *Server, ts *httptest.Server, token, v
 		t.Fatalf("hello reply = %#v", reply)
 	}
 	t.Cleanup(func() { conn.Close() })
-	return conn
+	return conn, reply
 }
 
 // readCommand skips non-command traffic (hello_ok, config push, ping) so
 // tests keep working as the bridge grows more notification messages.
 func readCommand(t *testing.T, conn *websocket.Conn) Command {
 	t.Helper()
+	command, ok := readCommandWithin(t, conn, 5*time.Second)
+	if !ok {
+		t.Fatal("no command message received")
+	}
+	return command
+}
+
+// readCommandWithin 在 timeout 内等一条命令；没等到返回 false（用于断言命令没有发给扩展）。
+func readCommandWithin(t *testing.T, conn *websocket.Conn, timeout time.Duration) (Command, bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
 	for i := 0; i < 10; i++ {
+		_ = conn.SetReadDeadline(deadline)
 		var command Command
 		if err := conn.ReadJSON(&command); err != nil {
-			t.Fatal(err)
+			return Command{}, false
 		}
 		if command.Type == "command" && command.ID != "" {
-			return command
+			_ = conn.SetReadDeadline(time.Time{})
+			return command, true
 		}
 	}
-	t.Fatal("no command message received")
-	return Command{}
+	return Command{}, false
 }
 
 func TestWebSocketCommandRoundTrip(t *testing.T) {
@@ -596,5 +621,226 @@ func TestCommandTimeoutFollowsFetchDeadline(t *testing.T) {
 	limit := time.Duration(s.cfg.MaxHumanWaitMS) * time.Millisecond
 	if got := s.commandTimeout("look", map[string]any{"info": "fetch", "timeout_ms": 999999999}); got != limit {
 		t.Fatalf("fetch timeout must stay clamped to max_human_wait_ms: got %s want %s", got, limit)
+	}
+}
+
+// readUntilConfig 消费 hello_ok 之后桥接推的 config（以及可能的 ping），让后续读取对准命令。
+func readUntilConfig(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+	for i := 0; i < 5; i++ {
+		var msg map[string]any
+		if err := conn.ReadJSON(&msg); err != nil {
+			t.Fatalf("read after hello_ok: %v", err)
+		}
+		if msg["type"] == "config" {
+			return
+		}
+	}
+	t.Fatal("no config push after hello_ok")
+}
+
+// tapCommands 在后台持续读取连接，把命令送进通道，非命令消息（config / ping）丢弃。
+// 读截止时间一旦到期会永久损坏 gorilla 连接，所以「断言没收到命令」必须走这条通道，不能靠 SetReadDeadline。
+func tapCommands(conn *websocket.Conn) <-chan Command {
+	commands := make(chan Command, 32)
+	go func() {
+		defer close(commands)
+		for {
+			var msg Command
+			if err := conn.ReadJSON(&msg); err != nil {
+				return
+			}
+			if msg.Type == "command" && msg.ID != "" {
+				commands <- msg
+			}
+		}
+	}()
+	return commands
+}
+
+func nextCommand(t *testing.T, commands <-chan Command) Command {
+	t.Helper()
+	select {
+	case command := <-commands:
+		return command
+	case <-time.After(5 * time.Second):
+		t.Fatal("no command message received")
+		return Command{}
+	}
+}
+
+func expectNoCommand(t *testing.T, commands <-chan Command, within time.Duration) {
+	t.Helper()
+	select {
+	case command := <-commands:
+		t.Fatalf("unexpected command reached the extension: %#v", command)
+	case <-time.After(within):
+	}
+}
+
+// 浏览器里的扩展落后于桥接：hello_ok 带回匹配结果，/v1/status 列出判定，旧扩展不认识的命令在桥接
+// 就被拒（2105，不会发给扩展），清理类命令照常透传。
+func TestOutdatedExtensionIsGatedBeforeReachingTheExtension(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	s.hub.SetAutoReload(false)
+	conn, helloOK := dialExtensionHello(t, s, ts, extensionHello{
+		Token: s.cfg.AuthToken, ExtensionVersion: "0.7.0", ProtocolVersion: ProtocolVersion,
+		Capabilities: []string{"list", "new", "click", "look:text"},
+	})
+	for key, want := range map[string]any{
+		"bridge_version": ExtensionVersion, "version_match": MatchExtensionOutdated,
+		"compatible": true, "reload_advised": false, "protocol_version": float64(ProtocolVersion),
+		"min_extension_version": MinExtensionVersion,
+	} {
+		if helloOK[key] != want {
+			t.Fatalf("hello_ok[%s] = %#v, want %#v (hello_ok=%#v)", key, helloOK[key], want, helloOK)
+		}
+	}
+	if hint, _ := helloOK["hint"].(string); !strings.Contains(hint, "chrome://extensions") {
+		t.Fatalf("hello_ok hint must tell the user how to reload: %q", hint)
+	}
+	readUntilConfig(t, conn)
+	commands := tapCommands(conn)
+
+	envelope := requestEnvelope(t, ts, "/v1/status", s.cfg.AuthToken, map[string]any{}, "")
+	data := envelope.Data.(map[string]any)
+	if data["extension_outdated"] != true || data["status_page"] != ts.URL+"/" || data["auto_reload_outdated_extension"] != false {
+		t.Fatalf("status = %#v", data)
+	}
+	match := data["version_match"].(map[string]any)
+	if match["match"] != MatchExtensionOutdated || match["compatible"] != true || match["extension_version"] != "0.7.0" {
+		t.Fatalf("version_match = %#v", match)
+	}
+	if caps := match["extension_capabilities"].([]any); len(caps) != 4 {
+		t.Fatalf("extension capabilities = %#v", match["extension_capabilities"])
+	}
+
+	// 旧扩展没有 start_recording：命令在桥接被拒，扩展侧什么都收不到
+	env := requestEnvelope(t, ts, "/v1/pages/control", s.cfg.AuthToken,
+		map[string]any{"page_id": "ext_1", "action": "start_recording"}, "")
+	if env.Code != CodeExtensionVersionMismatch || !strings.Contains(env.Message, "start_recording") {
+		t.Fatalf("gated command envelope = %#v", env)
+	}
+	gate := env.Data.(map[string]any)
+	if gate["reason"] != "not_in_capabilities" || gate["status_page"] != ts.URL+"/" || gate["hint"] == "" {
+		t.Fatalf("2105 data = %#v", gate)
+	}
+	expectNoCommand(t, commands, 300*time.Millisecond)
+
+	// 清理类命令照常透传
+	passed := make(chan Envelope, 1)
+	go func() {
+		passed <- requestEnvelope(t, ts, "/v1/pages/list", s.cfg.AuthToken, map[string]any{}, "")
+	}()
+	command := nextCommand(t, commands)
+	if command.Action != "list" {
+		t.Fatalf("list must still pass an outdated extension, got %#v", command)
+	}
+	_ = conn.WriteJSON(CommandResult{Type: "result", ID: command.ID, OK: true, Data: map[string]any{"pages": []any{}}})
+	if env := <-passed; env.Code != CodeOK {
+		t.Fatalf("list through an outdated extension = %#v", env)
+	}
+}
+
+// 低于最低版本的扩展无法协作：除清理类命令外全部 2105，且不会被告知自重载（它不认识该命令）。
+func TestTooOldExtensionOnlyCleanupCommandsPass(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	conn, helloOK := dialExtensionHello(t, s, ts, extensionHello{Token: s.cfg.AuthToken, ExtensionVersion: "0.4.1"})
+	if helloOK["version_match"] != MatchExtensionTooOld || helloOK["compatible"] != false || helloOK["reload_advised"] != false {
+		t.Fatalf("hello_ok for a too-old extension = %#v", helloOK)
+	}
+	readUntilConfig(t, conn)
+	commands := tapCommands(conn)
+	env := requestEnvelope(t, ts, "/v1/pages/new", s.cfg.AuthToken, map[string]any{"url": "https://example.org/"}, "")
+	gate, _ := env.Data.(map[string]any)
+	if env.Code != CodeExtensionVersionMismatch || gate["reason"] != MatchExtensionTooOld || gate["min_extension_version"] != MinExtensionVersion {
+		t.Fatalf("too-old envelope = %#v", env)
+	}
+	// 不发命令，也不自动重载
+	expectNoCommand(t, commands, 1500*time.Millisecond)
+}
+
+// 桥接对落后于自己的扩展自动发一次 extension_reload；同一扩展版本重连后不再重复（磁盘源码仍是旧版时不会循环）。
+func TestAutoReloadOfOutdatedExtensionHappensOncePerVersion(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	_, helloOK := dialExtensionHello(t, s, ts, extensionHello{Token: s.cfg.AuthToken, ExtensionVersion: "0.7.0"})
+	if helloOK["reload_advised"] != true {
+		t.Fatalf("an outdated extension >= %s must be auto-reloaded: %#v", MinExtensionVersion, helloOK)
+	}
+	conn, _ := dialExtensionHello(t, s, ts, extensionHello{Token: s.cfg.AuthToken, ExtensionVersion: "0.7.0"})
+	readUntilConfig(t, conn)
+	commands := tapCommands(conn)
+	command := nextCommand(t, commands)
+	if command.Action != "extension_reload" {
+		t.Fatalf("expected the auto reload command, got %#v", command)
+	}
+	_ = conn.WriteJSON(CommandResult{Type: "result", ID: command.ID, OK: true, Data: map[string]any{"reloading": true}})
+	// 重载后磁盘源码仍是 0.7.0：再次连上时不重复重载
+	again, helloAgain := dialExtensionHello(t, s, ts, extensionHello{Token: s.cfg.AuthToken, ExtensionVersion: "0.7.0"})
+	if helloAgain["version_match"] != MatchExtensionOutdated {
+		t.Fatalf("the extension is still outdated after the reload: %#v", helloAgain)
+	}
+	readUntilConfig(t, again)
+	expectNoCommand(t, tapCommands(again), 1500*time.Millisecond)
+	// 另一个过旧版本各有一次机会
+	other, _ := dialExtensionHello(t, s, ts, extensionHello{Token: s.cfg.AuthToken, ExtensionVersion: "0.6.0"})
+	readUntilConfig(t, other)
+	if command := nextCommand(t, tapCommands(other)); command.Action != "extension_reload" {
+		t.Fatalf("a different outdated version gets its own reload, got %#v", command)
+	}
+}
+func TestStatusPageShowsVersionMatchWithoutToken(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	get := func() string {
+		resp, err := http.Get(ts.URL + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
+			t.Fatalf("status page = %s %s", resp.Status, resp.Header.Get("Content-Type"))
+		}
+		for _, header := range []string{"X-Content-Type-Options", "X-Frame-Options", "Cache-Control"} {
+			if resp.Header.Get(header) == "" {
+				t.Fatalf("status page misses %s", header)
+			}
+		}
+		if cors := resp.Header.Get("Access-Control-Allow-Origin"); cors != "" {
+			t.Fatalf("status page must not be readable cross-origin, got ACAO %q", cors)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		return string(raw)
+	}
+	page := get()
+	if !strings.Contains(page, ExtensionVersion) || !strings.Contains(page, "扩展未连接") || !strings.Contains(page, "disconnected") {
+		t.Fatalf("status page without an extension = %s", page)
+	}
+	if strings.Contains(page, s.cfg.AuthToken) {
+		t.Fatal("status page leaked the token")
+	}
+	dialExtensionHello(t, s, ts, extensionHello{Token: s.cfg.AuthToken, ExtensionVersion: "0.4.1"})
+	page = get()
+	for _, required := range []string{"Chrome 插件版本过旧", "chrome://extensions", "0.4.1", MinExtensionVersion, "extension_too_old"} {
+		if !strings.Contains(page, required) {
+			t.Fatalf("status page for a too-old extension misses %q:\n%s", required, page)
+		}
+	}
+	if strings.Contains(page, s.cfg.AuthToken) {
+		t.Fatal("status page leaked the token")
+	}
+	// Host 校验仍然生效：伪造 Host 得到的是 JSON 拒绝信封，不是页面
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/", nil)
+	req.Host = "attacker.example"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rejected Envelope
+	_ = json.NewDecoder(resp.Body).Decode(&rejected)
+	resp.Body.Close()
+	if rejected.Code != CodeUnauthorized {
+		t.Fatalf("hostile Host must be rejected by the JSON envelope, got %#v", rejected)
 	}
 }

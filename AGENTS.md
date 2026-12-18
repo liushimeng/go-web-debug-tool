@@ -23,6 +23,7 @@ OpenCode / pi / OpenClaw / MCP 等) 完成页面浏览、调试与自动化采�
 - **受管 Tab 资源回收**：超过 `managed_idle_close_ms`（默认 15 分钟）无命令触碰且无在途命令的受管 Tab 由扩展自动关闭；`POST /v1/pages/close-all`（MCP `plugin_close_all_pages`）一键清空，`POST /v1/config` 热更新阈值。管线 `finally` 里先关自己的 Tab、再 `close-all` 兜底。Service Worker 重启后空闲计时从重启时刻重新起算（≥ 0.6.0），不会把在用的受管 Tab 当成从未触碰而立刻回收。
 - **扩展自重载**：`POST /v1/extension/reload` 让扩展重新读取磁盘上的脚本后重连桥接，修改 Service Worker 后不必人工到 `chrome://extensions` 点「重新加载」（需当前运行的扩展 ≥ 0.5.0）。
 - **网页操作录制（双模式，0.7.0）**：两模式共用 `start_recording` / `stop_recording` / `recording_status` / `record` 与同一结果结构，产出 H.264 MP4（无 ffmpeg 时退 MJPEG AVI）。CDP 用 `Page.startScreencast`；插件 `tab_capture` 平滑录制需在受管 Tab 点扩展图标或按 `Alt+Shift+R` 完成一次 activeTab 授权，未授权时 `auto` 降级 `visible_tab`（Chrome 配额 ≤2 fps）。**只录受管 Tab**；光标/涟漪只画在帧上，不注入页面；登录/验证码仍只等人工。完整参数、错误码与排错见 [`docs/RECORDING.md`](./docs/RECORDING.md)。
+- **版本匹配（插件模式，0.8.0）**：桥接按扩展 hello 上报的版本 / 协议 / 能力清单判定 `version_match`（`ok` / `extension_outdated` / `extension_too_old` / `bridge_outdated` / `protocol_mismatch` / `unknown` / `disconnected`），`/v1/status` 的 `version_match.hint` 是给用户的中文处理步骤；不匹配时旧扩展不认识的命令在桥接就被拒（`2105`，`data.hint` / `data.status_page`），清理类命令永远放行。扩展 ≥ 0.5.0 但落后于桥接时桥接自动让扩展重载一次（每个扩展版本一次，不循环）。Chrome 侧提示（扩展 ≥ 0.8.0）：选项页横幅 + 处理步骤 + 一键重载、工具栏红色 `!` 角标、受管 Tab 标题 `GoWebDebugTool ⚠插件过旧 | …` 与橙色 `!` 图标；旧扩展没有这些界面，靠不依赖扩展的诊断页 `GET http://127.0.0.1:29100/` 与 Agent 转告。MCP：`plugin_check_version` 工具、`initialize` 带版本摘要、不匹配时每次工具结果末尾追加 `⚠ 版本警告`。**Agent 处理 `2105`：不重试，原文转告 `data.hint` 并停下等用户。** 完整方案见 [`docs/EXTENSION_VERSION_MATCH.md`](./docs/EXTENSION_VERSION_MATCH.md)。
 - 插件安装、构建与 API 唯一入口：[`chrome_plugin_none_cdp/README.md`](./chrome_plugin_none_cdp/README.md)；Agent Tools 自动加载入口：[`chrome_plugin_none_cdp/CLAUDE.md`](./chrome_plugin_none_cdp/CLAUDE.md) 与 [`chrome_plugin_none_cdp/AGENTS.md`](./chrome_plugin_none_cdp/AGENTS.md)（内容一致）。
 
 ### 技术栈
@@ -104,7 +105,7 @@ OpenCode / pi / OpenClaw / MCP 等) 完成页面浏览、调试与自动化采�
 ├── MCP_LookChromePageInfo_Def.md
 ├── MCP_CloseChromePage_Def.md
 ├── MCP_ListChromePages_Def.md
-├── docs/                         知识库(架构/生命周期/Action/Inspect/反检测/重连/多实例)
+├── docs/                         知识库(架构/生命周期/Action/Inspect/反检测/重连/多实例/录制/插件版本匹配)
 ├── LICENSE                       MIT License
 ├── CONTRIBUTING.md
 ├── CODE_OF_CONDUCT.md
@@ -155,6 +156,7 @@ CI 与 review 都会强制此规则。
 - **单接口文档**：`MCP_{New,Control,Look,Close,List}ChromePage_Def.md`。
 - **知识库**：[`docs/INDEX.md`](./docs/INDEX.md)，包含架构、生命周期、Action/Inspect 详解、反检测、重连策略。
 - **网页录制**：[`docs/RECORDING.md`](./docs/RECORDING.md)，双模式动作、参数、授权/配额、结果与排错。
+- **插件版本匹配**：[`docs/EXTENSION_VERSION_MATCH.md`](./docs/EXTENSION_VERSION_MATCH.md)，桥接 / MCP / 扩展三方版本模型、`2105` 门禁、自动重载、Chrome 侧提示面与升级流程。
 
 ---
 
@@ -310,6 +312,7 @@ CI 与 review 都会强制此规则。
 | `2002` | 动作执行失败 | 视具体 message 决定：selector 没找到 → 让 `/LookChromePageInfo info=elements` 重新定位再试；其他通常不重试。 |
 | `2003` | 页面崩溃 | 立刻调用 `/CloseChromePage` 清理；本任务失败，由主 Agent 决定是否重开页面重做。 |
 | `2104` | 录制会话不存在/冲突、采集或合成失败 | 校对 `message/reason`；输出目录或参数问题不要原样重试，详见 `docs/RECORDING.md` |
+| `2105` | **插件模式**：Chrome 扩展与桥接 / 协议版本不匹配，或该扩展版本不认识这条命令（命令未发给扩展） | 不重试；原文转告 `data.hint` 并停下等用户重载扩展 / 重建桥接，详见 `docs/EXTENSION_VERSION_MATCH.md` |
 
 主 Agent 的重试预算应是 **有限的**：建议同一原子任务最多 3 次重连，超出后把错误上抛给用户，而不是无限循环。
 

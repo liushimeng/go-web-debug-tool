@@ -188,6 +188,7 @@ main.go
 | [`MULTI_INSTANCE.md`](./MULTI_INSTANCE.md) | 多实例运行指南：端口自动分配、PID 隔离、Agent 接入多实例 |
 | [`SCREENSHOT_WEB.md`](./SCREENSHOT_WEB.md) | 浏览器直开截图与截图画廊：`GET /Screenshot`、`GET /Screenshots`、Cookie 认证模型 |
 | [`RECORDING.md`](./RECORDING.md) | CDP / 非 CDP 插件网页操作录制：动作、参数、授权/配额、结果、错误码与排错 |
+| [`EXTENSION_VERSION_MATCH.md`](./EXTENSION_VERSION_MATCH.md) | 插件版本匹配：桥接 / MCP / 扩展三方版本模型、`2105` 门禁、自动重载、Chrome 侧提示面、诊断页与升级流程 |
 | [`rebuild_restart_app.sh`](../rebuild_restart_app.sh) | 一键重建并重启脚本，支持多实例端口自动分配 |
 
 ---
@@ -198,8 +199,11 @@ main.go
 |------|------|
 | [`../chrome_plugin_none_cdp/README.md`](../chrome_plugin_none_cdp/README.md) | 日常 Chrome 安装、受管 Tab 标识、REST、独立 MCP、人工等待与安全边界 |
 | [`../chrome_plugin_none_cdp/manifest.json`](../chrome_plugin_none_cdp/manifest.json) | MV3 权限：无常驻 content scripts、无 debugger、无 web accessible resources |
-| `chrome_plugin_none_cdp/service_worker.js` | 受管 Tab 隔离、标题前缀、WebSocket、按需注入、导航与取消 |
+| `chrome_plugin_none_cdp/service_worker.js` | 受管 Tab 隔离、标题前缀、WebSocket、按需注入、导航与取消；命令分派表 `pageCommands` 派生 hello 能力清单 |
+| `chrome_plugin_none_cdp/version.js` | 扩展 ↔ 桥接协议常量（与 `bridge/compat.go` 一致，测试断言） |
 | `chrome_plugin_none_cdp/bridge/` | 回环 REST、Token/Origin/Host 校验、WebSocket Hub、并发 stdio MCP |
+| `chrome_plugin_none_cdp/bridge/compat.go` | 版本匹配：`MatchVersion` 七种判定、`CheckCommand` 命令门禁（`2105`）、中文 `hint` |
+| `chrome_plugin_none_cdp/bridge/status_page.go` | `GET /` 版本匹配诊断页（无 Token、不依赖扩展） |
 | [`../20261130_144451_chrome_plugin_none_cdp_solution.md`](../20261130_144451_chrome_plugin_none_cdp_solution.md) | 双模式完整方案、能力边界与验收矩阵 |
 
 ---

@@ -3,6 +3,7 @@
 // 不使用 CDP、不使用 chrome.debugger、不启用远程调试端口；非受管页面完全不注入。
 // Agent 入口文档：./CLAUDE.md 与 ./AGENTS.md（内容一致）。
 
+importScripts("version.js");
 importScripts("page_operation.js");
 importScripts("record_capture.js");
 
@@ -273,8 +274,67 @@ async function documentMarker(id) {
   }
 }
 
+// 版本匹配提示：桥接在 hello_ok 里带回匹配结果，不匹配时写入 versionNotice，随 badge 操作带到每个受管 Tab
+// 的标题（GoWebDebugTool ⚠插件过旧 | 原标题）与图标上；工具栏角标与选项页同步提示。见 docs/EXTENSION_VERSION_MATCH.md。
+let versionNotice = "";
+const NOTICE_BY_MATCH = {
+  extension_outdated: "插件过旧", extension_too_old: "插件过旧",
+  bridge_outdated: "桥接过旧", protocol_mismatch: "版本不匹配", unknown: "版本不匹配",
+};
+
 async function applyBadge(id, remove = false) {
-  return executePageDetailed(id, "badge", { remove });
+  return executePageDetailed(id, "badge", { remove, notice: remove ? "" : versionNotice });
+}
+
+// 旧桥接（< 0.8.0）的 hello_ok 不带 bridge_version：扩展比桥接新，同样要提示重建桥接。
+function normalizeVersionStatus(message) {
+  const extensionVersion = chrome.runtime.getManifest().version;
+  if (!message || typeof message.bridge_version !== "string") {
+    return {
+      match: "bridge_outdated", bridge_version: "", extension_version: extensionVersion, protocol_version: 0,
+      min_extension_version: "", compatible: true, reload_advised: false,
+      hint: "桥接版本过旧：运行中的桥接低于 0.8.0，不支持版本匹配。请重新编译并重启桥接："
+        + "go build -o /tmp/gowebplugin ./chrome_plugin_none_cdp/cmd/gowebplugin。",
+    };
+  }
+  return {
+    match: message.version_match || "ok", bridge_version: message.bridge_version,
+    protocol_version: message.protocol_version, min_extension_version: message.min_extension_version,
+    extension_version: extensionVersion, compatible: message.compatible !== false,
+    reload_advised: message.reload_advised === true, hint: message.hint || "",
+  };
+}
+
+async function applyVersionStatus(message) {
+  const status = normalizeVersionStatus(message);
+  status.checked_at = new Date().toISOString();
+  await chrome.storage.local.set({ bridge_version_status: status });
+  const notice = status.match === "ok" ? "" : (NOTICE_BY_MATCH[status.match] || "版本不匹配");
+  const changed = notice !== versionNotice;
+  versionNotice = notice;
+  updateToolbarBadge(status);
+  // 匹配状态变了才重新打标，避免每次重连都向全部受管 Tab 注入一遍
+  if (changed) {
+    await managedLoaded;
+    for (const id of managedTabs) applyBadge(id).catch(() => {});
+  }
+}
+
+// 工具栏图标：不匹配时红色「!」角标 + 悬停说明；恢复后清掉。API 不可用时只靠选项页与受管 Tab 标题。
+function updateToolbarBadge(status) {
+  if (!chrome.action) return;
+  const bad = status.match !== "ok";
+  const tooltip = bad
+    ? `GoWebDebugTool：${NOTICE_BY_MATCH[status.match] || "版本不匹配"}（扩展 ${status.extension_version}，桥接 ${status.bridge_version || "过旧"}）——点「选项」查看处理步骤`
+    : "GoWebDebugTool：授权录制当前受管标签页（activeTab）";
+  const settled = (promise) => Promise.resolve(promise).catch(() => {});
+  try {
+    settled(chrome.action.setBadgeText({ text: bad ? "!" : "" }));
+    settled(chrome.action.setBadgeBackgroundColor({ color: "#d93025" }));
+    settled(chrome.action.setTitle({ title: tooltip }));
+  } catch {
+    // 工具栏 API 不可用：选项页与受管 Tab 标题仍然给出提示
+  }
 }
 
 // 等待导航结束：文档代次变化且 status=complete 才算新页面加载完。
@@ -618,6 +678,11 @@ async function captureFullPage(tab, params) {
   };
 }
 
+// look 支持的 info 清单；hello 上报给桥接做能力门禁（look:<info>），screenshot 单独判定。
+const LOOK_INFOS = ["page_meta", "url", "title", "ping", "text", "dom", "elements", "attributes", "local_storage", "session_storage",
+  "fetch", "fetch_chunk", "fetch_clear"];
+const LOOK_INFO_SET = new Set(LOOK_INFOS);
+
 async function lookPage(id, params) {
   const info = params.info;
   if (info === "screenshot") {
@@ -629,123 +694,128 @@ async function lookPage(id, params) {
     return { mime_type: "image/png", encoding: "base64", data: dataURL.split(",", 2)[1], url: tab.url, full_page: false };
   }
   // fetch / fetch_chunk / fetch_clear：隔离世界里的同源取数与附件下载（固定函数，不受页面 CSP 的 unsafe-eval 限制）
-  const supported = new Set(["page_meta", "url", "title", "ping", "text", "dom", "elements", "attributes", "local_storage", "session_storage",
-    "fetch", "fetch_chunk", "fetch_clear"]);
-  if (!supported.has(info)) throw new Error(`unsupported non-CDP inspection: ${info}`);
+  if (!LOOK_INFO_SET.has(info)) throw new Error(`unsupported non-CDP inspection: ${info}`);
   return executePage(id, info, params);
 }
 
-async function handleCommand(command) {
-  const { action, page_id: id, params = {} } = command;
-  switch (action) {
-    case "list":
-      return listPages();
-    case "new": {
-      const tab = await chrome.tabs.create({ url: params.url, active: params.active !== false });
-      await markManaged(tab.id);
-      return settleNewTab(tab.id, Number(params.timeout_ms) || 30000, "new", params.keep_failed === true);
-    }
-    case "close":
-    case "close_tab": {
-      // 关闭只要求「受管且仍存在」：首次导航尚未提交、停在 about:blank 或错误页的标签页同样要能关闭
-      const { numericID } = await managedTab(id);
-      await chrome.tabs.remove(numericID);
-      managedTabs.delete(numericID);
-      lastUsed.delete(numericID);
-      await saveManagedTabs();
-      return { closed: true, page_id: id };
-    }
-    case "close_all":
-      return closeAllManaged();
-    case "extension_reload":
-      // 重载扩展本身：重新读取磁盘上的 manifest 与 Service Worker 脚本，让新版代码生效，
-      // 免去人工到 chrome://extensions 点「重新加载」。先把结果发回去，再执行重载。
-      setTimeout(() => chrome.runtime.reload(), 250);
-      return { reloading: true };
-    case "detach": {
-      const numericID = tabID(id);
-      const result = await applyBadge(numericID, true);
-      managedTabs.delete(numericID);
-      await saveManagedTabs();
-      await chrome.tabs.ungroup(numericID);
-      return { detached: true, page_id: id, title: result.data.title };
-    }
-    case "attach": {
-      const numericID = tabID(id);
-      const tab = await chrome.tabs.get(numericID);
-      if (!tab.url || !/^https?:\/\//.test(tab.url)) throw new Error("only an HTTP/HTTPS tab can be attached");
-      await markManaged(numericID);
-      const result = await applyBadge(numericID);
-      return { attached: true, page_id: id, title: result.data.title, final_url: tab.url };
-    }
-    case "activate":
-      return activateTab(id);
-    case "navigate": {
-      const previous = await documentMarker(id);
-      await chrome.tabs.update(tabID(id), { url: params.url });
-      return waitForTab(id, Number(params.timeout_ms) || Number(params.wait_ms) || 30000, previous, false, "navigate");
-    }
-    case "new_tab": {
-      const tab = await chrome.tabs.create({ url: params.url || "about:blank", active: params.active !== false });
-      await markManaged(tab.id);
-      // 刚创建的标签页文档尚未提交，url 可能为空，目标地址在 pendingUrl 里
-      const target = tab.pendingUrl || tab.url || "";
-      if (/^https?:\/\//.test(target)) return settleNewTab(tab.id, Number(params.timeout_ms) || 30000, "new_tab", params.keep_failed === true);
-      return { page_id: pageID(tab.id), title: tab.title || "", final_url: tab.url || "about:blank", load_timeout: false };
-    }
-    case "back": {
-      const previous = await documentMarker(id);
-      await chrome.tabs.goBack(tabID(id));
-      return waitForTab(id, Number(params.timeout_ms) || 30000, previous, false, "back");
-    }
-    case "forward": {
-      const previous = await documentMarker(id);
-      await chrome.tabs.goForward(tabID(id));
-      return waitForTab(id, Number(params.timeout_ms) || 30000, previous, false, "forward");
-    }
-    case "reload": {
-      const previous = await documentMarker(id);
-      await chrome.tabs.reload(tabID(id), { bypassCache: !!params.bypass_cache });
-      return waitForTab(id, Number(params.timeout_ms) || 30000, previous, false, "reload");
-    }
-    case "wait_human":
-    case "wait_for":
-      return waitForCondition(id, params, action === "wait_human", command.id);
-    case "wait": {
-      if (params.selector || params.text || params.url_contains || params.ready_state || params.selector_visible) {
-        return waitForCondition(id, { ...params, ready: params.ready || params, timeout_ms: params.timeout_ms || params.wait_ms }, false, command.id);
-      }
-      const waitMS = Math.max(0, Math.min(Number(params.wait_ms) || 1000, 3600000));
-      await sleep(waitMS);
-      return { waited_ms: waitMS };
-    }
-    case "start_recording":
-      return startRecording(id, params, command.id);
-    case "stop_recording":
-      return stopRecording(id, params);
-    case "recording_status":
-      return recordingStatus(id);
-    case "look":
-      return lookPage(id, params);
-    case "eval_js":
-      return evaluate(id, params);
-    case "click":
-      return recordingPacedClick(id, params);
-    case "input_text":
-      return recordingPacedInput(id, params);
-    case "clear_input":
-    case "select_option":
-    case "key_press":
-    case "scroll":
-    case "scroll_to":
-      return executePage(id, action, params);
-    default:
-      throw new Error(`unsupported non-CDP action: ${action}`);
+// 关闭只要求「受管且仍存在」：首次导航尚未提交、停在 about:blank 或错误页的标签页同样要能关闭
+async function closeManagedTab({ page_id: id }) {
+  const { numericID } = await managedTab(id);
+  await chrome.tabs.remove(numericID);
+  managedTabs.delete(numericID);
+  lastUsed.delete(numericID);
+  await saveManagedTabs();
+  return { closed: true, page_id: id };
+}
+
+// 重载扩展本身：重新读取磁盘上的 manifest 与 Service Worker 脚本，让新版代码生效，
+// 免去人工到 chrome://extensions 点「重新加载」。先把结果发回去，再执行重载。
+async function reloadExtension() {
+  setTimeout(() => chrome.runtime.reload(), 250);
+  return { reloading: true };
+}
+
+async function detachTab({ page_id: id }) {
+  const numericID = tabID(id);
+  const result = await applyBadge(numericID, true);
+  managedTabs.delete(numericID);
+  await saveManagedTabs();
+  await chrome.tabs.ungroup(numericID);
+  return { detached: true, page_id: id, title: result.data.title };
+}
+
+async function attachTab({ page_id: id }) {
+  const numericID = tabID(id);
+  const tab = await chrome.tabs.get(numericID);
+  if (!tab.url || !/^https?:\/\//.test(tab.url)) throw new Error("only an HTTP/HTTPS tab can be attached");
+  await markManaged(numericID);
+  const result = await applyBadge(numericID);
+  return { attached: true, page_id: id, title: result.data.title, final_url: tab.url };
+}
+
+async function createTab({ params = {} }, stage) {
+  const tab = await chrome.tabs.create({ url: params.url, active: params.active !== false });
+  await markManaged(tab.id);
+  const timeoutMS = Number(params.timeout_ms) || 30000;
+  if (stage === "new") return settleNewTab(tab.id, timeoutMS, "new", params.keep_failed === true);
+  // 刚创建的标签页文档尚未提交，url 可能为空，目标地址在 pendingUrl 里
+  const target = tab.pendingUrl || tab.url || "";
+  if (/^https?:\/\//.test(target)) return settleNewTab(tab.id, timeoutMS, "new_tab", params.keep_failed === true);
+  return { page_id: pageID(tab.id), title: tab.title || "", final_url: tab.url || "about:blank", load_timeout: false };
+}
+
+async function historyCommand({ page_id: id, params = {} }, stage) {
+  const previous = await documentMarker(id);
+  if (stage === "navigate") {
+    await chrome.tabs.update(tabID(id), { url: params.url });
+    return waitForTab(id, Number(params.timeout_ms) || Number(params.wait_ms) || 30000, previous, false, "navigate");
   }
+  if (stage === "back") await chrome.tabs.goBack(tabID(id));
+  else if (stage === "forward") await chrome.tabs.goForward(tabID(id));
+  else await chrome.tabs.reload(tabID(id), { bypassCache: !!params.bypass_cache });
+  return waitForTab(id, Number(params.timeout_ms) || 30000, previous, false, stage);
+}
+
+async function waitFor({ page_id: id, params = {}, id: commandID }) {
+  if (params.selector || params.text || params.url_contains || params.ready_state || params.selector_visible) {
+    return waitForCondition(id, { ...params, ready: params.ready || params, timeout_ms: params.timeout_ms || params.wait_ms }, false, commandID);
+  }
+  const waitMS = Math.max(0, Math.min(Number(params.wait_ms) || 1000, 3600000));
+  await sleep(waitMS);
+  return { waited_ms: waitMS };
+}
+
+// 命令分派表。键就是扩展支持的全部 action：hello 把 Object.keys(pageCommands) 作为 capabilities 上报，
+// 桥接据此拒绝当前扩展不认识的命令（2105），不再把命令发过来撞「unsupported non-CDP action」。
+const pageCommands = {
+  list: () => listPages(),
+  new: (command) => createTab(command, "new"),
+  close: closeManagedTab,
+  close_tab: closeManagedTab,
+  close_all: () => closeAllManaged(),
+  extension_reload: reloadExtension,
+  detach: detachTab,
+  attach: attachTab,
+  activate: ({ page_id: id }) => activateTab(id),
+  navigate: (command) => historyCommand(command, "navigate"),
+  new_tab: (command) => createTab(command, "new_tab"),
+  back: (command) => historyCommand(command, "back"),
+  forward: (command) => historyCommand(command, "forward"),
+  reload: (command) => historyCommand(command, "reload"),
+  wait_human: ({ page_id: id, params = {}, id: commandID }) => waitForCondition(id, params, true, commandID),
+  wait_for: ({ page_id: id, params = {}, id: commandID }) => waitForCondition(id, params, false, commandID),
+  wait: waitFor,
+  start_recording: ({ page_id: id, params = {}, id: commandID }) => startRecording(id, params, commandID),
+  stop_recording: ({ page_id: id, params = {} }) => stopRecording(id, params),
+  recording_status: ({ page_id: id }) => recordingStatus(id),
+  look: ({ page_id: id, params = {} }) => lookPage(id, params),
+  eval_js: ({ page_id: id, params = {} }) => evaluate(id, params),
+  click: ({ page_id: id, params = {} }) => recordingPacedClick(id, params),
+  input_text: ({ page_id: id, params = {} }) => recordingPacedInput(id, params),
+  clear_input: ({ page_id: id, params = {} }) => executePage(id, "clear_input", params),
+  select_option: ({ page_id: id, params = {} }) => executePage(id, "select_option", params),
+  key_press: ({ page_id: id, params = {} }) => executePage(id, "key_press", params),
+  scroll: ({ page_id: id, params = {} }) => executePage(id, "scroll", params),
+  scroll_to: ({ page_id: id, params = {} }) => executePage(id, "scroll_to", params),
+};
+
+// 不进入页面队列的全局命令（没有 page_id 或作用于整个浏览器）
+const GLOBAL_COMMANDS = new Set(["list", "new", "close_all", "extension_reload"]);
+
+// 上报给桥接的能力清单：分派表的键 + 每个 look info。record 由桥接用 start/stop_recording 组合而成，
+// 依赖扩展的录制能力，所以一并上报。
+function extensionCapabilities() {
+  return [...Object.keys(pageCommands), "record", ...LOOK_INFOS.map((info) => `look:${info}`), "look:screenshot"];
+}
+
+async function handleCommand(command) {
+  const handler = pageCommands[command.action];
+  if (!handler) throw new Error(`unsupported non-CDP action: ${command.action}`);
+  return handler(command);
 }
 
 function dispatchCommand(command) {
-  if (["list", "new", "close_all", "extension_reload"].includes(command.action)) return handleCommand(command);
+  if (GLOBAL_COMMANDS.has(command.action)) return handleCommand(command);
   const key = command.page_id || "browser";
   if (command.page_id) busyTabs.add(command.page_id);
   const previous = pageQueues.get(key) || Promise.resolve();
@@ -793,7 +863,13 @@ async function connect() {
     const ws = new WebSocket(envelope.data.ws_url);
     socket = ws;
     ws.onopen = () => {
-      ws.send(JSON.stringify({ type: "hello", token: envelope.data.token, extension_id: chrome.runtime.id, extension_version: chrome.runtime.getManifest().version }));
+      // 版本匹配：hello 上报扩展版本、协议版本与能力清单，桥接据此判定并做命令门禁（不匹配 → 2105）
+      ws.send(JSON.stringify({
+        type: "hello", token: envelope.data.token, extension_id: chrome.runtime.id,
+        extension_version: chrome.runtime.getManifest().version,
+        protocol_version: EXTENSION_PROTOCOL_VERSION,
+        capabilities: extensionCapabilities(),
+      }));
     };
     ws.onmessage = (event) => {
       let message;
@@ -802,6 +878,8 @@ async function connect() {
         socketAuthenticated = true;
         reconnectDelay = 1000;
         chrome.storage.local.set({ bridge_connected: true, bridge_last_error: "" });
+        // 桥接带回版本匹配结果：不匹配时提示到选项页、工具栏角标与每个受管 Tab 的标题
+        applyVersionStatus(message).catch(() => {});
         return;
       }
       if (message.type === "config") {
@@ -943,9 +1021,13 @@ if (chrome.commands && chrome.commands.onCommand) {
   });
 }
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!message || !message.type) return false;
   if (message.type === "bridge_status") {
-    chrome.storage.local.get(["bridge_url", "bridge_connected", "bridge_last_error"]).then((stored) => {
-      sendResponse({ ...stored, socket_connected: !!(socket && socket.readyState === WebSocket.OPEN && socketAuthenticated) });
+    chrome.storage.local.get(["bridge_url", "bridge_connected", "bridge_last_error", "bridge_version_status"]).then((stored) => {
+      sendResponse({
+        ...stored, version_status: stored.bridge_version_status || null,
+        socket_connected: !!(socket && socket.readyState === WebSocket.OPEN && socketAuthenticated),
+      });
     });
     return true;
   }
@@ -954,6 +1036,20 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     bridgeURL = message.bridge_url || DEFAULT_BRIDGE;
     connect();
     sendResponse({ ok: true });
+    return false;
+  }
+  // 选项页「重新加载扩展」按钮：重新读取磁盘上的脚本后以新版本重连桥接
+  if (message.type === "extension_reload") {
+    reloadExtension();
+    sendResponse({ reloading: true });
+    return false;
+  }
+  // 选项页「打开 chrome://extensions」按钮：扩展页允许用 tabs API 打开 chrome:// 地址，失败时由页面提示手动输入
+  if (message.type === "open_extensions_page") {
+    chrome.tabs.create({ url: "chrome://extensions/" })
+      .then(() => sendResponse({ opened: true }))
+      .catch((error) => sendResponse({ opened: false, error: error.message || String(error) }));
+    return true;
   }
   return false;
 });

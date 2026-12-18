@@ -30,6 +30,10 @@ type Config struct {
 	// RecordingDir 是网页录制的默认输出目录（start_recording/record），
 	// 空值 = 配置文件所在目录下的 recordings/。可用 output_path 逐次覆盖。
 	RecordingDir string `json:"recording_dir"`
+	// AutoReloadOutdatedExtension：浏览器里的扩展落后于桥接（>= MinExtensionVersion）时，桥接在它
+	// 连上后自动发一次 extension_reload（每个扩展版本只发一次，磁盘源码仍是旧版时不会循环）。
+	// 重载期间在途命令以 2100 失败；需要绝对安静的共享桥接可以关掉，改为提示人工重载。
+	AutoReloadOutdatedExtension bool `json:"auto_reload_outdated_extension"`
 }
 
 func DefaultConfig() *Config {
@@ -41,7 +45,8 @@ func DefaultConfig() *Config {
 		MaxHumanWaitMS:   3600000,
 		// 15 minutes: generous for human-in-the-loop flows, still guarantees
 		// that tabs forgotten by a crashed pipeline are eventually released.
-		ManagedIdleCloseMS: DefaultManagedIdleCloseMS,
+		ManagedIdleCloseMS:          DefaultManagedIdleCloseMS,
+		AutoReloadOutdatedExtension: true,
 	}
 }
 

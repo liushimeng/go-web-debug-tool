@@ -39,6 +39,7 @@
 HTTP/WebSocket 桥接 + stdio MCP，不开启 CDP。插件只列出和操作带
 `GoWebDebugTool | ` 标题前缀的显式受管 Tab，非目标页面不注入、不显示标识。
 两种模式遇到登录、短信、验证码和人工核验都只等待人工完成，不绕过站点权限或风控。
+插件模式 **版本匹配（≥ 0.8.0）**：扩展在 `chrome://extensions` 人工重载、桥接 / MCP 靠脚本重建，三方版本会漂移；桥接按 hello 上报的版本 / 协议 / 能力判定 `/v1/status` 的 `version_match`，不匹配时旧扩展不认识的命令直接返回 `2105`（`data.hint` 为处理步骤，`data.status_page` 指向不依赖扩展的诊断页 `GET /`），扩展 ≥ 0.5.0 时桥接自动重载一次。详见 [`docs/EXTENSION_VERSION_MATCH.md`](./docs/EXTENSION_VERSION_MATCH.md)。
 
 ---
 

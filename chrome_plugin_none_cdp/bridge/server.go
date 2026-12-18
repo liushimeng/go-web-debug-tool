@@ -48,7 +48,13 @@ func NewServer(cfg *Config, logger *log.Logger) *Server {
 	s.hub.SetRecordingHooks(s.recordings.handleFrame, s.recordings.handleCursor, s.recordings.handleEnd)
 	s.hub.SetDisconnectHook(s.recordings.onExtensionDisconnected)
 	s.hub.SetIdleCloseMS(cfg.ManagedIdleCloseMS)
+	// 版本匹配：诊断页地址与自动重载开关来自配置；连接日志复用桥接 logger
+	s.hub.SetLogger(logger)
+	s.hub.SetAutoReload(cfg.AutoReloadOutdatedExtension)
+	s.hub.SetStatusPageURL(cfg.HTTPBaseURL() + "/")
 	mux := http.NewServeMux()
+	// GET / 是给人看的版本匹配诊断页：不需要 Token（只展示版本与连接状态），仍受 hostGuard 保护
+	mux.HandleFunc("GET /{$}", s.handleStatusPage)
 	mux.Handle("POST /v1/status", s.authorized(s.handleStatus))
 	mux.Handle("POST /v1/pages/list", s.authorized(s.handleList))
 	mux.Handle("POST /v1/pages/new", s.authorized(s.handleNew))

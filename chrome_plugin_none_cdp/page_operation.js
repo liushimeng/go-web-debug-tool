@@ -107,14 +107,24 @@ async function pageOperation(request) {
 
   switch (op) {
     case "badge": {
-      const prefix = "GoWebDebugTool | ";
+      // 受管标识：标题前缀 + favicon。params.notice 非空时（桥接与扩展版本不匹配）前缀变成
+      // 「GoWebDebugTool ⚠<notice> | 」、图标换成橙色「!」，让每个受管 Tab 都能看到提示。
+      const basePrefix = "GoWebDebugTool";
+      const separator = " | ";
+      const notice = typeof params.notice === "string" ? params.notice.replace(/[|\r\n]/g, " ").trim().slice(0, 40) : "";
+      const prefix = notice ? `${basePrefix} ⚠${notice}${separator}` : `${basePrefix}${separator}`;
+      // 兼容历史前缀（无提示）与带提示的前缀，detach / 恢复时都能把前缀整体剥掉
+      const prefixPattern = new RegExp(`^${basePrefix}(?: ⚠[^|]*)? \\| `);
       const iconSelector = 'link[data-gowebdebugtool-icon="1"]';
-      const iconHref = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#d4380d"/><text x="32" y="45" text-anchor="middle" font-family="Arial,sans-serif" font-size="42" font-weight="700" fill="#fff">G</text></svg>');
+      const iconSVG = (fill, glyph) => "data:image/svg+xml," + encodeURIComponent(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="${fill}"/>`
+        + `<text x="32" y="45" text-anchor="middle" font-family="Arial,sans-serif" font-size="42" font-weight="700" fill="#fff">${glyph}</text></svg>`);
+      const iconHref = notice ? iconSVG("#d46b08", "!") : iconSVG("#d4380d", "G");
       if (params.remove) {
         const controller = window.__gwdtBadgeController;
         if (controller) controller.disconnect();
         delete window.__gwdtBadgeController;
-        if (document.title.startsWith(prefix)) document.title = document.title.slice(prefix.length);
+        document.title = document.title.replace(prefixPattern, "");
         document.querySelector(iconSelector)?.remove();
         return { title: document.title, managed: false, observing: false };
       }
@@ -125,7 +135,9 @@ async function pageOperation(request) {
           (document.head || document.documentElement).appendChild(titleElement);
         }
         const current = titleElement.textContent || "";
-        if (!current.startsWith(prefix)) titleElement.textContent = prefix + current;
+        const bare = current.replace(prefixPattern, "");
+        // 只在内容真的变化时写回，避免 MutationObserver 自激
+        if (current !== prefix + bare) titleElement.textContent = prefix + bare;
         let icon = document.querySelector(iconSelector);
         if (!icon) {
           icon = document.createElement("link");

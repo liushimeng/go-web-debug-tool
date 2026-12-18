@@ -29,9 +29,10 @@ MV3 Service Worker ───── 按需脚本注入
 目录：
 
 - `manifest.json`、`service_worker.js`、`page_operation.js`：扩展。
+- `version.js`：扩展 ↔ 桥接的协议版本常量（hello 上报，与 `bridge/compat.go` 一致，测试断言）。
 - `record_capture.js`、`record_offscreen.html`、`record_offscreen.js`、`record_worker.js`：网页录制（受管 Tab 采集、授权与帧回传）。
-- `options.html`、`options.js`：桥接地址和连接状态。
-- `bridge/`：配置、REST、WebSocket、HTTP client、MCP。
+- `options.html`、`options.js`：桥接地址、连接状态与**版本匹配提示**（横幅 + 处理步骤 + 一键重载）。
+- `bridge/`：配置、REST、WebSocket、HTTP client、MCP、版本匹配（`compat.go`）与诊断页（`status_page.go`）。
 - `cmd/gowebplugin/`：桥接和独立 MCP 的统一可执行入口。
 - `CLAUDE.md` / `AGENTS.md`：Agent Tools 自动加载入口（内容一致）。
 
@@ -47,7 +48,8 @@ go build -o /tmp/gowebplugin ./chrome_plugin_none_cdp/cmd/gowebplugin
 默认地址为 `127.0.0.1:29100`。首次启动生成 256 bit 随机 `auth_token`，配置文件权限为 `0600`。不要将 Token 写入网页、截图、日志或提交到仓库。
 
 可选配置项：`managed_idle_close_ms`（受管 Tab 空闲自动关闭阈值，默认 `900000` 即 15 分钟，`0` 关闭）、
-`recording_dir`（网页录制默认输出目录，默认配置文件旁的 `recordings/`）。
+`recording_dir`（网页录制默认输出目录，默认配置文件旁的 `recordings/`）、
+`auto_reload_outdated_extension`（浏览器里的扩展落后于桥接时自动让扩展重载一次，默认 `true`；见 §4.7）。
 
 生产使用建议把配置放在仓库外；仓库内的 `./chrome_plugin_none_cdp/bridge.conf` 默认路径已加入 `.gitignore`。
 
@@ -78,16 +80,23 @@ curl -X POST http://127.0.0.1:29100/v1/status \
   "data": {
     "extension_connected": true,
     "extension_id": "dmjbeokdnjmfaijgcalbplhceclaepgd",
-    "extension_version": "0.7.0",
-    "bridge_version": "0.7.0",
+    "extension_version": "0.8.0",
+    "bridge_version": "0.8.0",
+    "status_page": "http://127.0.0.1:29100/",
+    "auto_reload_outdated_extension": true,
+    "version_match": {
+      "match": "ok", "compatible": true, "reload_advised": false,
+      "bridge_version": "0.8.0", "protocol_version": 1, "min_extension_version": "0.5.0",
+      "extension_version": "0.8.0", "extension_protocol_version": 1, "extension_capabilities": ["…"], "hint": ""
+    },
     "mode": "chrome_extension_none_cdp"
   }
 }
 ```
 
-**桥接重启后 `extension_connected:false` 的常见原因**：MV3 Service Worker 已休眠，旧的重连退避早就走完，没有新事件再唤醒它。此时**不需要重装扩展、也不需要重启 Chrome**，在 Chrome 里打开一次扩展选项页 `chrome-extension://<extension_id>/options.html` 即可唤醒 Service Worker 并立即重连（选项页脚本会发 `bridge_status` 消息）。桥接换配置（新 Token）不会导致配对失败——扩展每次连接都先走 `/v1/extension/bootstrap` 取当前 Token。
+**版本匹配（≥ 0.8.0，详见 §4.7 与 [`../docs/EXTENSION_VERSION_MATCH.md`](../docs/EXTENSION_VERSION_MATCH.md)）**：桥接按扩展上报的版本 / 协议 / 能力清单判定 `version_match.match`（`ok` / `extension_outdated` / `extension_too_old` / `bridge_outdated` / `protocol_mismatch` / `unknown` / `disconnected`），`hint` 是给用户的中文处理步骤。不匹配时旧扩展不认识的命令在桥接就被拒（`2105`，`data.hint` 同文）；扩展落后于桥接（≥ 0.5.0）时桥接自动让扩展重载一次；`GET http://127.0.0.1:29100/` 是不依赖扩展的诊断页。Chrome 里加载的扩展落后于磁盘源码时仍带早期字段 `extension_outdated: true`。
 
-`bridge_version` 是桥接（磁盘上的源码）的版本。浏览器里加载的扩展落后于它时（改了源码没在 `chrome://extensions` 重新加载，Chrome 重启前一直是旧版）多出 `"extension_outdated": true`：旧扩展没有新版的 `info`（如 `fetch`）和错误码（如 `2004` / `2101`），先重载扩展，不要把它当成站点问题排查。
+**桥接重启后 `extension_connected:false` 的常见原因**：MV3 Service Worker 已休眠，旧的重连退避早就走完，没有新事件再唤醒它。此时**不需要重装扩展、也不需要重启 Chrome**，在 Chrome 里打开一次扩展选项页 `chrome-extension://<extension_id>/options.html` 即可唤醒 Service Worker 并立即重连（选项页脚本会发 `bridge_status` 消息）。桥接换配置（新 Token）不会导致配对失败——扩展每次连接都先走 `/v1/extension/bootstrap` 取当前 Token。
 
 配置文件在桥接运行期间被清理（如 `/tmp` 被清空）时，运行中的 Token 无法找回：重启桥接即可，新配置会生成新 Token，扩展自动重新配对并重连。
 
@@ -107,11 +116,12 @@ curl -X POST http://127.0.0.1:29100/v1/status \
 
 ## 4. REST API
 
-除扩展配对和 WebSocket 外，接口均为 `POST + JSON`，需要 `Authorization: Bearer <token>` 或 `X-Auth-Token`。统一返回 `{code,message,data}`。
+除扩展配对、WebSocket 与诊断页外，接口均为 `POST + JSON`，需要 `Authorization: Bearer <token>` 或 `X-Auth-Token`。统一返回 `{code,message,data}`。
 
 | 路径 | 请求字段 | 用途 |
 | --- | --- | --- |
-| `/v1/status` | `{}` | 桥接与扩展连接状态 |
+| `GET /` | 无（无 Token） | **版本匹配诊断页**（给人看）：桥接 / 扩展版本、匹配结果与分场景处理步骤，每 5 秒自动刷新；不含 Token 与受管页地址 |
+| `/v1/status` | `{}` | 桥接与扩展连接状态、`version_match`（见 §4.7） |
 | `/v1/pages/list` | `{}` | 仅列出受管 Tab |
 | `/v1/pages/new` | `url, active?, timeout_ms?, keep_failed?` | 新建受管 Tab（导航落在错误页时默认关闭该 Tab，`keep_failed=true` 保留） |
 | `/v1/pages/control` | `page_id, action, params?` | 页面操作 |
@@ -318,6 +328,7 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 | 2102 | Human wait timeout；或 `tab_capture` 等待 activeTab 授权超时（`data.reason=capture_consent_timeout`） |
 | 2103 | **Capture failed**：可见窗口截图失败，或全页拼接画布超过像素上限 |
 | 2104 | **Recording failed**：会话不存在/冲突、采集或合成失败、输出目录不可写 |
+| 2105 | **Extension version mismatch**（≥ 0.8.0）：浏览器里的扩展与桥接 / 协议不匹配，或该扩展版本不认识这条命令；命令未发给扩展。`data.reason` / `data.hint` / `data.status_page` 给出原因与处理步骤（见 §4.7） |
 | 3000 | Internal server error |
 
 ### 4.6 站点不可达与反爬页面（通用处理）
@@ -366,8 +377,28 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 | 受管页已提交、同源 `fetch` 却迟迟不返回 | `new` 返回 `load_timeout=true`（页面 `load` 迟迟不触发），首个 `fetch` 要等几十秒到几分钟，之后的请求又变快 | 页面很重（子资源在当前网络下加载不完），页内请求被它自己的资源请求排队饿死。受管页改用**同源的轻量地址**（接口自身的 URL，如 `/api/models?limit=1`），再从里面发同源请求；两者同源，接口权限完全一致（2026-12-09 实测：HuggingFace 镜像列表页首个请求 82~289 秒，换轻量文档后 1 秒） |
 | 接口返回非法 JSON | 站点自己把模型卡里未转义的引号拼进了 JSON，整页解析失败 | 不是通道问题：按数组逐对象解析，坏对象丢掉出错的成员后保留其余字段；采集侧尽量不请求模型卡字段 |
 | 正常页面 | 页面可读 | `look text` / `dom` / `elements`，同源请求用 `look info=fetch`，跨源或要读页面 JS 变量时用 `eval_js` |
+| 版本不匹配（≥ 0.8.0） | `2105`，`data.reason` 为 `extension_too_old` / `extension_outdated` / `action_unsupported` / `not_in_capabilities` / `bridge_outdated` / `protocol_mismatch` / `unknown` | 不重试。把 `data.hint` 原文转告用户并停下；打开 `data.status_page` 看处理步骤。扩展 ≥ 0.5.0 时桥接会自动重载一次，等 `/v1/status` 的 `version_match.match` 变成 `ok` 再继续（见 §4.7） |
 
 判定依据取 `look text` 的**开头几千字符**（验证页、拦截页都很短且标志在开头）；长正文里出现「验证码」多半是文章本身在讨论它，不能据此判为验证页。
+
+### 4.7 版本匹配：桥接 / MCP / 扩展三方对齐（≥ 0.8.0）
+
+扩展靠人工在 `chrome://extensions` 安装与重载，桥接与 MCP 靠脚本重建，三方版本很容易漂移；漂移后的表现（旧扩展没有新 `info` / 错误码、新扩展被旧桥接丢弃字段）看起来像站点故障。完整方案见 [`../docs/EXTENSION_VERSION_MATCH.md`](../docs/EXTENSION_VERSION_MATCH.md)，要点：
+
+- **判定在桥接**：hello 上报 `extension_version` / `protocol_version` / `capabilities`，桥接返回 `version_match`（`ok` / `extension_outdated` / `extension_too_old` / `bridge_outdated` / `protocol_mismatch` / `unknown` / `disconnected`）+ `hint`；`/v1/status` 的 `version_match` 对象是权威字段（早期字段 `extension_outdated` 保留）。
+- **命令门禁**：不匹配时扩展不认识的命令不出桥接，直接 `2105`；`list` / `close` / `close_tab` / `close_all` 任何情况下都放行，`extension_reload` 在可协作时放行。
+- **自愈**：`auto_reload_outdated_extension=true`（默认）时，扩展 ≥ 0.5.0 但落后于桥接 → 桥接在它连上后自动发一次 `extension_reload`（每个扩展版本只发一次；磁盘源码仍是旧版时不会循环）。在途命令按既有约定以 `2100` 失败。
+- **Chrome 侧提示**（扩展 ≥ 0.8.0）：选项页横幅 + 处理步骤 + 「重新加载扩展」「打开 chrome://extensions」按钮；工具栏红色 `!` 角标；每个受管 Tab 标题变成 `GoWebDebugTool ⚠插件过旧 | 原标题`（或 `⚠桥接过旧` / `⚠版本不匹配`）、favicon 换成橙色 `!`，恢复后自动换回。旧扩展（< 0.8.0）没有这些界面，只能靠桥接诊断页、Agent 转告与自动重载。
+- **诊断页** `GET http://127.0.0.1:29100/`：不依赖扩展，扩展没装 / 没连上时也能看；无 Token，只展示版本与连接状态。
+- **MCP**：`initialize` 的 `instructions` 带三方版本摘要；新工具 `plugin_check_version`；已知不匹配时每次工具结果末尾追加一条 `⚠ 版本警告`（`content[0]` 仍是原信封）。
+
+| 场景 | `match` | 处理 |
+| --- | --- | --- |
+| 源码更新、桥接已重建重启、扩展未重载（≥ 0.5.0） | `extension_outdated` | 桥接自动重载，几秒后 `ok` |
+| 磁盘源码仍是旧版 | 自动重载一次后仍 `extension_outdated` | `git pull` 后到 `chrome://extensions` 重载，或重新「加载已解压的扩展程序」 |
+| 扩展 < 0.5.0 | `extension_too_old`，命令全部 `2105` | 人工到 `chrome://extensions` 重载 / 重装 |
+| 扩展已重载、桥接二进制未重建 | `bridge_outdated`，受管 Tab 标题「⚠桥接过旧」 | `go build -o /tmp/gowebplugin ./chrome_plugin_none_cdp/cmd/gowebplugin` 后重启桥接 |
+| 桥接已重启、MCP 二进制未替换 | `plugin_check_version` 的 `mcp_matches_bridge=false`，工具结果带警告 | 替换 MCP 二进制并重启 Agent / MCP 客户端 |
 
 ## 5. 人工等待
 
@@ -405,9 +436,11 @@ MCP 客户端配置示例（路径按实际替换）：
 }
 ```
 
-工具：`plugin_status`、`plugin_list_pages`、`plugin_new_page`、`plugin_control_page`、`plugin_look_page`、`plugin_close_page`、`plugin_close_all_pages`、`plugin_wait_human`。
+工具：`plugin_status`、`plugin_check_version`、`plugin_list_pages`、`plugin_new_page`、`plugin_control_page`、`plugin_look_page`、`plugin_close_page`、`plugin_close_all_pages`、`plugin_wait_human`。
 
 MCP 工具调用并发执行，长人工等待不阻塞 `ping` 或 `notifications/cancelled`。截图为 MCP `image` content，不会只作为大段 base64 文本返回。
+
+**版本匹配（≥ 0.8.0）**：`initialize` 的 `serverInfo.version` 是 MCP 二进制版本，`instructions` 带桥接 / 扩展的实时版本摘要与 `2105` 处理指引；`plugin_check_version` 返回 `{mcp_version, bridge_version, extension_version, match, compatible, hint, status_page, mcp_matches_bridge}`，管线开工前先调它。MCP 二进制与桥接版本不一致、或桥接 / 扩展不匹配时，每次工具结果末尾追加一条 `⚠ 版本警告` 文本（`content[0]` 仍是原信封）；MCP 只提醒不拦截，门禁在桥接。
 
 ## 7. 安全与限制
 
@@ -424,14 +457,15 @@ MCP 工具调用并发执行，长人工等待不阻塞 `ping` 或 `notification
 ## 8. 测试
 
 ```bash
-go test -race ./chrome_plugin_none_cdp/...
+go test -race ./chrome_plugin_none_cdp/...          # 含 bridge/compat_test.go：版本判定矩阵、命令门禁、自动重载只发一次、诊断页
 node --check chrome_plugin_none_cdp/service_worker.js
+node --check chrome_plugin_none_cdp/version.js
 node --check chrome_plugin_none_cdp/page_operation.js
 node --check chrome_plugin_none_cdp/options.js
 node --check chrome_plugin_none_cdp/record_capture.js
 node --check chrome_plugin_none_cdp/record_offscreen.js
 node --check chrome_plugin_none_cdp/record_worker.js
-node --test chrome_plugin_none_cdp/tests/service_worker.test.js   # Service Worker 行为测试（chrome.* 与 WebSocket 用桩替换，含录制 / 授权 / 不可达站点 / 空闲计时）
+node --test chrome_plugin_none_cdp/tests/service_worker.test.js   # Service Worker 行为测试（chrome.* 与 WebSocket 用桩替换，含录制 / 授权 / 不可达站点 / 空闲计时 / 版本匹配提示），需 Node ≥ 18
 ```
 
 真实网站用例、测试配置、Token、截图和采集结果必须放在子工程外。仓库测试不依赖真实 Chrome。

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 )
 
 const mcpProtocolVersion = "2025-03-26"
@@ -136,8 +137,8 @@ func handleMCPRequest(ctx context.Context, client *Client, req mcpRequest) mcpRe
 		response.Result = map[string]any{
 			"protocolVersion": mcpProtocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
-			"serverInfo":      map[string]any{"name": "gowebplugin-none-cdp", "version": ExtensionVersion},
-			"instructions":    "Controls a user-visible Chrome through the MV3 extension, without CDP. Login, CAPTCHA and identity checks require manual completion; use plugin_wait_human.",
+			"serverInfo":      map[string]any{"name": "gowebplugin-none-cdp", "version": client.Version},
+			"instructions":    mcpInstructions(ctx, client),
 		}
 	case "ping":
 		response.Result = map[string]any{}
@@ -147,6 +148,12 @@ func handleMCPRequest(ctx context.Context, client *Client, req mcpRequest) mcpRe
 		var params toolCallParams
 		if err := json.Unmarshal(req.Params, &params); err != nil || params.Name == "" {
 			response.Error = &mcpError{Code: -32602, Message: "invalid tools/call params"}
+			break
+		}
+		if params.Name == "plugin_check_version" {
+			report := client.VersionReport(ctx)
+			raw, _ := json.Marshal(report)
+			response.Result = map[string]any{"content": []map[string]any{{"type": "text", "text": string(raw)}}, "isError": false}
 			break
 		}
 		path, ok := toolPaths[params.Name]
@@ -160,8 +167,16 @@ func handleMCPRequest(ctx context.Context, client *Client, req mcpRequest) mcpRe
 		if err != nil {
 			envelope = Envelope{Code: CodeExtensionDisconnected, Message: err.Error()}
 		}
+		content := mcpToolContent(params, envelope)
+		// 已知版本不匹配时每次结果都带警告（content[0] 仍是原信封）：Agent 不查 status 也能看见。
+		// plugin_status 自己就带 version_match，不重复。
+		if params.Name != "plugin_status" {
+			if warning := client.VersionWarning(ctx, versionCacheTTL); warning != "" {
+				content = append(content, map[string]any{"type": "text", "text": warning})
+			}
+		}
 		response.Result = map[string]any{
-			"content": mcpToolContent(params, envelope),
+			"content": content,
 			"isError": envelope.Code != CodeOK,
 		}
 	case "shutdown":
@@ -170,6 +185,30 @@ func handleMCPRequest(ctx context.Context, client *Client, req mcpRequest) mcpRe
 		response.Error = &mcpError{Code: -32601, Message: "method not found"}
 	}
 	return response
+}
+
+// mcpInstructions 是 initialize 下发的 Agent 指引：版本匹配的处理方式 + 当前三方版本的实时摘要。
+func mcpInstructions(ctx context.Context, client *Client) string {
+	instructions := "Controls a user-visible Chrome through the MV3 extension, without CDP. " +
+		"Login, CAPTCHA and identity checks require manual completion; use plugin_wait_human. " +
+		"VERSION MATCHING: call plugin_check_version before a pipeline; code 2105 means the Chrome extension, " +
+		"bridge or MCP binary do not match - stop and follow data.hint verbatim (reload the extension at " +
+		"chrome://extensions or POST /v1/extension/reload; rebuild the bridge or restart the MCP client when they lag)."
+	reportCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	report := client.VersionReport(reportCtx)
+	if match, _ := report["match"].(string); match == "bridge_unreachable" {
+		return instructions + " Bridge is not reachable right now; start gowebplugin first."
+	}
+	summary := fmt.Sprintf(" Versions: mcp=%s bridge=%s extension=%s match=%s", report["mcp_version"], report["bridge_version"],
+		report["extension_version"], report["match"])
+	if report["mcp_matches_bridge"] == false {
+		summary += " (MCP binary differs from the bridge: replace gowebplugin and restart the MCP client)"
+	}
+	if hint, _ := report["hint"].(string); hint != "" {
+		summary += " " + hint
+	}
+	return instructions + summary
 }
 
 func mcpToolContent(params toolCallParams, envelope Envelope) []map[string]any {
@@ -224,6 +263,7 @@ func toolDefinitions() []map[string]any {
 	pageID := stringProp("Opaque ext_<tab_id> returned by plugin_list_pages or plugin_new_page")
 	return []map[string]any{
 		{"name": "plugin_status", "description": "Check whether the non-CDP Chrome extension is connected.", "inputSchema": object(map[string]any{})},
+		{"name": "plugin_check_version", "description": "Check that the MCP binary, the bridge and the Chrome extension come from the same version. Call it before a pipeline; on a mismatch follow hint verbatim (reload the extension at chrome://extensions or POST /v1/extension/reload, rebuild the bridge, or restart the MCP client).", "inputSchema": object(map[string]any{})},
 		{"name": "plugin_list_pages", "description": "List HTTP/HTTPS tabs available through the Chrome extension.", "inputSchema": object(map[string]any{})},
 		{"name": "plugin_new_page", "description": "Open a new visible Chrome tab without using CDP.", "inputSchema": object(map[string]any{
 			"url": stringProp("HTTP or HTTPS URL"), "active": map[string]any{"type": "boolean"}, "timeout_ms": map[string]any{"type": "integer", "minimum": 1000},

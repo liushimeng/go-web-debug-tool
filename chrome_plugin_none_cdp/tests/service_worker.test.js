@@ -133,7 +133,17 @@ function createHarness(shared = {}) {
 
   const listener = () => ({ addListener() {} });
   const tabRemovedListeners = [];
+  // chrome.runtime.onMessage 监听器：选项页消息（bridge_status / extension_reload / open_extensions_page）经它进入 Service Worker
+  const runtimeMessageListeners = [];
+  // chrome.action 调用记录：工具栏角标 / 标题
+  const actionCalls = [];
   const chrome = {
+    action: {
+      onClicked: listener(),
+      setBadgeText(details) { actionCalls.push({ api: "setBadgeText", ...details }); return Promise.resolve(); },
+      setBadgeBackgroundColor(details) { actionCalls.push({ api: "setBadgeBackgroundColor", ...details }); return Promise.resolve(); },
+      setTitle(details) { actionCalls.push({ api: "setTitle", ...details }); return Promise.resolve(); },
+    },
     storage: {
       local: {
         async get(keys) {
@@ -153,7 +163,7 @@ function createHarness(shared = {}) {
       reload: () => { reloads.count += 1; },
       onStartup: listener(),
       onInstalled: listener(),
-      onMessage: listener(),
+      onMessage: { addListener(fn) { runtimeMessageListeners.push(fn); } },
       async getContexts() { return harness.offscreenDoc ? [{ contextType: "OFFSCREEN_DOCUMENT" }] : []; },
       async sendMessage(message) {
         harness.offscreenMessages = harness.offscreenMessages || [];
@@ -209,6 +219,8 @@ function createHarness(shared = {}) {
         return snapshot(tab);
       },
       async create({ url = "about:blank", active = true } = {}) {
+        harness.createdURLs = harness.createdURLs || [];
+        harness.createdURLs.push(url);
         // 新建标签页的文档尚未提交：url 为空，目标地址只在 pendingUrl 里（与真实 Chrome 一致）
         const tab = {
           id: nextTabID++, url: "", status: "complete", title: "", active, windowId: 1,
@@ -281,6 +293,7 @@ function createHarness(shared = {}) {
         const request = args[0];
         if (func.name === "pageOperation") {
           tab.injections = (tab.injections || 0) + 1;
+          if (request.op === "badge") tab.badgeRequests = [...(tab.badgeRequests || []), request];
           if (typeof request.op === "string" && request.op.startsWith("fetch")) {
             // fetch 系列跑真实的 pageOperation（page_operation.js 已随 Service Worker 载入沙箱），
             // 页面里的 location / fetch 由各用例在 context 上替换
@@ -315,6 +328,7 @@ function createHarness(shared = {}) {
     tabs, store, sockets, plans, removed, reloads, command: null, context: null,
     captures: 0, captureData: Buffer.from([1, 2, 3, 4]).toString("base64"), captureError: "",
     offscreenDoc: null, offscreenClosed: 0, offscreenMessages: [], streamRequests: [],
+    runtimeMessageListeners, actionCalls, createdURLs: [],
     dispose: () => {
       for (const timer of timers) {
         clearTimeout(timer);
@@ -372,12 +386,19 @@ const plain = (value) => JSON.parse(JSON.stringify(value));
 const tabNumberOf = (pageID) => Number(pageID.slice(4));
 const listedPages = async (harness) => plain((await harness.command("list")).pages);
 
+// 版本匹配的 hello_ok：默认按「桥接与扩展同版本」应答，需要测试不匹配的用例自己发带字段的 hello_ok
+const matchingHelloOK = (overrides = {}) => JSON.stringify({
+  type: "hello_ok", extension_id: "testextensionid", bridge_version: JSON.parse(read("manifest.json")).version,
+  protocol_version: 1, min_extension_version: "0.5.0", version_match: "ok", compatible: true, reload_advised: false, hint: "",
+  ...overrides,
+});
+
 async function bridgeReady(harness) {
   for (let round = 0; round < 200 && !harness.sockets.length; round += 1) await sleep(10);
   const socket = harness.sockets[0];
   assert.ok(socket, "service worker did not connect to the bridge");
   await sleep(0);
-  socket.onmessage({ data: JSON.stringify({ type: "hello_ok" }) });
+  socket.onmessage({ data: matchingHelloOK() });
   return socket;
 }
 
@@ -989,4 +1010,93 @@ test("recording: closing the managed tab ends the recording", async () => {
   assert.equal(ends[0].reason, "tab_closed");
   const failed = await outcome(harness.command("stop_recording", {}, pageID));
   assert.equal(failed.error.code, 2104);
+});
+
+// ---- 版本匹配：hello 上报协议与能力；hello_ok 的匹配结果提示到选项页、工具栏角标与受管 Tab 标题 ----
+
+test("version: hello reports the manifest version, the protocol version and a capability list covering every command", async () => {
+  const harness = createHarness();
+  const socket = await bridgeReady(harness);
+  const hello = socket.sent.find((message) => message.type === "hello");
+  assert.equal(hello.extension_version, JSON.parse(read("manifest.json")).version);
+  assert.equal(hello.protocol_version, 1);
+  const capabilities = new Set(hello.capabilities);
+  // 分派表的每个键、每个 look info 都要上报，桥接才不会把扩展认识的命令当成不认识
+  const dispatched = await vm.runInContext("Object.keys(pageCommands)", harness.context);
+  for (const action of dispatched) assert.ok(capabilities.has(action), `capability list misses action ${action}`);
+  const infos = await vm.runInContext("LOOK_INFOS", harness.context);
+  for (const info of infos) assert.ok(capabilities.has(`look:${info}`), `capability list misses look:${info}`);
+  assert.ok(capabilities.has("look:screenshot") && capabilities.has("record"));
+  assert.equal(harness.store.bridge_version_status.match, "ok", "a matching hello_ok must be recorded as ok");
+  assert.deepEqual(harness.actionCalls.find((call) => call.api === "setBadgeText"), { api: "setBadgeText", text: "" });
+});
+
+test("version: an outdated extension is flagged on the toolbar, in storage and on every managed tab title", async () => {
+  const harness = createHarness();
+  const socket = await bridgeReady(harness);
+  const pageID = await openHealthy(harness);
+  const tab = harness.tabs.get(tabNumberOf(pageID));
+  assert.equal(tab.badgeRequests.at(-1).params.notice, "", "a matching bridge leaves the title prefix unchanged");
+  socket.onmessage({ data: matchingHelloOK({
+    bridge_version: "0.9.0", version_match: "extension_outdated", compatible: true, reload_advised: true,
+    hint: "Chrome 插件版本过旧：扩展 0.8.0 低于桥接 0.9.0。",
+  }) });
+  for (let round = 0; round < 100 && tab.badgeRequests.at(-1).params.notice !== "插件过旧"; round += 1) await sleep(10);
+  assert.equal(harness.store.bridge_version_status.match, "extension_outdated");
+  assert.equal(harness.store.bridge_version_status.bridge_version, "0.9.0");
+  assert.equal(harness.store.bridge_version_status.extension_version, "0.8.0");
+  assert.equal(harness.store.bridge_version_status.reload_advised, true);
+  // 受管 Tab 的标题前缀带上提示；之后每次重新打标（标题变化）都带着它
+  assert.equal(tab.badgeRequests.at(-1).params.notice, "插件过旧");
+  socket.onmessage({ data: JSON.stringify({ type: "command", id: "cmd-badge", action: "list" }) });
+  await sleep(50);
+  assert.equal(tab.badgeRequests.at(-1).params.notice, "插件过旧");
+  // 工具栏红色「!」角标与说明
+  assert.deepEqual(harness.actionCalls.filter((call) => call.api === "setBadgeText").at(-1), { api: "setBadgeText", text: "!" });
+  const title = harness.actionCalls.filter((call) => call.api === "setTitle").at(-1).title;
+  assert.match(title, /插件过旧.*0\.8\.0.*0\.9\.0/);
+  // 扩展自己不重载：重载由桥接发 extension_reload 命令（或选项页按钮）触发
+  assert.equal(harness.reloads.count, 0);
+  // 恢复匹配后提示清除
+  socket.onmessage({ data: matchingHelloOK() });
+  for (let round = 0; round < 100 && tab.badgeRequests.at(-1).params.notice !== ""; round += 1) await sleep(10);
+  assert.equal(tab.badgeRequests.at(-1).params.notice, "");
+  assert.equal(harness.store.bridge_version_status.match, "ok");
+  assert.deepEqual(harness.actionCalls.filter((call) => call.api === "setBadgeText").at(-1), { api: "setBadgeText", text: "" });
+});
+
+test("version: a bridge without version fields is older than the extension and is reported as bridge_outdated", async () => {
+  const harness = createHarness();
+  const socket = await bridgeReady(harness);
+  const pageID = await openHealthy(harness);
+  const tab = harness.tabs.get(tabNumberOf(pageID));
+  socket.onmessage({ data: JSON.stringify({ type: "hello_ok" }) });
+  for (let round = 0; round < 100 && tab.badgeRequests.at(-1).params.notice !== "桥接过旧"; round += 1) await sleep(10);
+  const status = harness.store.bridge_version_status;
+  assert.equal(status.match, "bridge_outdated");
+  assert.equal(status.bridge_version, "");
+  assert.match(status.hint, /go build/);
+  assert.equal(tab.badgeRequests.at(-1).params.notice, "桥接过旧");
+  assert.match(harness.actionCalls.filter((call) => call.api === "setTitle").at(-1).title, /桥接过旧/);
+  assert.equal(harness.reloads.count, 0);
+});
+
+test("version: options page messages reload the extension, open chrome://extensions and expose the version status", async () => {
+  const harness = createHarness();
+  const socket = await bridgeReady(harness);
+  socket.onmessage({ data: matchingHelloOK({ version_match: "extension_too_old", compatible: false, hint: "请在 chrome://extensions 重新加载。" }) });
+  await sleep(20);
+  const send = (message) => new Promise((resolve) => {
+    for (const listener of harness.runtimeMessageListeners) listener(message, {}, resolve);
+  });
+  const status = await send({ type: "bridge_status" });
+  assert.equal(status.version_status.match, "extension_too_old");
+  assert.equal(status.socket_connected, true);
+  const reloaded = await send({ type: "extension_reload" });
+  assert.deepEqual(plain(reloaded), { reloading: true });
+  await sleep(400);
+  assert.equal(harness.reloads.count, 1);
+  const opened = await send({ type: "open_extensions_page" });
+  assert.equal(opened.opened, true);
+  assert.deepEqual(harness.createdURLs, ["chrome://extensions/"]);
 });

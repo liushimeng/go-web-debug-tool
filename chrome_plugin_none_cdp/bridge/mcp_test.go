@@ -18,7 +18,7 @@ func TestMCPInitializeListAndCall(t *testing.T) {
 		if r.URL.Path != "/v1/status" || r.Header.Get("Authorization") != "Bearer test-token" {
 			t.Errorf("unexpected request: %s %s", r.URL.Path, r.Header.Get("Authorization"))
 		}
-		writeOK(w, map[string]any{"extension_connected": true})
+		writeOK(w, versionStatusData(ExtensionVersion, ExtensionVersion, MatchOK))
 	}))
 	defer backend.Close()
 	client := NewClient(backend.URL, "test-token")
@@ -49,12 +49,26 @@ func TestMCPInitializeListAndCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = outputWriter.Close()
+	var init mcpResponse
+	if err := json.Unmarshal([]byte(lines[0]), &init); err != nil {
+		t.Fatal(err)
+	}
+	initResult := init.Result.(map[string]any)
+	if initResult["serverInfo"].(map[string]any)["version"] != ExtensionVersion {
+		t.Fatalf("initialize serverInfo = %#v", initResult["serverInfo"])
+	}
+	// initialize 的指引带版本匹配的实时摘要：MCP / 桥接 / 扩展 / match
+	for _, required := range []string{"plugin_check_version", "2105", "mcp=" + ExtensionVersion, "bridge=" + ExtensionVersion, "match=ok"} {
+		if !strings.Contains(initResult["instructions"].(string), required) {
+			t.Fatalf("initialize instructions miss %q: %s", required, initResult["instructions"])
+		}
+	}
 	var list mcpResponse
 	if err := json.Unmarshal([]byte(lines[1]), &list); err != nil {
 		t.Fatal(err)
 	}
 	result := list.Result.(map[string]any)
-	if len(result["tools"].([]any)) != 7 {
+	if len(result["tools"].([]any)) != 8 {
 		t.Fatalf("tool count = %d", len(result["tools"].([]any)))
 	}
 	var call mcpResponse
@@ -65,10 +79,97 @@ func TestMCPInitializeListAndCall(t *testing.T) {
 	if callResult["isError"] != false || !strings.Contains(callResult["content"].([]any)[0].(map[string]any)["text"].(string), "extension_connected") {
 		t.Fatalf("tool call = %#v", callResult)
 	}
+	// 匹配时工具结果不带多余的警告
+	if len(callResult["content"].([]any)) != 1 {
+		t.Fatalf("a matching bridge must not add warnings: %#v", callResult["content"])
+	}
+}
+
+// versionStatusBackend 模拟桥接 /v1/status 的版本字段；page 请求返回一个普通信封。
+func versionStatusBackend(t *testing.T, status map[string]any) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/status" {
+			writeOK(w, status)
+			return
+		}
+		writeOK(w, map[string]any{"page_id": "ext_7"})
+	}))
+}
+
+func versionStatusData(bridgeVersion, extensionVersion, match string) map[string]any {
+	return map[string]any{
+		"extension_connected": true, "extension_version": extensionVersion, "bridge_version": bridgeVersion,
+		"status_page":   "http://127.0.0.1:29100/",
+		"version_match": map[string]any{"match": match, "compatible": match != "extension_too_old", "hint": "Chrome 插件版本过旧：请在 chrome://extensions 重新加载。", "bridge_version": bridgeVersion, "min_extension_version": MinExtensionVersion, "protocol_version": ProtocolVersion},
+	}
+}
+
+func callTool(t *testing.T, client *Client, name string, args map[string]any) map[string]any {
+	t.Helper()
+	params, _ := json.Marshal(toolCallParams{Name: name, Arguments: args})
+	response := handleMCPRequest(context.Background(), client, mcpRequest{JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "tools/call", Params: params})
+	if response.Error != nil {
+		t.Fatalf("tools/call %s error = %#v", name, response.Error)
+	}
+	return response.Result.(map[string]any)
+}
+
+func toolTexts(t *testing.T, result map[string]any) []string {
+	t.Helper()
+	content := result["content"].([]map[string]any)
+	texts := make([]string, 0, len(content))
+	for _, item := range content {
+		texts = append(texts, item["text"].(string))
+	}
+	return texts
+}
+
+// plugin_check_version 汇总三方版本并给出匹配结论；MCP 与桥接版本不一致时普通工具结果追加警告。
+func TestMCPCheckVersionToolAndVersionWarning(t *testing.T) {
+	backend := versionStatusBackend(t, versionStatusData(ExtensionVersion, ExtensionVersion, MatchOK))
+	defer backend.Close()
+	client := NewClient(backend.URL, "test-token")
+	result := callTool(t, client, "plugin_check_version", nil)
+	var report map[string]any
+	if err := json.Unmarshal([]byte(toolTexts(t, result)[0]), &report); err != nil {
+		t.Fatal(err)
+	}
+	if result["isError"] != false || report["mcp_version"] != ExtensionVersion || report["match"] != MatchOK ||
+		report["mcp_matches_bridge"] != true || report["extension_version"] != ExtensionVersion || report["bridge_reachable"] != true {
+		t.Fatalf("version report = %#v", report)
+	}
+	if _, warned := report["warning"]; warned {
+		t.Fatalf("a matching setup must not carry a warning: %#v", report)
+	}
+
+	mismatch := versionStatusBackend(t, versionStatusData("0.7.0", "0.7.0", MatchExtensionOutdated))
+	defer mismatch.Close()
+	client = NewClient(mismatch.URL, "test-token")
+	result = callTool(t, client, "plugin_check_version", nil)
+	_ = json.Unmarshal([]byte(toolTexts(t, result)[0]), &report)
+	if report["mcp_matches_bridge"] != false || report["match"] != MatchExtensionOutdated || !strings.Contains(report["warning"].(string), "MCP 进程") {
+		t.Fatalf("mismatch report = %#v", report)
+	}
+	texts := toolTexts(t, callTool(t, client, "plugin_new_page", map[string]any{"url": "https://example.org/"}))
+	if len(texts) != 2 || !strings.Contains(texts[0], "ext_7") || !strings.Contains(texts[1], "版本警告") {
+		t.Fatalf("a tool call under a version mismatch must append exactly one warning: %#v", texts)
+	}
+	// 桥接不可达：report 如实说明，不误报 match
+	client = NewClient("http://127.0.0.1:1", "test-token")
+	result = callTool(t, client, "plugin_check_version", nil)
+	_ = json.Unmarshal([]byte(toolTexts(t, result)[0]), &report)
+	if report["bridge_reachable"] != false || report["match"] != "bridge_unreachable" {
+		t.Fatalf("unreachable report = %#v", report)
+	}
 }
 
 func TestMCPScreenshotUsesImageContent(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/status" {
+			writeOK(w, versionStatusData(ExtensionVersion, ExtensionVersion, MatchOK))
+			return
+		}
 		writeOK(w, map[string]any{"mime_type": "image/png", "data": "BASE64PNG", "url": "https://example.com"})
 	}))
 	defer backend.Close()

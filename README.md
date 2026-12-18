@@ -74,6 +74,9 @@ RESTful 接口,完成页面浏览、调试与自动化采集。
 插件安装、独立 MCP 和接口文档见
 [`chrome_plugin_none_cdp/README.md`](./chrome_plugin_none_cdp/README.md)，完整设计见
 [`20261130_144451_chrome_plugin_none_cdp_solution.md`](./20261130_144451_chrome_plugin_none_cdp_solution.md)。
+**版本匹配（插件 0.8.0）**：扩展靠人工在 `chrome://extensions` 重载，桥接 / MCP 靠脚本重建，三方版本会漂移。桥接按 hello 上报的
+版本 / 协议 / 能力判定 `version_match`，不匹配时旧扩展不认识的命令直接返回 `2105`（`data.hint` 是处理步骤），扩展 ≥ 0.5.0 时自动重载一次；
+Chrome 侧在选项页、工具栏角标与每个受管 Tab 标题上提示；`GET http://127.0.0.1:29100/` 是不依赖扩展的诊断页。见 [`docs/EXTENSION_VERSION_MATCH.md`](./docs/EXTENSION_VERSION_MATCH.md)。
 
 ---
 
@@ -215,6 +218,7 @@ Chrome 子进程组完全隔离(详见 [`docs/MULTI_INSTANCE.md`](./docs/MULTI_I
 | [`docs/INDEX.md`](./docs/INDEX.md) | 知识库总目录(架构 / 生命周期 / 反检测 / 重连 / 多实例) |
 | [`docs/SCREENSHOT_WEB.md`](./docs/SCREENSHOT_WEB.md) | 浏览器直开截图与截图画廊(`GET /Screenshot`、`GET /Screenshots`) |
 | [`docs/RECORDING.md`](./docs/RECORDING.md) | CDP / 非 CDP 插件网页操作录制：参数、授权、降级、错误码与示例 |
+| [`docs/EXTENSION_VERSION_MATCH.md`](./docs/EXTENSION_VERSION_MATCH.md) | 插件版本匹配：桥接 / MCP / 扩展三方对齐、`2105` 门禁、自动重载、Chrome 侧提示与升级流程 |
 | [`chrome_plugin_none_cdp/README.md`](./chrome_plugin_none_cdp/README.md) | **非 CDP 插件模式**：日常 Chrome、受管 Tab、独立 MCP、人工等待 |
 
 ---

@@ -1,6 +1,9 @@
 package bridge
 
-const ExtensionVersion = "0.7.0"
+// ExtensionVersion 是插件模式的版本号：桥接、MCP 进程与 MV3 扩展（manifest.json）三方必须一致。
+// 运行期由 compat.go 的 MatchVersion 比对浏览器里实际加载的扩展版本，不一致时命令被拒（2105）
+// 并在所有提示面上给出处理步骤；bridge/manifest_test.go 断言磁盘上的 manifest 与此一致。
+const ExtensionVersion = "0.8.0"
 
 const (
 	CodeOK                    = 0
@@ -25,6 +28,9 @@ const (
 	// CodeRecordingFailed 录制专用失败：会话不存在/冲突、采集失败、合成失败、输出目录不可写。
 	// 与根工程 CDP 模式同号，客户端可以共用一套错误处理。
 	CodeRecordingFailed = 2104
+	// CodeExtensionVersionMismatch 版本不匹配：浏览器里运行的扩展与桥接 / 协议不一致，或该扩展版本
+	// 不认识这条命令。命令在桥接就被拒绝，不会发给扩展；data 带处理步骤（hint）与诊断页地址。
+	CodeExtensionVersionMismatch = 2105
 )
 
 // Envelope is shared by the REST API and the MCP HTTP client.
