@@ -172,3 +172,29 @@ func TestVersionComparisonAndFetchBodyDetection(t *testing.T) {
 		}
 	}
 }
+
+// challenge_status 是 fetch 的可选参数（0.8.2），按设计不做参数级门禁：落后一版的扩展照旧收到命令、
+// 忽略该参数（返回不带 warmup_* 字段的原始响应），桥接的自动重载随后让它对齐。0.6.0 的参数级门禁不受影响。
+func TestChallengeStatusIsNotGatedPerParam(t *testing.T) {
+	params := map[string]any{"info": "fetch", "url": "/explore/all", "challenge_status": []any{float64(405)}}
+	for _, m := range []VersionMatch{
+		MatchVersion("0.8.1", ProtocolVersion, []string{"list", "look:fetch"}), // 上报能力清单的旧扩展
+		MatchVersion("0.8.1", ProtocolVersion, nil),                            // 不上报能力清单：查内置表（look:fetch 自 0.5.1）
+		MatchVersion(ExtensionVersion, ProtocolVersion, nil),
+	} {
+		if m.Match != MatchExtensionOutdated && m.Match != MatchOK {
+			t.Fatalf("unexpected match %s", m.Match)
+		}
+		if err := m.CheckCommand("look", params); err != nil {
+			t.Fatalf("a %s extension must still receive a fetch with challenge_status (it ignores the param): %v", m.Match, err)
+		}
+	}
+	if err := MatchVersion("0.5.1", 1, nil).CheckCommand("look", params); err != nil {
+		t.Fatalf("challenge_status alone must not raise the fetch requirement: %v", err)
+	}
+	// 与 0.6.0 参数同时出现时仍按原规则要求 0.6.0
+	err := MatchVersion("0.5.1", 1, nil).CheckCommand("look", map[string]any{"info": "fetch", "method": "POST", "challenge_status": []any{float64(405)}})
+	if err == nil || err.RequiredVersion != "0.6.0" {
+		t.Fatalf("fetch with body params must still require 0.6.0, got %#v", err)
+	}
+}

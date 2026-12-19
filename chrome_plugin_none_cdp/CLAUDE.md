@@ -37,8 +37,8 @@ MCP Client ──stdio JSON-RPC┤
 
 | 文件 | 职责 |
 |------|------|
-| `manifest.json` | MV3 清单（0.8.1，带固定 `key`，扩展 ID 与加载路径无关）。权限 `tabs/scripting/storage/tabGroups/activeTab/offscreen/tabCapture`；**无 `debugger`、无常驻 content scripts、无 web_accessible_resources** |
-| `service_worker.js` | WebSocket、受管标签集合、红色标签组、按需注入、导航与取消（含错误页失败信号 `2004`）、全页截图的滚动分段采集；命令分派表 `pageCommands` 派生 hello 的能力清单；`hello_ok` 的版本匹配结果驱动工具栏角标与受管 Tab 标题提示 |
+| `manifest.json` | MV3 清单（0.8.2，带固定 `key`，扩展 ID 与加载路径无关）。权限 `tabs/scripting/storage/tabGroups/activeTab/offscreen/tabCapture`；**无 `debugger`、无常驻 content scripts、无 web_accessible_resources** |
+| `service_worker.js` | WebSocket、受管标签集合、红色标签组、按需注入、导航与取消（含错误页失败信号 `2004`）、全页截图的滚动分段采集、fetch 挑战预热（`challenge_status`：导航一次 + 重发一次）；命令分派表 `pageCommands` 派生 hello 的能力清单；`hello_ok` 的版本匹配结果驱动工具栏角标与受管 Tab 标题提示 |
 | `version.js` | 扩展 ↔ 桥接协议常量 `EXTENSION_PROTOCOL_VERSION`，与 `bridge/compat.go` 一致（`bridge/manifest_test.go` 断言） |
 | `record_capture.js` | 录制会话：`tab_capture` / `visible_tab` / `synthetic`、activeTab 授权、隐私检查与帧回传 |
 | `record_offscreen.html` / `record_offscreen.js` | 持有 tab capture 流并把 track 交给 Worker；Worker 不可用时本页回退 |
@@ -91,7 +91,7 @@ REST：`GET /`（诊断页，无 Token）、`/v1/status`、`/v1/pages/list`、`/
 
 **版本匹配（≥ 0.8.0，方案见 [`../docs/EXTENSION_VERSION_MATCH.md`](../docs/EXTENSION_VERSION_MATCH.md)）**：桥接是权威——hello 上报扩展版本 / 协议 / 能力清单，`/v1/status` 的 `version_match.match`（`ok` / `extension_outdated` / `extension_too_old` / `bridge_outdated` / `protocol_mismatch` / `unknown` / `disconnected`）与 `hint`（中文处理步骤）。不匹配时旧扩展不认识的命令不出桥接，直接 `2105`（`data.reason` / `data.hint` / `data.status_page`）；`list` / `close` / `close_tab` / `close_all` 永远放行。扩展 ≥ 0.5.0 但落后于桥接时桥接自动发一次 `extension_reload`（`auto_reload_outdated_extension`，默认开；在途命令 `2100`）。Chrome 侧提示（扩展 ≥ 0.8.0）：选项页横幅 + 处理步骤 + 一键重载、工具栏红色 `!` 角标、受管 Tab 标题 `GoWebDebugTool ⚠插件过旧 | …`（或 `⚠桥接过旧` / `⚠版本不匹配`）与橙色 `!` 图标；旧扩展没有这些界面，靠 `GET http://127.0.0.1:29100/` 诊断页与 Agent 转告。**Agent 处理**：`2105` 不重试——原文转告 `data.hint`、停下等用户；MCP 开工前先调 `plugin_check_version`，工具结果末尾出现 `⚠ 版本警告` 时同样停下。
 
-**同源取数 / 下载（≥ 0.5.1；≥ 0.6.0 支持带请求体）**：`look info=fetch` 在隔离世界里用固定函数发同源请求（默认 GET；`method` / `body` / `content_type` / `headers` 可发 POST / PUT / PATCH / DELETE + JSON，`response_headers` 带回分页游标与限流头；文本或 base64 分片的二进制，`fetch_chunk` 取片、`fetch_clear` 清除），不依赖字符串求值，页面 CSP 禁止 `unsafe-eval` 时照常可用；只允许同源地址，正文上限 800 万字符。受管页很重（`load` 迟迟不触发）时同源请求会被页面自己的资源请求排队饿死，改用同源的轻量地址做受管页。
+**同源取数 / 下载（≥ 0.5.1；≥ 0.6.0 支持带请求体）**：`look info=fetch` 在隔离世界里用固定函数发同源请求（默认 GET；`method` / `body` / `content_type` / `headers` 可发 POST / PUT / PATCH / DELETE + JSON，`response_headers` 带回分页游标与限流头；文本或 base64 分片的二进制，`fetch_chunk` 取片、`fetch_clear` 清除），不依赖字符串求值，页面 CSP 禁止 `unsafe-eval` 时照常可用；只允许同源地址，正文上限 800 万字符。受管页很重（`load` 迟迟不触发）时同源请求会被页面自己的资源请求排队饿死，改用同源的轻量地址做受管页。**挑战预热（≥ 0.8.2）**：`challenge_status: [405]` 这类状态码数组由调用方指定「算挑战」的响应；命中时受管 Tab 导航到该地址一次（瑞数 / nox 等反爬只在整个页导航时跑挑战脚本、种 cookie），再原样重发一次 `fetch`，结果带 `warmup_navigated` / `first_status`；导航失败返回首次响应 + `warmup_error`。最多一次，不循环；不传时行为不变。
 
 **改了扩展脚本后**：重建桥接后调用 `POST /v1/extension/reload`，扩展自行重载并重连（需当前运行的扩展已是 ≥ 0.5.0；在途命令以 `2100` 失败，调用方按需重试）。`/v1/status` 的 `extension_version` 应随之变成新版本号；浏览器里加载的扩展版本低于 `bridge_version` 时状态里带 `extension_outdated: true`（Chrome 重启前一直是旧版，需到 `chrome://extensions` 重新加载）。
 

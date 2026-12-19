@@ -852,6 +852,199 @@ test("fetch inspection reports the response head of a refused request and keeps 
   assert.equal(big.text.length, 1000000);
 });
 
+// ---- look info=fetch + challenge_status：挑战预热（导航一次、重发一次，不循环；≥ 0.8.2）----
+
+// 瑞数 / nox 类反爬对直接 fetch 的回应：405 + 只含 JS 挑战的小 HTML
+const CHALLENGE_HTML = "<html><script>challenge</script></html>";
+const challengeResponse = (url) => ({
+  ok: false, status: 405, url,
+  headers: { get: () => "text/html", entries: () => [] },
+  text: async () => CHALLENGE_HTML,
+});
+const listResponse = (url) => ({
+  ok: true, status: 200, url,
+  headers: { get: () => "text/html", entries: () => [] },
+  text: async () => "<html>list</html>",
+});
+// 导航到列表地址后正常落页（50 ms），并记录每次导航的目标
+function planHealthyNavigate(harness, navigations) {
+  harness.plans.navigate = (url) => {
+    navigations.push(url);
+    return healthyPage(url, "List", "doc-after-challenge", 50);
+  };
+}
+
+test("fetch challenge_status: a 405 challenge navigates once and the retried fetch is returned with warmup_navigated", async () => {
+  const harness = createHarness();
+  const pageID = await openHealthy(harness);
+  const navigations = [];
+  planHealthyNavigate(harness, navigations);
+  const target = new URL("/explore/all", HEALTHY).href;
+  let calls = 0;
+  harness.context.fetch = async (url) => {
+    calls += 1;
+    return calls === 1 ? challengeResponse(url) : listResponse(url);
+  };
+  const result = await harness.command("look", {
+    info: "fetch", url: "/explore/all", as_text: true, credentials: "same-origin", challenge_status: [405],
+  }, pageID);
+  assert.equal(calls, 2, "the fetch must run exactly twice");
+  assert.deepEqual(navigations, [target], "the tab must navigate to the fetch URL exactly once");
+  assert.equal(harness.tabs.get(tabNumberOf(pageID)).url, target);
+  assert.deepEqual(plain(result), {
+    ok: true, status: 200, content_type: "text/html", url: target, text: "<html>list</html>", truncated: false,
+    warmup_navigated: true, first_status: 405,
+  });
+});
+
+test("fetch without challenge_status never navigates and returns the challenge response exactly as before", async () => {
+  const harness = createHarness();
+  const pageID = await openHealthy(harness);
+  const navigations = [];
+  planHealthyNavigate(harness, navigations);
+  let calls = 0;
+  harness.context.fetch = async (url) => {
+    calls += 1;
+    return challengeResponse(url);
+  };
+  const result = await harness.command("look", { info: "fetch", url: "/explore/all", as_text: true }, pageID);
+  assert.equal(calls, 1);
+  assert.deepEqual(navigations, []);
+  assert.deepEqual(plain(result), {
+    ok: false, status: 405, content_type: "text/html", url: new URL("/explore/all", HEALTHY).href, error_text: CHALLENGE_HTML,
+  });
+});
+
+test("fetch challenge_status only triggers on a listed status; empty, non-array or non-integer values are ignored", async () => {
+  const harness = createHarness();
+  const pageID = await openHealthy(harness);
+  const navigations = [];
+  planHealthyNavigate(harness, navigations);
+  let status = 405;
+  let calls = 0;
+  harness.context.fetch = async (url) => {
+    calls += 1;
+    return status === 405 ? challengeResponse(url) : listResponse(url);
+  };
+  // 405 但列表里只有 403：不算挑战
+  const unlisted = await harness.command("look", { info: "fetch", url: "/explore/all", challenge_status: [403] }, pageID);
+  assert.equal(unlisted.status, 405);
+  assert.equal("warmup_navigated" in unlisted, false);
+  // 200 但列表里有 405：不导航
+  status = 200;
+  const healthy = await harness.command("look", { info: "fetch", url: "/explore/all", as_text: true, challenge_status: [405] }, pageID);
+  assert.equal(healthy.status, 200);
+  assert.equal(healthy.text, "<html>list</html>");
+  assert.equal("warmup_navigated" in healthy, false);
+  // 空数组 / 字符串 / 非整数 / null / 对象：等同没传
+  status = 405;
+  for (const value of [[], "405", [405.5], null, { code: 405 }]) {
+    const ignored = await harness.command("look", { info: "fetch", url: "/explore/all", challenge_status: value }, pageID);
+    assert.equal(ignored.status, 405, `challenge_status ${JSON.stringify(value)} must be ignored`);
+    assert.equal("warmup_navigated" in ignored, false, `challenge_status ${JSON.stringify(value)} must be ignored`);
+  }
+  assert.equal(calls, 7);
+  assert.deepEqual(navigations, []);
+});
+
+test("fetch challenge_status never triggers on a network error (status 0)", async () => {
+  const harness = createHarness();
+  const pageID = await openHealthy(harness);
+  const navigations = [];
+  planHealthyNavigate(harness, navigations);
+  harness.context.fetch = async () => {
+    throw new TypeError("Failed to fetch");
+  };
+  const result = await harness.command("look", { info: "fetch", url: "/explore/all", challenge_status: [0, 405] }, pageID);
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 0);
+  assert.match(result.error, /Failed to fetch/);
+  assert.equal("warmup_navigated" in result, false);
+  assert.deepEqual(navigations, []);
+});
+
+test("fetch challenge_status: a failed navigation keeps the first response unchanged and reports warmup_error", async () => {
+  const harness = createHarness();
+  const pageID = await openHealthy(harness);
+  // 导航落在 Chrome 错误页：navigate 以 2004 失败
+  harness.plans.navigate = (url) => errorPage(url, 100);
+  let calls = 0;
+  harness.context.fetch = async (url) => {
+    calls += 1;
+    return challengeResponse(url);
+  };
+  const target = new URL("/explore/all", HEALTHY).href;
+  const result = await harness.command("look", { info: "fetch", url: "/explore/all", response_headers: true, challenge_status: [405] }, pageID);
+  assert.equal(calls, 1, "no retry after a failed navigation");
+  assert.deepEqual(plain(result), {
+    ok: false, status: 405, content_type: "text/html", url: target, error_text: CHALLENGE_HTML, headers: {},
+    warmup_navigated: false, warmup_error: result.warmup_error,
+  });
+  assert.match(result.warmup_error, /^2004 navigate failed: the tab is showing Chrome's error page/);
+});
+
+test("fetch challenge_status: a navigation that does not commit within the timeout is reported as warmup_error", async () => {
+  const harness = createHarness();
+  const pageID = await openHealthy(harness);
+  // 导航一直没开始：标签页停在旧文档上直到超时（committed=false）
+  harness.plans.navigate = () => ({ keepStatus: true, steps: [{ after: 600000, status: "loading" }] });
+  let calls = 0;
+  harness.context.fetch = async (url) => {
+    calls += 1;
+    return challengeResponse(url);
+  };
+  const result = await harness.command("look", { info: "fetch", url: "/explore/all", timeout_ms: 400, challenge_status: [405] }, pageID);
+  assert.equal(calls, 1, "retrying against the old document would only return the challenge again");
+  assert.equal(result.status, 405);
+  assert.equal(result.error_text, CHALLENGE_HTML);
+  assert.equal(result.warmup_navigated, false);
+  assert.equal(result.warmup_error, "navigate did not commit within the timeout");
+});
+
+test("fetch challenge_status: a retry that answers 405 again is returned as is, after only one navigation", async () => {
+  const harness = createHarness();
+  const pageID = await openHealthy(harness);
+  const navigations = [];
+  planHealthyNavigate(harness, navigations);
+  const target = new URL("/explore/all", HEALTHY).href;
+  let calls = 0;
+  harness.context.fetch = async (url) => {
+    calls += 1;
+    return challengeResponse(url);
+  };
+  const result = await harness.command("look", { info: "fetch", url: "/explore/all", challenge_status: [405] }, pageID);
+  assert.equal(calls, 2, "exactly one retry, never a loop");
+  assert.deepEqual(navigations, [target]);
+  assert.deepEqual(plain(result), {
+    ok: false, status: 405, content_type: "text/html", url: target, error_text: CHALLENGE_HTML,
+    warmup_navigated: true, first_status: 405,
+  });
+});
+
+test("fetch challenge_status retries the identical request (method, body, headers, credentials preserved)", async () => {
+  const harness = createHarness();
+  const pageID = await openHealthy(harness);
+  const navigations = [];
+  planHealthyNavigate(harness, navigations);
+  const seen = [];
+  harness.context.fetch = async (url, init) => {
+    seen.push({ url, method: init.method, body: init.body, headers: init.headers, credentials: init.credentials });
+    return seen.length === 1 ? challengeResponse(url) : {
+      ok: true, status: 200, url, headers: { get: () => "application/json", entries: () => [] }, text: async () => "{\"items\":[1]}",
+    };
+  };
+  const result = await harness.command("look", {
+    info: "fetch", url: "/api/list", method: "POST", body: { page: 2 }, as_text: true,
+    headers: { Accept: "application/json" }, credentials: "same-origin", challenge_status: [405, 403],
+  }, pageID);
+  assert.equal(seen.length, 2);
+  assert.deepEqual(plain(seen[0]), plain(seen[1]));
+  assert.deepEqual(navigations, [new URL("/api/list", HEALTHY).href]);
+  assert.equal(result.text, "{\"items\":[1]}");
+  assert.equal(result.warmup_navigated, true);
+  assert.equal(result.first_status, 405);
+});
+
 // ---- 网页录制：start_recording / stop_recording / recording_status ----
 
 const socketMessages = (socket, type) => socket.sent.filter((message) => message.type === type);

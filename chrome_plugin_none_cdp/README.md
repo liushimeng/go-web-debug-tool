@@ -82,19 +82,19 @@ curl -X POST http://127.0.0.1:29100/v1/status \
   "data": {
     "extension_connected": true,
     "extension_id": "dmjbeokdnjmfaijgcalbplhceclaepgd",
-    "extension_version": "0.8.1",
-    "bridge_version": "0.8.1",
+    "extension_version": "0.8.2",
+    "bridge_version": "0.8.2",
     "status_page": "http://127.0.0.1:29100/",
     "auto_reload_outdated_extension": true,
     "extension_instance_id": "ded19708a9de0d8f",
     "extension_instances": [
-      {"instance_id": "ded19708a9de0d8f", "extension_version": "0.8.1", "state": "active", "last_seen": "2026-12-18T14:42:01Z"}
+      {"instance_id": "ded19708a9de0d8f", "extension_version": "0.8.2", "state": "active", "last_seen": "2026-12-18T14:42:01Z"}
     ],
     "extension_busy_rejects": 0,
     "version_match": {
       "match": "ok", "compatible": true, "reload_advised": false,
-      "bridge_version": "0.8.1", "protocol_version": 1, "min_extension_version": "0.5.0",
-      "extension_version": "0.8.1", "extension_protocol_version": 1, "extension_capabilities": ["…"], "hint": ""
+      "bridge_version": "0.8.2", "protocol_version": 1, "min_extension_version": "0.5.0",
+      "extension_version": "0.8.2", "extension_protocol_version": 1, "extension_capabilities": ["…"], "hint": ""
     },
     "mode": "chrome_extension_none_cdp"
   }
@@ -192,6 +192,7 @@ curl -X POST http://127.0.0.1:29100/v1/status \
   - 带请求体（≥ 0.6.0）：`method`（`GET` / `POST` / `PUT` / `PATCH` / `DELETE` / `HEAD`）+ `body`（字符串，或直接传 JSON 对象）+ `content_type`（有 `body` 且未指定时为 `application/json`）。不少站点的列表接口是 `POST` / `PUT` + JSON（如魔搭 `PUT /api/v1/dolphin/models`），而这些页面的 CSP 往往又禁止 `eval_js`，只能走这条通道：`{"url": "/api/v1/dolphin/models", "method": "PUT", "body": {"PageSize": 50, "PageNumber": 1}, "as_text": true}`。`GET` / `HEAD` 不允许带 `body`。
   - 自定义请求头（≥ 0.6.0）：`headers` 对象，只放行 `accept` / `accept-language` / `content-type` / `cache-control` / `pragma` / `x-requested-with` 与 `x-*`；`Cookie` / `Authorization` 等凭据头一律拒绝（登录态数据由人工在页面上操作），名字统一转小写。
   - 响应头（≥ 0.6.0）：`response_headers: true` 时结果带 `headers`（小写键）。分页游标（`Link: <…cursor=…>; rel="next"`）与限流信号（`Retry-After`、`RateLimit-*`）只在响应头里。
+  - 挑战预热（≥ 0.8.2）：`challenge_status` 是「算挑战」的状态码数组（如 `[405]`）。瑞数 / nox 这类反爬对直接 `fetch` 返回只含 JS 挑战的小页面，受管 Tab **真实导航一次**才会跑挑战脚本、种下动态 cookie，之后同一请求立即 200。首次请求拿到 HTTP 响应且状态码在列表里 → 受管 Tab 导航到该地址一次（复用 `navigate` 的等待与超时规则：`timeout_ms` / `wait_ms`，默认 30000 ms）→ 原样重发一次 `fetch`；结果带 `warmup_navigated: true` 与 `first_status`（首次状态码）。**最多导航一次、重试一次，不循环**：重试仍是挑战状态码就原样返回第二次结果。导航失败（错误页 `2004`、超时未提交、Tab 关闭等）不抛错：原样返回首次响应，附 `warmup_navigated: false` 与 `warmup_error`。不传、空数组或非数组时行为与之前完全一致；网络中断（`status=0`）永不触发。桥接只透传参数、不重试，命令超时为这次导航多留一段。用法（`/v1/pages/look` 的 `info=fetch` 参数）：`{"info":"fetch","url":"/explore/all","challenge_status":[405]}`。
   - 二进制（PDF 等附件）：不传 `as_text`，可选 `max_bytes`（默认 60 MiB，上限 256 MiB）、`chunk_size`（默认 900000）。页内转 base64 后按片暂存，返回 `{"ok": true, "size": 123456, "chunks": 2, "token": "…"}`；再用 `fetch_chunk`（`token` + `index`）逐片取回拼接，最后 `fetch_clear`（`token`）清掉。页内最多同时保留两份下载，淘汰最旧的。
   - `credentials` 默认 `omit`；`same-origin` 只用于站点自己的匿名会话（翻页令牌），不得用于读取登录态数据。
   - 请求失败不抛错：`{"ok": false, "status": 403, "content_type": "", "url": "…", "error_text": "…"}`，`status=0` 表示网络中断、超时或超过 `max_bytes`（`error` 字段给出原因）；`error_text` 是响应正文开头 1000 字符（限流说明、参数错误 JSON），便于判断是该退避还是改参数。
@@ -384,6 +385,7 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 | 扩展瞬断 | `2100 Chrome extension disconnected`：MV3 的 Service Worker 被浏览器回收后自动重连，在途命令立即以 2100 失败（不会被执行两次） | 轮询 `/v1/status` 等 `extension_connected` 恢复（几秒到几十秒）后重发读取 / 控制 / 关闭命令；`new` 不要原样重发——响应丢失时无法判断标签页是否已建，按地址在 `pages/list` 里对账。短时间里反复断连说明浏览器内存紧张，放慢导航间隔 |
 | 受管页突然读不了 | `eval_js` 返回 `2002`，message 为 `evaluation returned no result` | 瞬时状态：标签页被浏览器回收（内存紧张时）或页面正在重载，脚本注入没有返回。`close` 该页后重新 `new` / `navigate` 再读（退避几秒），不要因此放弃插件通道去撞直连 |
 | 受管页已提交、同源 `fetch` 却迟迟不返回 | `new` 返回 `load_timeout=true`（页面 `load` 迟迟不触发），首个 `fetch` 要等几十秒到几分钟，之后的请求又变快 | 页面很重（子资源在当前网络下加载不完），页内请求被它自己的资源请求排队饿死。受管页改用**同源的轻量地址**（接口自身的 URL，如 `/api/models?limit=1`），再从里面发同源请求；两者同源，接口权限完全一致（2026-12-09 实测：HuggingFace 镜像列表页首个请求 82~289 秒，换轻量文档后 1 秒） |
+| 同源 `fetch` 返回只含 JS 挑战的小页面（瑞数 / nox 等，常见 405） | `fetch` 的 `status` 命中调用方给的 `challenge_status`，结果带 `warmup_navigated` / `first_status`（≥ 0.8.2） | 调用方按站点指定 `challenge_status`（如 `[405]`），扩展导航一次、重发一次；`warmup_navigated=true` 且状态码仍命中说明挑战没过（页面本身可能就是验证页），按登录 / 验证码处理停下等人工，不要循环重试；`warmup_error` 表示导航失败，首次响应仍可用。不带该参数时 405 就是 405，扩展不会自行导航 |
 | 接口返回非法 JSON | 站点自己把模型卡里未转义的引号拼进了 JSON，整页解析失败 | 不是通道问题：按数组逐对象解析，坏对象丢掉出错的成员后保留其余字段；采集侧尽量不请求模型卡字段 |
 | 正常页面 | 页面可读 | `look text` / `dom` / `elements`，同源请求用 `look info=fetch`，跨源或要读页面 JS 变量时用 `eval_js` |
 | 版本不匹配（≥ 0.8.0） | `2105`，`data.reason` 为 `extension_too_old` / `extension_outdated` / `action_unsupported` / `not_in_capabilities` / `bridge_outdated` / `protocol_mismatch` / `unknown` | 不重试。把 `data.hint` 原文转告用户并停下；打开 `data.status_page` 看处理步骤。扩展 ≥ 0.5.0 时桥接会自动重载一次，等 `/v1/status` 的 `version_match.match` 变成 `ok` 再继续（见 §4.7） |
@@ -479,7 +481,7 @@ MCP 工具调用并发执行，长人工等待不阻塞 `ping` 或 `notification
 ## 8. 测试
 
 ```bash
-go test -race ./chrome_plugin_none_cdp/...          # 含 bridge/compat_test.go（版本判定矩阵、命令门禁、自动重载只发一次、诊断页）与 bridge/hub_instance_test.go（多实例仲裁：健康实例不被顶替、劝退与首选、过旧实例各重载一次、故障切换）
+go test -race ./chrome_plugin_none_cdp/...          # 含 bridge/compat_test.go（版本判定矩阵、命令门禁、`challenge_status` 不做参数级门禁、自动重载只发一次、诊断页）、bridge/server_test.go（`challenge_status` 原样透传到扩展报文、命令超时含导航预算）与 bridge/hub_instance_test.go（多实例仲裁：健康实例不被顶替、劝退与首选、过旧实例各重载一次、故障切换）
 node --check chrome_plugin_none_cdp/service_worker.js
 node --check chrome_plugin_none_cdp/version.js
 node --check chrome_plugin_none_cdp/page_operation.js
@@ -487,7 +489,7 @@ node --check chrome_plugin_none_cdp/options.js
 node --check chrome_plugin_none_cdp/record_capture.js
 node --check chrome_plugin_none_cdp/record_offscreen.js
 node --check chrome_plugin_none_cdp/record_worker.js
-node --test chrome_plugin_none_cdp/tests/service_worker.test.js   # Service Worker 行为测试（chrome.* 与 WebSocket 用桩替换，含录制 / 授权 / 不可达站点 / 空闲计时 / 版本匹配提示 / 多实例退避），需 Node ≥ 18
+node --test chrome_plugin_none_cdp/tests/service_worker.test.js   # Service Worker 行为测试（chrome.* 与 WebSocket 用桩替换，含录制 / 授权 / 不可达站点 / 空闲计时 / 版本匹配提示 / 多实例退避 / fetch 挑战预热），需 Node ≥ 18
 ```
 
 真实网站用例、测试配置、Token、截图和采集结果必须放在子工程外。仓库测试不依赖真实 Chrome。

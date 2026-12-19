@@ -626,6 +626,75 @@ func TestCommandTimeoutFollowsFetchDeadline(t *testing.T) {
 	}
 }
 
+// look info=fetch 的 challenge_status 原样透传到发给扩展的命令报文（桥接不校验、不改写、不重试）；
+// 扩展随结果带回的 warmup_navigated / first_status 也原样回到 REST 信封。
+func TestFetchChallengeStatusRoundTripsToTheExtension(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	conn := dialExtension(t, s, ts, s.cfg.AuthToken)
+	var sent Command
+	replied := make(chan struct{})
+	go func() {
+		defer close(replied)
+		sent = readCommand(t, conn)
+		_ = conn.WriteJSON(CommandResult{Type: "result", ID: sent.ID, OK: true, Data: map[string]any{
+			"ok": true, "status": 200, "url": "https://gitee.example/explore/all", "text": "<html>list</html>", "truncated": false,
+			"warmup_navigated": true, "first_status": 405,
+		}})
+	}()
+	envelope := requestEnvelope(t, ts, "/v1/pages/look", s.cfg.AuthToken, map[string]any{
+		"page_id": "ext_7", "info": "fetch",
+		"params": map[string]any{"url": "/explore/all", "as_text": true, "credentials": "same-origin", "challenge_status": []int{405, 403}},
+	}, "")
+	<-replied
+	if envelope.Code != CodeOK {
+		t.Fatalf("look envelope = %#v", envelope)
+	}
+	if sent.Action != "look" || sent.PageID != "ext_7" {
+		t.Fatalf("command = %#v", sent)
+	}
+	// normalizeParams 走的是 JSON：数组到扩展时是 []any（数值），值与顺序不变，其余参数原样
+	raw, _ := json.Marshal(sent.Params)
+	if want := `{"as_text":true,"challenge_status":[405,403],"credentials":"same-origin","info":"fetch","url":"/explore/all"}`; string(raw) != want {
+		t.Fatalf("params sent to the extension = %s, want %s", raw, want)
+	}
+	data := envelope.Data.(map[string]any)
+	if data["warmup_navigated"] != true || data["first_status"] != float64(405) || data["status"] != float64(200) {
+		t.Fatalf("warm-up fields must reach the REST caller unchanged: %#v", data)
+	}
+}
+
+// 带 challenge_status 的 fetch 在扩展里多一次导航（与 navigate 同样的超时规则），桥接的命令超时要为它留出时间；
+// 不带、空数组或非数组时超时与之前完全一致。
+func TestCommandTimeoutBudgetsTheFetchChallengeNavigation(t *testing.T) {
+	s, _ := testHTTPServer(t)
+	plain := s.commandTimeout("look", map[string]any{"info": "fetch"})
+	for _, params := range []map[string]any{
+		{"info": "fetch"},
+		{"info": "fetch", "challenge_status": []any{}},
+		{"info": "fetch", "challenge_status": "405"},
+		{"info": "fetch", "challenge_status": nil},
+		{"info": "fetch", "challenge_status": []any{float64(0)}},
+	} {
+		if got := s.commandTimeout("look", params); got != plain {
+			t.Fatalf("challenge_status %#v must not change the fetch timeout: got %s want %s", params["challenge_status"], got, plain)
+		}
+	}
+	if got := s.commandTimeout("look", map[string]any{"info": "fetch", "challenge_status": []any{float64(405)}}); got != plain+30*time.Second {
+		t.Fatalf("a challenge fetch must add the 30 s navigate budget: got %s (plain %s)", got, plain)
+	}
+	// timeout_ms 同时是 fetch 与导航的时限：先取 fetch 的较大者，再加同样大小的导航预算
+	if got := s.commandTimeout("look", map[string]any{"info": "fetch", "timeout_ms": 150000, "challenge_status": []int{405}}); got != 300*time.Second {
+		t.Fatalf("challenge fetch with timeout_ms: got %s want 300s", got)
+	}
+	limit := time.Duration(s.cfg.MaxHumanWaitMS) * time.Millisecond
+	if got := s.commandTimeout("look", map[string]any{"info": "fetch", "timeout_ms": 3590000, "challenge_status": []int{405}}); got != limit {
+		t.Fatalf("must stay clamped to max_human_wait_ms: got %s want %s", got, limit)
+	}
+	if !fetchChallengeRequested(map[string]any{"challenge_status": []int{403, 405}}) || fetchChallengeRequested(map[string]any{"challenge_status": []int{}}) {
+		t.Fatal("fetchChallengeRequested must accept any positive status list and reject an empty one")
+	}
+}
+
 // readUntilConfig 消费 hello_ok 之后桥接推的 config（以及可能的 ping），让后续读取对准命令。
 func readUntilConfig(t *testing.T, conn *websocket.Conn) {
 	t.Helper()

@@ -3,7 +3,7 @@ package bridge
 // ExtensionVersion 是插件模式的版本号：桥接、MCP 进程与 MV3 扩展（manifest.json）三方必须一致。
 // 运行期由 compat.go 的 MatchVersion 比对浏览器里实际加载的扩展版本，不一致时命令被拒（2105）
 // 并在所有提示面上给出处理步骤；bridge/manifest_test.go 断言磁盘上的 manifest 与此一致。
-const ExtensionVersion = "0.8.1"
+const ExtensionVersion = "0.8.2"
 
 const (
 	CodeOK                    = 0

@@ -690,6 +690,59 @@ const LOOK_INFOS = ["page_meta", "url", "title", "ping", "text", "dom", "element
   "fetch", "fetch_chunk", "fetch_clear"];
 const LOOK_INFO_SET = new Set(LOOK_INFOS);
 
+// fetch 挑战预热（challenge_status，≥ 0.8.2）。瑞数 / nox 这类反爬对直接 fetch 返回只含 JS 挑战的小页面
+// （例如 405），受管 Tab 真实导航一次才会跑挑战脚本、种下动态 cookie，之后同一 fetch 立即 200。
+// 调用方用 challenge_status 列出「算挑战」的状态码：首次 fetch 拿到 HTTP 响应且状态码命中时，受管 Tab
+// 导航到该地址一次（复用 navigate 的等待与超时规则），再原样重发一次 fetch。最多导航一次、重试一次，不循环。
+// 导航失败不抛错：原样返回首次响应，附 warmup_navigated=false 与 warmup_error。
+// status=0 是网络中断 / 超时 / 超过 max_bytes：没有 HTTP 响应，不算挑战，也不触发导航。
+const WARMUP_ERROR_MAX_CHARS = 200;
+
+function challengeStatuses(value) {
+  if (!Array.isArray(value)) return null;
+  const statuses = new Set(value.filter((item) => Number.isInteger(item) && item > 0));
+  return statuses.size ? statuses : null;
+}
+
+function warmupErrorText(error) {
+  const code = error && error.code ? `${error.code} ` : "";
+  return (code + (error && error.message ? error.message : String(error))).slice(0, WARMUP_ERROR_MAX_CHARS);
+}
+
+async function fetchWithChallengeWarmup(id, params) {
+  const first = await executePage(id, "fetch", params);
+  const statuses = challengeStatuses(params && params.challenge_status);
+  if (!statuses || !first || !Number.isInteger(first.status) || first.status <= 0 || !statuses.has(first.status)) return first;
+  // 导航目标就是首次响应的地址；拿不到时按受管页当前地址解析 fetch 的相对路径
+  let target = typeof first.url === "string" && /^https?:\/\//.test(first.url) ? first.url : "";
+  if (!target) {
+    try {
+      target = new URL(String(params.url || ""), (await getTab(id)).url).href;
+    } catch {
+      target = "";
+    }
+  }
+  if (!/^https?:\/\//.test(target)) {
+    return { ...first, warmup_navigated: false, warmup_error: "the fetch response has no navigable HTTP/HTTPS URL" };
+  }
+  let navigated;
+  try {
+    navigated = await historyCommand({ page_id: id, params: { url: target, timeout_ms: params.timeout_ms, wait_ms: params.wait_ms } }, "navigate");
+  } catch (error) {
+    return { ...first, warmup_navigated: false, warmup_error: warmupErrorText(error) };
+  }
+  // 超时仍未提交：页面还是旧文档，重发 fetch 只会再拿到同样的挑战响应
+  if (navigated && navigated.load_timeout === true && navigated.committed === false) {
+    return { ...first, warmup_navigated: false, warmup_error: "navigate did not commit within the timeout" };
+  }
+  try {
+    const second = await executePage(id, "fetch", params);
+    return { ...second, warmup_navigated: true, first_status: first.status };
+  } catch (error) {
+    return { ...first, warmup_navigated: true, first_status: first.status, warmup_error: warmupErrorText(error) };
+  }
+}
+
 async function lookPage(id, params) {
   const info = params.info;
   if (info === "screenshot") {
@@ -702,6 +755,8 @@ async function lookPage(id, params) {
   }
   // fetch / fetch_chunk / fetch_clear：隔离世界里的同源取数与附件下载（固定函数，不受页面 CSP 的 unsafe-eval 限制）
   if (!LOOK_INFO_SET.has(info)) throw new Error(`unsupported non-CDP inspection: ${info}`);
+  // fetch 带 challenge_status 时先取一次，命中挑战状态码才导航一次并重发一次；不带时行为与之前完全一致
+  if (info === "fetch") return fetchWithChallengeWarmup(id, params);
   return executePage(id, info, params);
 }
 

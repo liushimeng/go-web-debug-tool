@@ -449,6 +449,11 @@ func (s *Server) commandTimeout(action string, params map[string]any) time.Durat
 		if value, ok := numberParam(params, "timeout_ms"); ok && value > float64(ms) {
 			ms = int(value)
 		}
+		// A challenge warm-up (challenge_status) adds one navigation before the
+		// fetch is retried, so the command has to outlast that navigation too.
+		if fetchChallengeRequested(params) {
+			ms += navigateBudgetMS(params)
+		}
 	}
 	if ms > s.cfg.MaxHumanWaitMS {
 		ms = s.cfg.MaxHumanWaitMS
@@ -482,6 +487,45 @@ func numberParam(params map[string]any, key string) (float64, bool) {
 	default:
 		return 0, false
 	}
+}
+
+// defaultNavigateBudgetMS is the navigation timeout the extension applies when
+// neither timeout_ms nor wait_ms is supplied (same rule as action=navigate).
+const defaultNavigateBudgetMS = 30000
+
+// fetchChallengeRequested reports whether a same-origin fetch asked for the
+// one-shot challenge warm-up: challenge_status holding at least one positive
+// HTTP status. The extension performs the navigation and the retry itself; the
+// bridge only passes the param through unchanged and budgets the extra time.
+// The value is read through JSON so both the wire form ([]any of float64, after
+// normalizeParams) and []int from callers compare the same way; anything that
+// is not an array of numbers (including an empty array) means "not requested".
+func fetchChallengeRequested(params map[string]any) bool {
+	raw, err := json.Marshal(params["challenge_status"])
+	if err != nil || string(raw) == "null" {
+		return false
+	}
+	var statuses []float64
+	if err := json.Unmarshal(raw, &statuses); err != nil {
+		return false
+	}
+	for _, status := range statuses {
+		if status > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// navigateBudgetMS mirrors the extension's navigate timeout rule: timeout_ms or
+// wait_ms when supplied, otherwise the 30 s navigate default.
+func navigateBudgetMS(params map[string]any) int {
+	for _, key := range []string{"timeout_ms", "wait_ms"} {
+		if value, ok := numberParam(params, key); ok && value > 0 {
+			return int(value)
+		}
+	}
+	return defaultNavigateBudgetMS
 }
 
 func requestToken(r *http.Request) string {

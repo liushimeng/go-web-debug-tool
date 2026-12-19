@@ -214,3 +214,64 @@ func TestToolTimeoutFollowsFetchDeadline(t *testing.T) {
 		t.Fatalf("the MCP timeout must cover the fetch deadline: got %s", slow)
 	}
 }
+
+// plugin_look_page 的 schema 声明了 fetch 的 challenge_status（整数数组），调用时它随 params 原样到达桥接，
+// 扩展带回的 warmup_navigated / first_status 原样回到工具结果；MCP 侧超时也为这一次导航留出时间。
+func TestMCPFetchChallengeStatusPassesThrough(t *testing.T) {
+	declared := false
+	for _, tool := range toolDefinitions() {
+		if tool["name"] != "plugin_look_page" {
+			continue
+		}
+		declared = true
+		params := tool["inputSchema"].(map[string]any)["properties"].(map[string]any)["params"].(map[string]any)
+		prop, ok := params["properties"].(map[string]any)["challenge_status"].(map[string]any)
+		if !ok || prop["type"] != "array" || prop["items"].(map[string]any)["type"] != "integer" {
+			t.Fatalf("plugin_look_page must declare params.challenge_status as an array of integers: %#v", params)
+		}
+		if _, locked := params["additionalProperties"]; locked {
+			t.Fatalf("params must keep accepting the other fetch parameters: %#v", params)
+		}
+	}
+	if !declared {
+		t.Fatal("plugin_look_page is missing from the tool list")
+	}
+
+	var body map[string]any
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/status" {
+			writeOK(w, versionStatusData(ExtensionVersion, ExtensionVersion, MatchOK))
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		writeOK(w, map[string]any{"ok": true, "status": 200, "warmup_navigated": true, "first_status": 405})
+	}))
+	defer backend.Close()
+	client := NewClient(backend.URL, "test-token")
+	result := callTool(t, client, "plugin_look_page", map[string]any{
+		"page_id": "ext_7", "info": "fetch",
+		"params": map[string]any{"url": "/explore/all", "as_text": true, "challenge_status": []any{float64(405)}},
+	})
+	raw, _ := json.Marshal(body)
+	if want := `{"info":"fetch","page_id":"ext_7","params":{"as_text":true,"challenge_status":[405],"url":"/explore/all"}}`; string(raw) != want {
+		t.Fatalf("bridge received %s, want %s", raw, want)
+	}
+	texts := toolTexts(t, result)
+	if result["isError"] != false || len(texts) != 1 || !strings.Contains(texts[0], `"warmup_navigated":true`) || !strings.Contains(texts[0], `"first_status":405`) {
+		t.Fatalf("tool result = %#v", result)
+	}
+
+	// 超时：默认 90 秒 + 30 秒导航预算；带 timeout_ms 时导航预算跟随它
+	challenge := map[string]any{"info": "fetch", "params": map[string]any{"challenge_status": []any{float64(405)}}}
+	if got := ToolTimeout("plugin_look_page", challenge); got != 120*time.Second {
+		t.Fatalf("challenge fetch MCP timeout = %s, want 120s", got)
+	}
+	slow := map[string]any{"info": "fetch", "params": map[string]any{"timeout_ms": float64(150000), "challenge_status": []any{float64(405)}}}
+	if got := ToolTimeout("plugin_look_page", slow); got != 320*time.Second {
+		t.Fatalf("challenge fetch MCP timeout with timeout_ms = %s, want 320s", got)
+	}
+	if got := ToolTimeout("plugin_look_page", map[string]any{"info": "fetch", "params": map[string]any{"challenge_status": []any{}}}); got != 90*time.Second {
+		t.Fatalf("an empty challenge_status must keep the default fetch timeout, got %s", got)
+	}
+}

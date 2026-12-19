@@ -194,6 +194,11 @@ func ToolTimeout(tool string, args map[string]any) time.Duration {
 					timeout = wanted
 				}
 			}
+			// A challenge warm-up (challenge_status) adds one navigation before
+			// the fetch is retried; the bridge budgets the same amount.
+			if fetchChallengeRequested(params) {
+				timeout += time.Duration(navigateBudgetMS(params)) * time.Millisecond
+			}
 		}
 	}
 	return timeout
