@@ -85,8 +85,14 @@ async function pageOperation(request) {
     }
     return data;
   };
+  // CHALLENGE_TITLE / CHALLENGE_SELECTOR 与根工程 chrome_wait_for.go 的 waitChallengeTitleRE /
+  // waitChallengeSelector 逐字一致（两侧测试断言）：challenge:true = 标题不像人机挑战页、
+  // 页面里没有挑战容器、且已有 body。反爬站导航后先落在挑战页，等它过去再找业务选择器。
+  const CHALLENGE_TITLE = /(?:just a moment|attention required|security check|access denied|verifying|checking your browser|unusual traffic|安全验证|访问验证|请完成验证|输入验证码|验证失败|人机验证|滑块验证)/i;
+  const CHALLENGE_SELECTOR = "#challenge-form,#cf-challenge-running,.nc_wrapper,#captcha,.geetest_panel,.geetest_holder,#verify-form,.captcha-container";
   const check = (condition = {}) => {
     const failures = [];
+    const title = document.title || "";
     if (condition.ready_state && document.readyState !== condition.ready_state) {
       failures.push(`ready_state=${document.readyState}`);
     }
@@ -102,7 +108,25 @@ async function pageOperation(request) {
     if (condition.selector_visible && !queryAll(condition.selector_visible).some(visible)) {
       failures.push(`visible selector not found: ${condition.selector_visible}`);
     }
-    return { matched: failures.length === 0, failures, url: location.href, title: document.title, ready_state: document.readyState };
+    if (condition.selector_absent && queryAll(condition.selector_absent).length > 0) {
+      failures.push(`selector still present: ${condition.selector_absent}`);
+    }
+    if (condition.title_contains && !title.includes(condition.title_contains)) {
+      failures.push(`title=${title}`);
+    }
+    if (condition.title_not_match) {
+      try {
+        if (new RegExp(condition.title_not_match, "i").test(title)) failures.push(`title=${title}`);
+      } catch (_) {
+        failures.push("title_not_match regex invalid");
+      }
+    }
+    if (condition.challenge) {
+      if (CHALLENGE_TITLE.test(title)) failures.push(`challenge_title=${title}`);
+      if (queryAll(CHALLENGE_SELECTOR).length > 0) failures.push("challenge_selector present");
+      if (!document.body) failures.push("no_body");
+    }
+    return { matched: failures.length === 0, failures, url: location.href, title, ready_state: document.readyState };
   };
 
   switch (op) {

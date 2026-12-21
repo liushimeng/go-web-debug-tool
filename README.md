@@ -189,7 +189,8 @@ Chrome 子进程组完全隔离(详见 [`docs/MULTI_INSTANCE.md`](./docs/MULTI_I
 - `select_option`:单选 / 多选 `<select>`,支持 `value` / `text` / `index` 多种索引方式。
 - `key_press`:按键,正确处理 `Enter` / `Tab` / `ArrowDown` 等特殊键名(不会误序列化为字符)。
 - `eval_js` / `eval_js_b64`:在页面上下文执行 JS,支持 base64 payload,可选 `await_promise`。
-- `upload_file` / `navigate` / `wait` / `heartbeat` / `screenshot` / `new_tab` …
+- `wait_for`:条件轮询(与插件模式同一套条件词表),含挑战页就绪 `challenge:true`——反爬站点导航后先等挑战页过去再等业务选择器(≥ 0.8.3)。
+- `upload_file` / `navigate` / `wait` / `heartbeat` / `screenshot` / `new_tab` / `search_web` / 录制 `record` …
 
 ### Inspect(`/LookChromePageInfo`)
 

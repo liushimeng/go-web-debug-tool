@@ -274,7 +274,9 @@ func toolDefinitions() []map[string]any {
 			"keep_failed": map[string]any{"type": "boolean", "description": "Keep the tab open when the navigation fails on Chrome's error page (2004); the extension closes it by default."},
 		}, "url")},
 		{"name": "plugin_control_page", "description": "Run a page action: navigate, activate, click, input_text, clear_input, select_option, key_press, scroll, scroll_to, wait, wait_for, eval_js, back, forward, reload, new_tab, close_tab, detach, attach, or video recording: start_recording, stop_recording, recording_status, record (steps). Recording writes an MP4 (or MJPEG AVI when ffmpeg is missing) on the bridge host; tab_capture needs a one-time user gesture (extension icon click or Alt+Shift+R), otherwise source=auto degrades to <=2 fps captureVisibleTab.", "inputSchema": object(map[string]any{
-			"page_id": pageID, "action": stringProp("Action name"), "params": map[string]any{"type": "object"},
+			"page_id": pageID, "action": stringProp("Action name"), "params": map[string]any{"type": "object",
+				"description": "wait_for / wait_human conditions (top-level or under ready): ready_state, url_contains, text, selector, selector_visible, and since extension 0.8.3 also title_contains, title_not_match (regex), selector_absent, challenge:true (wait until the anti-bot challenge page is gone: title not a challenge title and no challenge container). Older extensions get 2105 for the new conditions instead of silently matching.",
+			},
 		}, "page_id", "action")},
 		{"name": "plugin_look_page", "description": "Read page data: page_meta, text, dom, elements, attributes, local_storage, session_storage, screenshot, url, title, ping, or same-origin fetch / fetch_chunk / fetch_clear. fetch accepts challenge_status (anti-bot challenge warm-up: navigate once, retry the fetch once).", "inputSchema": object(map[string]any{
 			"page_id": pageID, "info": stringProp("Inspection name"), "params": map[string]any{"type": "object", "properties": map[string]any{
@@ -283,7 +285,7 @@ func toolDefinitions() []map[string]any {
 		}, "page_id", "info")},
 		{"name": "plugin_close_page", "description": "Close the specified Chrome tab.", "inputSchema": object(map[string]any{"page_id": pageID}, "page_id")},
 		{"name": "plugin_wait_human", "description": "Pause until page conditions become true after a person completes login, CAPTCHA, SMS or another manual step. Never bypasses the check.", "inputSchema": object(map[string]any{
-			"page_id": pageID, "timeout_ms": map[string]any{"type": "integer", "minimum": 1000, "maximum": 3600000}, "message": stringProp("Instruction shown to the agent/user"), "ready": map[string]any{"type": "object", "description": "Conditions: selector, text, url_contains, ready_state; all supplied conditions must match"},
+			"page_id": pageID, "timeout_ms": map[string]any{"type": "integer", "minimum": 1000, "maximum": 3600000}, "message": stringProp("Instruction shown to the agent/user"), "ready": map[string]any{"type": "object", "description": "Conditions: selector, selector_visible, text, url_contains, ready_state; since extension 0.8.3 also title_contains, title_not_match (regex), selector_absent, challenge:true; all supplied conditions must match"},
 		}, "page_id", "ready")},
 		{"name": "plugin_prefer_extension", "description": "When the same unpacked extension is loaded in several Chrome profiles, make one instance the preferred one: it takes over at its next connection and the others wait. instance_id comes from plugin_status (extension_instances); an empty string clears the preference. Managed tabs open in the profile of the active instance.", "inputSchema": object(map[string]any{
 			"instance_id": stringProp("Instance ID from plugin_status, or an empty string to clear the preference"),

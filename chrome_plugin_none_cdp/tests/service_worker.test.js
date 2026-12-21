@@ -1377,3 +1377,65 @@ test("instances: the options page can make this profile the preferred instance, 
   const next = harness.sockets[2].sent.find((message) => message.type === "hello");
   assert.equal(next.prefer, false);
 });
+
+// ---- wait_for 新条件（≥ 0.8.3）：title_contains / title_not_match / selector_absent / challenge ----
+
+// 给沙箱装一个最小 document：counts 是「选择器 → 元素个数」，title/readyState/body 由用例给。
+function installDocument(harness, { title, readyState = "complete", counts = {} }) {
+  harness.context.Element = class Element {};
+  harness.context.getComputedStyle = () => ({ display: "block", visibility: "visible" });
+  harness.context.document = {
+    title,
+    readyState,
+    body: { innerText: "搜索结果 共 33 条" },
+    querySelectorAll: (selector) => {
+      // 真实 querySelectorAll 对逗号列表取并集；这里按逗号拆开求和即可覆盖挑战选择器列表
+      const total = selector.split(",").reduce((sum, part) => sum + (counts[part.trim()] || 0), 0);
+      return Array.from({ length: total }, () => ({
+        getBoundingClientRect: () => ({ width: 10, height: 10 }),
+      }));
+    },
+  };
+}
+
+test("wait_for challenge: a Cloudflare-style title or a challenge container keeps the condition unmet", async () => {
+  const harness = createHarness();
+  const check = (ready) => harness.context.pageOperation({ op: "check", params: { ready } });
+  installDocument(harness, { title: "Just a moment...", counts: { "#challenge-form": 1 } });
+  const challenged = await check({ challenge: true });
+  assert.equal(challenged.matched, false);
+  assert.ok(challenged.failures.some((item) => item.startsWith("challenge_title=")), challenged.failures.join("; "));
+  assert.ok(challenged.failures.includes("challenge_selector present"), challenged.failures.join("; "));
+
+  installDocument(harness, { title: "百度安全验证", counts: {} });
+  const baiduVerify = await check({ challenge: true });
+  assert.equal(baiduVerify.matched, false);
+  assert.ok(baiduVerify.failures[0].startsWith("challenge_title="), baiduVerify.failures.join("; "));
+
+  installDocument(harness, { title: "上海陆家嘴天际线 - 搜索 图片", counts: { "a.iusc": 33 } });
+  const ready = await check({ challenge: true, selector: "a.iusc" });
+  assert.equal(ready.matched, true);
+  assert.deepEqual([...ready.failures], []);
+  assert.equal(ready.title, "上海陆家嘴天际线 - 搜索 图片");
+});
+
+test("wait_for title_contains / title_not_match / selector_absent truth table", async () => {
+  const harness = createHarness();
+  const check = (ready) => harness.context.pageOperation({ op: "check", params: { ready } });
+  installDocument(harness, { title: "陆家嘴 - 搜索 图片", counts: { "#loading": 1 } });
+  assert.equal((await check({ title_contains: "搜索" })).matched, true);
+  assert.equal((await check({ title_contains: "验证" })).matched, false);
+  assert.equal((await check({ title_not_match: "just a moment|安全验证" })).matched, true);
+  installDocument(harness, { title: "安全验证", counts: {} });
+  const blocked = await check({ title_not_match: "just a moment|安全验证" });
+  assert.equal(blocked.matched, false);
+  assert.deepEqual([...blocked.failures], ["title=安全验证"]);
+  assert.deepEqual([...(await check({ title_not_match: "(" })).failures], ["title_not_match regex invalid"]);
+  installDocument(harness, { title: "ok", counts: { "#loading": 1 } });
+  assert.deepEqual([...(await check({ selector_absent: "#loading" })).failures], ["selector still present: #loading"]);
+  assert.equal((await check({ selector_absent: "#challenge-form" })).matched, true);
+  // 旧条件不受影响；没有 body 时 challenge 条件不成立
+  installDocument(harness, { title: "ok", counts: {} });
+  harness.context.document.body = null;
+  assert.deepEqual([...(await check({ challenge: true })).failures], ["no_body"]);
+});

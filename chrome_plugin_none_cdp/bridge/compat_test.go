@@ -198,3 +198,48 @@ func TestChallengeStatusIsNotGatedPerParam(t *testing.T) {
 		t.Fatalf("fetch with body params must still require 0.6.0, got %#v", err)
 	}
 }
+
+// wait_for 的挑战页就绪等新条件是 0.8.3 才有的：旧扩展即使上报了 wait_for 能力，也会忽略未知条件
+// 立即返回 matched——把「等挑战过去」静默变成「不等」。所以按参数门禁（2105），而且优先于能力清单。
+func TestWaitAdvancedConditionsAreGated(t *testing.T) {
+	advanced := []map[string]any{
+		{"challenge": true},
+		{"ready": map[string]any{"challenge": true}},
+		{"ready": map[string]any{"title_not_match": "just a moment"}},
+		{"selector_absent": "#challenge-form"},
+		{"title_contains": "搜索"},
+	}
+	plain := []map[string]any{
+		{"selector": "#results"}, {"ready": map[string]any{"text": "完成"}}, {"timeout_ms": 5000.0},
+		{"challenge": false}, {"ready": map[string]any{"challenge": false, "selector": "#x"}},
+	}
+	oldWithCaps := MatchVersion("0.8.2", ProtocolVersion, []string{"list", "wait_for", "wait_human", "record"})
+	if oldWithCaps.Match != MatchExtensionOutdated {
+		t.Fatalf("expected extension_outdated, got %s", oldWithCaps.Match)
+	}
+	for _, params := range advanced {
+		for _, action := range []string{"wait_for", "wait_human"} {
+			err := oldWithCaps.CheckCommand(action, params)
+			if err == nil || err.Reason != "action_unsupported" || err.RequiredVersion != "0.8.3" {
+				t.Fatalf("0.8.2 extension must be rejected (2105) for %s %v, got %#v", action, params, err)
+			}
+			if !strings.Contains(err.Hint, "wait_for") {
+				t.Fatalf("hint should explain the wait_for conditions: %q", err.Hint)
+			}
+		}
+	}
+	for _, params := range plain {
+		if err := oldWithCaps.CheckCommand("wait_for", params); err != nil {
+			t.Fatalf("plain wait_for must pass for a 0.8.2 extension that reports the capability: %v", err)
+		}
+	}
+	current := MatchVersion(ExtensionVersion, ProtocolVersion, nil)
+	for _, params := range advanced {
+		if err := current.CheckCommand("wait_for", params); err != nil {
+			t.Fatalf("current extension must accept advanced wait_for: %v", err)
+		}
+	}
+	if waitAdvancedRequested(map[string]any{"ready": map[string]any{"challenge": "true"}}) != true {
+		t.Fatal("non-bool challenge value should count as advanced (and be rejected by the page)")
+	}
+}

@@ -40,10 +40,16 @@ var commandMinVersion = map[string]string{
 	"stop_recording":   "0.7.0",
 	"recording_status": "0.7.0",
 	"record":           "0.7.0",
+	// wait_for 的挑战页就绪等新条件是 0.8.3 才有的：旧扩展会忽略未知条件立即返回 matched，
+	// 把「等挑战过去」静默变成「不等」，所以按参数门禁而不只看 wait_for 能力本身。
+	"wait_for:advanced": "0.8.3",
 }
 
 // fetchBodyParams 里有任何一个出现，同源 fetch 就需要 0.6.0 的扩展。
 var fetchBodyParams = []string{"method", "body", "headers", "response_headers"}
+
+// waitAdvancedParams 是 wait_for 里 0.8.3 才认识的条件字段（可平铺在 params 或 params.ready）。
+var waitAdvancedParams = []string{"title_contains", "title_not_match", "selector_absent", "challenge"}
 
 // cleanupCommands 在任何匹配结果下都放行：调用方永远能列出与关闭受管 Tab。
 var cleanupCommands = map[string]bool{"list": true, "close": true, "close_tab": true, "close_all": true}
@@ -198,6 +204,33 @@ func fetchBodyRequested(params map[string]any) bool {
 	return false
 }
 
+// waitAdvancedRequested 报告 wait_for 是否用到了 0.8.3 才有的条件（params 顶层或 params.ready）。
+func waitAdvancedRequested(params map[string]any) bool {
+	scopes := []map[string]any{params}
+	if nested, ok := params["ready"].(map[string]any); ok {
+		scopes = append(scopes, nested)
+	}
+	for _, scope := range scopes {
+		for _, key := range waitAdvancedParams {
+			switch v := scope[key].(type) {
+			case string:
+				if v != "" {
+					return true
+				}
+			case bool:
+				if v {
+					return true
+				}
+			case map[string]any, []any, float64:
+				if v != nil {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // CheckCommand 判断当前匹配结果下这条命令能否发给扩展。返回 nil 表示放行。
 //
 //   - match=ok：全部放行。
@@ -222,6 +255,15 @@ func (m VersionMatch) CheckCommand(action string, params map[string]any) *Mismat
 	}
 	base := commandKey(action, params)
 	mismatch.Action = base
+	// 参数级门禁优先于能力清单：扩展上报了 wait_for 能力，不代表它认识 0.8.3 的新条件。
+	// wait_human 与 wait_for 在扩展里走同一个 waitForCondition/check，新条件一并门禁。
+	if (base == "wait_for" || base == "wait_human") && waitAdvancedRequested(params) && !versionAtLeast(m.ExtensionVersion, commandMinVersion["wait_for:advanced"]) {
+		mismatch.Reason = "action_unsupported"
+		mismatch.RequiredVersion = commandMinVersion["wait_for:advanced"]
+		mismatch.Hint = fmt.Sprintf("Chrome 插件版本过旧：扩展 %s 不认识 wait_for 的 title_contains / title_not_match / selector_absent / challenge 条件（需要 %s）。请重载扩展（chrome://extensions → GoWebDebugTool Non-CDP Bridge → 重新加载），或去掉这些条件改用 selector / text 等待。",
+			m.ExtensionVersion, mismatch.RequiredVersion)
+		return mismatch
+	}
 	if m.Capabilities != nil {
 		if !containsString(m.Capabilities, base) {
 			mismatch.Reason = "not_in_capabilities"

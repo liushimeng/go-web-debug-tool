@@ -80,7 +80,7 @@ func TestCommandMinVersionTableCoversRealExtensionCommands(t *testing.T) {
 	}
 	text := string(worker)
 	for key := range commandMinVersion {
-		name := strings.TrimSuffix(strings.TrimPrefix(key, "look:"), ":body")
+		name := strings.TrimSuffix(strings.TrimSuffix(strings.TrimPrefix(key, "look:"), ":body"), ":advanced")
 		entry := regexp.MustCompile(`(?m)^\s+` + regexp.QuoteMeta(name) + `:`)
 		// 分派表里的键（行首 name:）或 LOOK_INFOS 里的字符串（"name"）
 		if !strings.Contains(text, `"`+name+`"`) && !entry.MatchString(text) {

@@ -37,13 +37,13 @@ MCP Client ──stdio JSON-RPC┤
 
 | 文件 | 职责 |
 |------|------|
-| `manifest.json` | MV3 清单（0.8.2，带固定 `key`，扩展 ID 与加载路径无关）。权限 `tabs/scripting/storage/tabGroups/activeTab/offscreen/tabCapture`；**无 `debugger`、无常驻 content scripts、无 web_accessible_resources** |
+| `manifest.json` | MV3 清单（0.8.3，带固定 `key`，扩展 ID 与加载路径无关）。权限 `tabs/scripting/storage/tabGroups/activeTab/offscreen/tabCapture`；**无 `debugger`、无常驻 content scripts、无 web_accessible_resources** |
 | `service_worker.js` | WebSocket、受管标签集合、红色标签组、按需注入、导航与取消（含错误页失败信号 `2004`）、全页截图的滚动分段采集、fetch 挑战预热（`challenge_status`：导航一次 + 重发一次）；命令分派表 `pageCommands` 派生 hello 的能力清单；`hello_ok` 的版本匹配结果驱动工具栏角标与受管 Tab 标题提示 |
 | `version.js` | 扩展 ↔ 桥接协议常量 `EXTENSION_PROTOCOL_VERSION`，与 `bridge/compat.go` 一致（`bridge/manifest_test.go` 断言） |
 | `record_capture.js` | 录制会话：`tab_capture` / `visible_tab` / `synthetic`、activeTab 授权、隐私检查与帧回传 |
 | `record_offscreen.html` / `record_offscreen.js` | 持有 tab capture 流并把 track 交给 Worker；Worker 不可用时本页回退 |
 | `record_worker.js` | `MediaStreamTrackProcessor` / 测试动画 → JPEG 帧，按视口比例裁剪 |
-| `page_operation.js` | 自包含 DOM 操作函数（`chrome.scripting.executeScript` 序列化注入）；全页截图用 `page_geometry` / `scroll_page`；`badge` 的 `notice` 参数把版本提示写进受管 Tab 标题 / 图标 |
+| `page_operation.js` | 自包含 DOM 操作函数（`chrome.scripting.executeScript` 序列化注入）；`check` 的条件词表（≥ 0.8.3 含 `title_contains` / `title_not_match` / `selector_absent` / `challenge` 挑战页就绪，常量与根工程 `chrome_wait_for.go` 逐字一致）；全页截图用 `page_geometry` / `scroll_page`；`badge` 的 `notice` 参数把版本提示写进受管 Tab 标题 / 图标 |
 | `options.html` / `options.js` | 桥接地址、连接状态、版本匹配横幅（处理步骤 + 一键重载 / 打开 `chrome://extensions`） |
 | `bridge/config.go` | 配置、256 bit 随机 Token、loopback / Origin / Host 校验 |
 | `bridge/types.go` | 统一信封、错误码（含 `2105`）、扩展版本常量 |
@@ -102,6 +102,8 @@ REST：`GET /`（诊断页，无 Token）、`/v1/status`、`/v1/pages/list`、`/
 MCP 工具：`plugin_status`、`plugin_check_version`（三方版本匹配报告）、`plugin_list_pages`、`plugin_new_page`、`plugin_control_page`、`plugin_look_page`、`plugin_close_page`、`plugin_close_all_pages`、`plugin_wait_human`、`plugin_prefer_extension`（多配置文件时指定首选实例）。`initialize` 的 `instructions` 带版本摘要；已知不匹配时每次工具结果末尾追加一条 `⚠ 版本警告`（`content[0]` 仍是原信封）。
 
 人工等待：`wait-human` 阻塞到条件成立或超时（上限 1 小时）；取消会通知扩展停止轮询。**不得自动绕过登录、短信、验证码或人工核验。**
+
+**条件等待与挑战页就绪（≥ 0.8.3）**：`wait_for` / `wait-human` 共用条件词表 `ready_state` / `url_contains` / `text` / `selector` / `selector_visible` / `selector_absent` / `title_contains` / `title_not_match`（正则）/ `challenge:true`（= 页面不再是「Just a moment / 安全验证…」挑战页且没有挑战容器）。反爬站点导航后先等 `challenge` 再等业务选择器；**只等待、不绕过**。旧扩展（<0.8.3）收到新条件会被桥接以 `2105` 拒绝（它会把未知条件当成成立），不会静默跳过等待。详见 [`README.md`](./README.md) §5。
 
 **扩展瞬断（`2100`）**：Service Worker 被浏览器回收后会自动重连，在途命令以 `2100` 失败且不会被执行两次；调用方等 `/v1/status` 的 `extension_connected` 恢复后重发读取 / 控制 / 关闭命令，`new` 按地址在 `pages/list` 对账后再决定是否重建（2026-12-08 采集实测：不重试会留下受管标签页并中断整批任务）。
 

@@ -86,6 +86,8 @@ func TestRecordingRealChrome(t *testing.T) {
 		{"input_text", map[string]any{"selector": "#q", "text": "hello 录制"}},
 		{"click", map[string]any{"selector": "#go"}},
 		{"scroll", map[string]any{"delta_y": 200.0}},
+		// 真实 CDP 路径的条件轮询：本地页不是挑战页，challenge 应立即成立（0.8.3 补齐的 wait_for）
+		{"wait_for", map[string]any{"selector": "#out", "challenge": true, "timeout_ms": 5000}},
 		{"wait", map[string]any{"duration_ms": 1200.0}},
 	} {
 		if _, err := DispatchActionWithCtx(entry.Ctx, entry, step.action, step.params); err != nil {

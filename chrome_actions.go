@@ -101,6 +101,9 @@ func DispatchActionWithCtx(ctx context.Context, e *PageEntry, action string, par
 		return actReload(e, params)
 	case "wait":
 		return actWait(e, params)
+	case "wait_for":
+		// 条件轮询（与插件模式同词表，含挑战页就绪 challenge）；见 chrome_wait_for.go。
+		return actWaitFor(ctx, e, params)
 	case "eval_js":
 		return actEvalJS(e, params)
 	case "add_script":

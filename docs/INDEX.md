@@ -46,6 +46,7 @@
 | `chrome_actions.go` | 1799 | 所有 `action` 的具体实现：DOM 交互、导航、JS 执行、Cookie/Storage 管理等 | `DispatchAction()`, `DispatchActionWithCtx()`, `actClick()`, `actInputText()`, `actEvalJS()`（含 timeout_ms 覆盖）, `actNavigate()`, `actWait()`, `actScreenshot()`, `actHeartbeat()`, `wrapAction()`, 参数辅助 `pStr()/pStrReq()/pNum()` |
 | `chrome_actions_helpers.go` | 294 | 人类行为模拟辅助：Bezier 曲线鼠标移动 + 随机延迟打字；录制时同步光标轨迹 | `actHumanClick()`, `actHumanInput()`, `cubicBezier()` |
 | `chrome_recording.go` | 519 | CDP 网页录制：screencast 帧、会话、脚本步骤、光标叠层与生命周期收尾 | `startRecording()`, `stopRecording()`, `recordingStatus()`, `actRecordScript()`, `recordRunCDP()`, `recordCursorTo()` |
+| `chrome_wait_for.go` | 251 | CDP `wait_for`：与插件 `check` 同源的条件谓词轮询（含挑战页就绪 `challenge`） | `actWaitFor()`, `parseWaitCondition()`, `waitPredicateJS`, `waitForProbe` |
 | `recorder/recorder.go` | 385 | 双模式共享会话、帧队列、状态机与结果 | `Start()`, `Session.AddFrame()`, `Session.Stop()`, `Session.Wait()`, `Session.Status()` |
 | `recorder/encode.go` | 407 | 帧时间轴 → ffmpeg concat → H.264 MP4；编码参数与 html-video 对齐 | `Session.writeLoop()`, `Session.finalize()`, `Session.encode()`, `Session.runFfmpeg()` |
 | `recorder/overlay.go` | 302 | 虚拟光标与点击涟漪（只画帧，不注入页面） | `overlay.moveTo()`, `overlay.draw()`, `drawCursor()`, `drawRing()` |

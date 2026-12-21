@@ -126,6 +126,13 @@ curl -sS -X POST "$BASE/v1/pages/control" -H 'Content-Type: application/json' \
 ```
 
 - `wait` 的时长字段两模式归一：`duration_ms` / `wait_ms` / `ms` 都接受；也支持把字段平铺在 step 上。
+- **`wait_for`（两模式同一套条件，≥ 0.8.3）**：`{"action":"wait_for","params":{"selector":"#b_results","timeout_ms":15000}}`；
+  条件可平铺或放 `ready` 子对象：`ready_state` / `url_contains` / `text` / `selector` / `selector_visible` /
+  `selector_absent` / `title_contains` / `title_not_match`（正则）/ `challenge`。**`challenge:true` = 等人机挑战页过去**
+  （标题不再是「Just a moment / 安全验证…」且没有 `#challenge-form`、`.geetest_panel` 等挑战容器）——反爬站点导航后
+  先写一步 `{"action":"wait_for","params":{"challenge":true,"timeout_ms":15000}}`，再等业务选择器。只等待、不绕过；
+  超时该步失败（`continue_on_error` 可改），画面上停在挑战页时按登录 / 验证码处理等人工。CDP 模式 0.8.3 前没有
+  `wait_for`（只有 `wait`）；插件旧扩展收到新条件会被桥接以 `2105` 拒绝而不是静默跳过等待。
 - 未列出的 action 原样透传到该模式既有实现（`eval_js`、`back`、`reload`、`hover`、`set_viewport`…）。
 - 每步结果写入 `steps`：`{action, ok, ms, error?}`。
 

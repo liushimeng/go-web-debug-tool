@@ -49,6 +49,7 @@ Content-Type: application/json
 | `forward` | — | 前进一步 |
 | `reload` | `ignore_cache` (bool, 默认 `false`) | 重载页面 |
 | `wait` | `selector` (可选), `timeout_ms` (int, 默认 `page_timeout_seconds * 1000`), `state` (可选: `"visible"` / `"hidden"` / `"attached"`), `duration_ms` (可选, 无 `selector` 时) | 等待元素或超时；无 `selector` 时等 `duration_ms` 毫秒 |
+| `wait_for` | `timeout_ms` (int, 默认 30000), `poll_ms` (int, 默认 500, 下限 100), 条件字段（至少一项，可平铺也可放 `ready` 子对象）: `ready_state` (`"interactive"`/`"complete"`), `url_contains`, `text`, `selector`（存在）, `selector_visible`（可见）, `selector_absent`（不存在）, `title_contains`, `title_not_match`（正则）, `challenge` (bool) | **条件轮询**（0.8.3 起与插件模式 `wait_for` 同一套条件词表）：每 `poll_ms` 在页面里求值一次谓词，全部条件成立立即返回 `{matched:true,url,title,ready_state,waited_ms,failures:[]}`；超时返回 `2002`，`message` 带最后一次 `failures`。`challenge:true` = 页面不再处于人机挑战态（标题不是「Just a moment / 安全验证 / 访问验证…」且页面里没有 `#challenge-form`、`.geetest_panel` 等挑战容器）——反爬站点导航后先等它，再等业务选择器；只等待、不绕过。 |
 | `eval_js` | `expression` (string, 优先), `expression_b64` (string, base64, 长表达式/含特殊字符时用), `script` (string, 兼容旧版), `script_b64` (string, 兼容旧版的 b64 入口), `await_promise` (bool, 默认 `false`), `timeout_ms` (int, 可选) | 在页面上下文执行 JS，返回结果序列化为 JSON。<br>1. 优先级：`expression` > `expression_b64` > `script` > `script_b64`，四种互斥，同时只会取一个。<br>2. `expression` 与 `script` 等价，支持以兼容旧调用；`expression_b64` / `script_b64` 是服务端 base64 解码后的等价路径，**长 payload / 含反斜杠/引号/换行/控制字符时强烈建议走 b64**，完全绕开 JSON body 转义歧义（base64 路径修复长 payload 的 JSON 转义歧义）。`b64` 字段同时支持标准 base64 和 `RawStdEncoding`（无 padding）。<br>3. `await_promise=true` 时使用 CDP `Runtime.evaluate` 的 `awaitPromise=true`，并按 `remoteObject.Type` 严格分支（string/number/boolean/object/...）。当使用 `script` / `script_b64` 字段且 `await_promise=true` 时，自动包装为 `(async()=>{ ... })()` 以支持 top-level await。<br>4. `timeout_ms`（int, 可选，默认沿用 `page_timeout_seconds`）：覆盖本次 `Runtime.evaluate` 的子预算。**典型场景：driver 端轮询等待（如每 200ms 调一次 eval_js 检查按钮 disabled 状态）的累计耗时经常超过默认 60s**，显式传 `timeout_ms=120000`（120s）即可拉长单次 eval 的 CDP ctx；超时返回 `2002`，与 `click`/`wait` 的 `timeout_ms` 行为一致。`>0` 生效，`<=0` 或缺省走 `page_timeout_seconds` 软超时。<br>5. 返回值结构与 CDP 协议对齐；原始 object 会 `json.Unmarshal(remoteObject.Value)` 还原为嵌套 map/array。 |
 | `add_script` | `script` (string) | 通过 `Page.addScriptToEvaluateOnNewDocument` 在每个新文档创建前注入脚本（一次注入，对所有后续导航生效），返回 `{"script_id": "..."}`。常用于反检测场景：覆盖 `navigator.webdriver`、`navigator.languages`、`window.chrome.runtime` 等；与 `eval_js` 的区别是 `eval_js` 只对当前帧执行一次，`add_script` 跨导航持续生效。 |
 | `remove_script` | `script_id` (string) | 通过 `Page.removeScriptToEvaluateOnNewDocument` 按 identifier 移除先前注入的脚本，使其不再对后续导航生效；已注入窗口的副作用需 `reload` 才能清掉（CDP 协议层面无法做到无刷新移除）。返回 `{"removed": "<script_id>"}`。未知 id 返回 2003。 |
@@ -488,3 +489,24 @@ adopt 已有标签、或需要补装其它 hook 时调用此 action。
 
 长脚本的 HTTP 预算按步骤等待时长累加，不受普通 `page_timeout_seconds` 掐断；
 每步返回 `{action,ok,ms,error?}`。双模式差异、授权/配额与排错见 [`docs/RECORDING.md`](./docs/RECORDING.md)。
+
+### 8.14 等待页面条件（含反爬挑战页就绪）
+
+```json
+{
+  "page_id": "p_8f2a3c91",
+  "action": "wait_for",
+  "params": {
+    "challenge": true,
+    "ready": { "selector": "#b_results", "timeout_ms": 15000 }
+  }
+}
+```
+
+```json
+{ "code": 0, "message": "ok", "data": { "result": { "matched": true, "url": "https://cn.bing.com/search?q=...", "title": "... - 搜索", "ready_state": "complete", "waited_ms": 1830, "failures": [] } } }
+```
+
+超时：`code=2002`，`message` 形如 `action execution failed: wait_for timed out after 15000 ms; last: challenge_title=Just a moment...`——
+仍停在挑战页时按登录 / 验证码处理（等人工），不要循环重试。录制脚本 `record.steps` 里可直接写
+`{"action":"wait_for","params":{"challenge":true,"timeout_ms":15000}}`。

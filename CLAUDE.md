@@ -26,6 +26,7 @@ OpenCode / pi / OpenClaw / MCP 等) 完成页面浏览、调试与自动化采�
 - **版本匹配（插件模式，0.8.0）**：桥接按扩展 hello 上报的版本 / 协议 / 能力清单判定 `version_match`（`ok` / `extension_outdated` / `extension_too_old` / `bridge_outdated` / `protocol_mismatch` / `unknown` / `disconnected`），`/v1/status` 的 `version_match.hint` 是给用户的中文处理步骤；不匹配时旧扩展不认识的命令在桥接就被拒（`2105`，`data.hint` / `data.status_page`），清理类命令永远放行。扩展 ≥ 0.5.0 但落后于桥接时桥接自动让扩展重载一次（每个扩展版本一次，不循环）。Chrome 侧提示（扩展 ≥ 0.8.0）：选项页横幅 + 处理步骤 + 一键重载、工具栏红色 `!` 角标、受管 Tab 标题 `GoWebDebugTool ⚠插件过旧 | …` 与橙色 `!` 图标；旧扩展没有这些界面，靠不依赖扩展的诊断页 `GET http://127.0.0.1:29100/` 与 Agent 转告。MCP：`plugin_check_version` 工具、`initialize` 带版本摘要、不匹配时每次工具结果末尾追加 `⚠ 版本警告`。**Agent 处理 `2105`：不重试，原文转告 `data.hint` 并停下等用户。** 完整方案见 [`docs/EXTENSION_VERSION_MATCH.md`](./docs/EXTENSION_VERSION_MATCH.md)。
 - **多实例（插件模式，0.8.1）**：同一份解压扩展（manifest 带固定 `key`）可以加载在多个 Chrome 配置文件里，扩展 ID 相同。桥接同一时刻只服务一个实例（hello 上报 `instance_id`）：在线实例还回应 ping 时，其它实例收到 `hello_busy` 后每 15 秒重试，不再互相顶替（≤ 0.8.0 两个配置文件同时开着时每秒互换一次，在途命令全部 `2100`）；默认先到先得，`POST /v1/extension/prefer {"instance_id": …}`（MCP `plugin_prefer_extension`）或该配置文件的扩展选项页「设为首选」可以指定。**受管 Tab 开在在线实例所属配置文件的窗口里**。详见 [`chrome_plugin_none_cdp/README.md`](./chrome_plugin_none_cdp/README.md) §4.8。
 - **同源 fetch 挑战预热（插件模式，0.8.2）**：`look info=fetch` 新增可选参数 `challenge_status`（状态码数组，如 `[405]`）。瑞数 / nox 等反爬对直接 `fetch` 返回只含 JS 挑战的小页面，受管 Tab 真实导航一次才种下动态 cookie：首次响应状态码命中列表时扩展导航到该地址一次（复用 `navigate` 规则）再原样重发一次，结果带 `warmup_navigated` / `first_status`；导航失败返回首次响应 + `warmup_error`。最多一次、不循环，不传时行为不变；哪些状态码算挑战由调用方按站点指定。见 [`chrome_plugin_none_cdp/README.md`](./chrome_plugin_none_cdp/README.md) §4.2。
+- **条件等待与挑战页就绪（双模式，0.8.3）**：两模式 `wait_for` 同一套条件词表——`ready_state` / `url_contains` / `text` / `selector` / `selector_visible` / `selector_absent` / `title_contains` / `title_not_match`（正则）/ `challenge:true`（= 页面不再是「Just a moment / 安全验证…」挑战页且没有挑战容器）。反爬站点导航后先等 `challenge` 再等业务选择器；**只等待、不绕过**。CDP 模式此前只有 `wait`（固定时长 / 选择器可见），0.8.3 起补齐 `wait_for`（`chrome_wait_for.go`）。插件旧扩展（<0.8.3）收到新条件会被桥接以 `2105` 拒绝（它会把未知条件当成立），不会静默跳过等待。见 [`docs/ACTIONS.md`](./docs/ACTIONS.md) §8.4、[`docs/RECORDING.md`](./docs/RECORDING.md) §4。
 - 插件安装、构建与 API 唯一入口：[`chrome_plugin_none_cdp/README.md`](./chrome_plugin_none_cdp/README.md)；Agent Tools 自动加载入口：[`chrome_plugin_none_cdp/CLAUDE.md`](./chrome_plugin_none_cdp/CLAUDE.md) 与 [`chrome_plugin_none_cdp/AGENTS.md`](./chrome_plugin_none_cdp/AGENTS.md)（内容一致）。
 
 ### 技术栈
@@ -90,6 +91,7 @@ OpenCode / pi / OpenClaw / MCP 等) 完成页面浏览、调试与自动化采�
 ├── handler_screenshot_web.go     GET /Screenshot 与 GET /Screenshots（浏览器直开截图 / 截图画廊）
 ├── chrome_actions.go             所有 action 的具体实现 (click/input/eval_js/...)
 ├── chrome_recording.go           CDP 录制：screencast 帧、会话、脚本步骤与光标叠层
+├── chrome_wait_for.go            CDP wait_for：与插件 check 同源的条件谓词轮询（含挑战页就绪）
 ├── recorder/                     双模式共享录制引擎（帧队列/时间轴/ffmpeg MP4/AVI 兜底）
 ├── chrome_inspect.go             所有 info 的具体实现 (console/network/dom/...)
 ├── chrome_inspect_screenshot.go  截图捕获实现（POST base64 与原始字节共用同一逻辑）

@@ -218,6 +218,21 @@ modifier 支持: `ctrl/control/shift/alt/option/meta/cmd/command`，大小写不
 轻量保活：执行 `document.title` 只读操作，刷新 `LastUsedAt`，防止 Janitor 回收。
 推荐在长对局中每 4 分钟调用一次。
 
+### 8.4 wait / wait_for
+
+- `wait`：`selector`（等到可见，`timeout_ms` 默认 10 s）或 `duration_ms`（固定等待）。
+- `wait_for`（`chrome_wait_for.go`，**条件轮询**，与插件模式 `wait_for` 同一套条件词表）：`timeout_ms` 默认 30000、
+  `poll_ms` 默认 500（下限 100）；条件字段至少一项，可平铺在 `params` 也可放进 `params.ready`：
+  `ready_state`（`interactive`/`complete`）、`url_contains`、`text`、`selector`、`selector_visible`、
+  `selector_absent`、`title_contains`、`title_not_match`（正则）、`challenge`。
+- `challenge:true` = 页面不再处于人机挑战态：标题不匹配
+  `just a moment|attention required|security check|access denied|verifying|checking your browser|unusual traffic|安全验证|访问验证|请完成验证|输入验证码|验证失败|人机验证|滑块验证`，
+  且页面里没有 `#challenge-form,#cf-challenge-running,.nc_wrapper,#captcha,.geetest_panel,.geetest_holder,#verify-form,.captcha-container`。
+  常量与 `chrome_plugin_none_cdp/page_operation.js` 的 `CHALLENGE_TITLE/CHALLENGE_SELECTOR` 逐字一致（`chrome_wait_for_test.go` 断言）。
+- 返回 `{matched:true,url,title,ready_state,waited_ms,failures:[]}`；超时 `2002`，`message` 带最后一次 `failures`。
+  反爬站点导航后先 `wait_for {challenge:true}` 再等业务选择器；**只等待、不绕过**，仍停在挑战页按登录 / 验证码处理等人工。
+- 实现是 `runtime.Evaluate` 轮询一个与插件 `check` 同源的 JS 谓词（`waitPredicateJS`），单测通过 `waitForProbe` 缝注入假序列。
+
 ---
 
 ## 9. 错误处理
