@@ -154,6 +154,10 @@ type Session struct {
 	encodedPath string
 	stopAt      time.Time
 
+	// sendMu 串行化「向 framesCh 投递」与「关闭 framesCh」。AddFrame 先在 mu 下检查状态、再放开锁去
+	// 发送，Stop 关闭通道时两者可能并发：向已关闭的通道发送会 panic，直接拖垮整个进程
+	// （2026-12-21 修复，-race 下 TestRecordScriptRunsStepsAndKeepsStepsInResult 可复现）。
+	sendMu        sync.Mutex
 	mu            sync.Mutex
 	frames        int
 	dropped       int
@@ -219,6 +223,10 @@ func (s *Session) AddFrame(data []byte, at time.Time) {
 	if len(data) == 0 {
 		return
 	}
+	// 状态检查与发送都放在 sendMu 内：Stop 先改状态、再持 sendMu 关闭通道，
+	// 所以只要这里看到的是 StateRecording，发送完成之前通道不会被关闭。
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
 	s.mu.Lock()
 	if s.state != StateRecording {
 		s.mu.Unlock()
@@ -267,7 +275,9 @@ func (s *Session) Stop(discard bool) {
 		s.stopAt = time.Now()
 		s.mu.Unlock()
 		s.overlay.close()
+		s.sendMu.Lock()
 		close(s.framesCh)
+		s.sendMu.Unlock()
 		go s.finalize(discard)
 	})
 }

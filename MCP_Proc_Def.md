@@ -60,6 +60,10 @@ HTTP/WebSocket 桥接 + stdio MCP，不开启 CDP。插件只列出和操作带
 
 > `-d` 与 `-u` 不能同时使用。`-c` 与其余参数可叠加。
 
+> `-u` 与 `-d` 都**先**按配置端口（或 `--port`）的 PID 文件停旧实例，**之后**才做端口探测；`-u` 完全不做
+> 端口探测、不回写配置。旧版在实例运行时执行 `-u` 会把自己的监听端口当成「被占用」而顺延端口并回写配置，
+> 随后按新端口找不到 PID 文件——实例没停掉，`listen_port` 还被改坏（2026-12-21 修复）。
+
 **首次启动行为**：若 `GoWebDebugTool.conf` 不存在，会按默认值生成；若存在但语法非法 (JSON 解析失败)，
 不会被覆盖，进程以非零退出并在日志中明确指出错误所在行，等待人工修复。
 
@@ -295,7 +299,8 @@ JS 调用 `window.close()`、标签页崩溃等情况），关闭时自动清理
 | `chrome_user_data_dir` | string | `""` | 自定义用户数据目录；空则使用临时目录 |
 | `chrome_width` | int | `1920` | 浏览器窗口宽度 |
 | `chrome_height` | int | `1080` | 浏览器窗口高度 |
-| `anti_detect` | bool | `true` | 反自动化检测开关。开启时新建 Chrome 会注入 `--enable-automation=false` + `--disable-blink-features=AutomationControlled`，并预装 `navigator.webdriver` 的 `Page.addScriptToEvaluateOnNewDocument` shim，对 WAF 的 webdriver 检测返回 `false`。需要原始 chromedp 行为时改为 `false`。 |
+| `anti_detect` | bool | `true` | 反自动化检测开关。开启时新建 Chrome 会注入 `--enable-automation=false` + `--disable-blink-features=AutomationControlled`，并预装 `navigator.webdriver` 的 `Page.addScriptToEvaluateOnNewDocument` shim，对 WAF 的 webdriver 检测返回 `false`。headless 时还会把不含 `Headless` 的默认 UA 写入 Chrome 启动参数（对主框架和跨站 iframe 同时生效，见 6.4）。需要原始 chromedp 行为时改为 `false`。 |
+| `default_user_agent` | string | `""` | 全局默认 User-Agent。非空时作为 Chrome 启动参数 `--user-agent`，进程内所有框架（含跨站 iframe）统一生效；为空且 `anti_detect=true` 时用反检测的默认 UA。请求参数 `user_agent` 的优先级高于它。 |
 | `max_pages` | int | `32` | 同时受管的最大页面数 |
 | `chrome_idle_timeout_seconds` | int | `300` | 单个 entry 闲置超过 N 秒（无 HTTP 调用）自动清理并 kill Chrome；`<= 0` 禁用（永不因闲置关闭）。长会话场景（10-20 分钟以上无人操作）建议设为 `1800` 或 `0`，或用 `heartbeat` action 每 4 分钟主动保活。 |
 | `chrome_max_lifetime_seconds` | int | `14400` | 单 Chrome 进程最长存活秒数（自 allocator 创建起计）；`<= 0` 禁用。默认 4h 对齐超长会话端到端回归需求（旧 3600s 默认在跨 cron 长测试 1h 处会强制中断）|
@@ -352,6 +357,15 @@ JS 调用 `window.close()`、标签页崩溃等情况），关闭时自动清理
 
 三层互为冗余，任何一层回归不会单独暴露指纹。当通过 `auto_connect=true` 接入外部 Chrome 时，
 `defaultCreateCtx` 不注入 flag，但 page-level shim 仍会装上（取决于 opts）。
+
+4. **浏览器级 UA**（headless）：headless 下 Chrome 的 UA 带 `HeadlessChrome`，而页面级的
+   `Emulation.setUserAgentOverride` 只作用于主框架——跨站 iframe（OOPIF）里的脚本以及它发起的
+   XHR / fetch 仍然是 `HeadlessChrome`（实测：iframe 的导航请求带覆盖后的 UA，iframe 内的 fetch 不带）。
+   按 UA 拦截的 WAF（如 Tencent EdgeOne）会直接挡掉这些请求，表现为 iframe 里的数据接口全部失败、
+   页面显示「暂无数据」。所以 `anti_detect=true` 且 headless 时，用真实 Chrome 主版本号（`chrome --version`）
+   生成不含 `Headless` 的 UA 写入启动参数 `--user-agent`，对全部框架生效；配置了 `default_user_agent`
+   时改用配置值作为启动参数。接入外部浏览器（`auto_connect`）改不了启动参数，退回页面级覆盖，
+   只保证主框架不含 `Headless`。
 
 如需进一步定制（例如覆写 `navigator.languages` / `navigator.plugins`），使用 `action=add_script`
 跨导航注入自定义脚本。

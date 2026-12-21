@@ -55,6 +55,28 @@ func main() {
 		startPort = flagPort
 	}
 
+	// -u 只做停止：必须先于端口探测。否则本实例还在运行时，探测会把自己的监听端口
+	// 当成「被占用」而顺延端口并回写配置，随后按新端口找不到 PID 文件——旧实例没停掉，
+	// 配置里的 listen_port 还被改坏。
+	if flagStop {
+		if err := stopService(stopPIDFile(cfg, flagPort)); err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			os.Exit(1)
+		}
+		fmt.Println("stopped")
+		return
+	}
+
+	// -d（父进程）：同样先按 PID 文件停掉本端口的旧实例，再探测端口。
+	// 不先停的话端口被旧实例占着，探测会顺延端口，结果是旧实例没停、又多起一个新端口的实例。
+	isDaemonParent := flagDaemon && os.Getenv("GWDT_DAEMON_CHILD") == ""
+	if isDaemonParent {
+		if err := killExisting(stopPIDFile(cfg, flagPort)); err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			os.Exit(1)
+		}
+	}
+
 	// 自动探测可用端口（R3 端口自动探测需求）
 	// 最多尝试 50 个端口（含 startPort 本身共 51 次探测）
 	resolvedPort, err := ResolveAvailablePort(cfg.ListenHost, startPort, 50)
@@ -86,31 +108,18 @@ func main() {
 	effPIDFile := cfg.EffectivePIDFile(cfg.ListenPort)
 	effLogFile := cfg.EffectiveLogFile(cfg.ListenPort)
 
-	if flagStop {
-		if err := stopService(cfg); err != nil {
-			fmt.Fprintln(os.Stderr, err.Error())
-			os.Exit(1)
-		}
-		fmt.Println("stopped")
-		return
-	}
-
-	if flagDaemon {
+	if isDaemonParent {
 		// In daemon mode, kill any existing PID, then re-exec ourselves
 		// detached. The respawned child runs in foreground mode but writes
 		// its PID to the file and ignores the controlling terminal.
-		if os.Getenv("GWDT_DAEMON_CHILD") == "" {
-			if err := killExisting(cfg); err != nil {
-				fmt.Fprintln(os.Stderr, err.Error())
-				os.Exit(1)
-			}
-			if err := relaunchDetached(flagConfig, instanceName, flagPort); err != nil {
-				fmt.Fprintln(os.Stderr, err.Error())
-				os.Exit(1)
-			}
-			fmt.Println("started (daemon)")
-			return
+		if err := relaunchDetached(flagConfig, instanceName, flagPort); err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			os.Exit(1)
 		}
+		fmt.Println("started (daemon)")
+		return
+	}
+	if flagDaemon {
 		// Child: fall through to normal run, but write our PID.
 	}
 
@@ -183,8 +192,17 @@ Multi-instance:
   Each instance gets its own PID file: GoWebDebugTool.<port>.pid`)
 }
 
-func stopService(cfg *Config) error {
-	pidFile := cfg.EffectivePIDFile(cfg.ListenPort)
+// stopPIDFile 返回 -u / -d 停旧实例时使用的 PID 文件。端口取 --port 覆盖后的值，
+// 不经过端口探测：探测可能顺延端口，而旧实例的 PID 文件永远按它实际监听的端口命名。
+func stopPIDFile(cfg *Config, flagPort int) string {
+	port := cfg.ListenPort
+	if flagPort > 0 {
+		port = flagPort
+	}
+	return cfg.EffectivePIDFile(port)
+}
+
+func stopService(pidFile string) error {
 	pid, err := ReadPID(pidFile)
 	if err != nil {
 		return fmt.Errorf("read PID file: %w", err)
@@ -198,8 +216,7 @@ func stopService(cfg *Config) error {
 	return ClearPID(pidFile)
 }
 
-func killExisting(cfg *Config) error {
-	pidFile := cfg.EffectivePIDFile(cfg.ListenPort)
+func killExisting(pidFile string) error {
 	pid, err := ReadPID(pidFile)
 	if err != nil || pid == 0 {
 		return nil

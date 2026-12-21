@@ -51,6 +51,20 @@ chromedp.Flag("disable-blink-features", "AutomationControlled"),
 - 移除 Chrome 顶部的 "Chrome is being controlled by automated software" 横幅
 - 禁用 Blink 引擎的 `AutomationControlled` feature，阻止 `navigator.webdriver` 被自动设为 true
 
+### 3.1 启动参数 `--user-agent`（2026-12-21）
+
+headless 下 Chrome 的 UA 带 `HeadlessChrome`。页面级的 `Emulation.setUserAgentOverride` 只作用于主框架，
+跨站 iframe（OOPIF）里的脚本和它发起的 XHR / fetch 仍然是 `HeadlessChrome`，按 UA 拦截的 WAF 会直接挡掉
+（实测体彩网 `webapi.sporttery.cn` 回 567，页面显示「暂无数据」）。`defaultCreateCtx()` 因此在
+`anti_detect=true` 且 headless 时追加：
+
+```go
+chromedp.Flag("user-agent", <不含 Headless 的 Chrome UA>)   // chrome_user_agent.go
+```
+
+UA 用本机 Chrome 的真实主版本号（`chrome --version`）拼接，取不到版本号时不加该参数。配置了
+`default_user_agent` 时改用配置值。实现见 `chrome_user_agent.go`。
+
 ---
 
 ## 4. Layer 2: 页面注入层
@@ -170,8 +184,9 @@ navigator.mediaDevices.enumerateDevices = function() {
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
-| `anti_detect` | `true` | 启用 Layer 1 + Layer 2 |
+| `anti_detect` | `true` | 启用 Layer 1 + Layer 2（headless 时含 3.1 的默认 UA） |
 | `human_like` | `false` | 启用 Layer 3 后台鼠标抖动 |
+| `default_user_agent` | `""` | 全局默认 UA，写入启动参数 `--user-agent`，对跨站 iframe 同样生效 |
 
 请求级覆盖：
 - `POST /NewChromePage` 的 `human_like: true` 可逐页启用鼠标抖动

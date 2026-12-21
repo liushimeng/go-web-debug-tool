@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
-	"github.com/chromedp/cdproto/emulation"
 	"github.com/chromedp/cdproto/fetch"
 	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/network"
@@ -322,6 +321,9 @@ type NetworkEvent struct {
 	Status     int64     `json:"status,omitempty"`
 	StatusText string    `json:"status_text,omitempty"`
 	MimeType   string    `json:"mime_type,omitempty"`
+	// FrameURL 非空表示事件来自跨站 iframe（OOPIF）探针，值是该 iframe 的地址；
+	// 为空表示来自主框架 / 同进程框架。
+	FrameURL string `json:"frame_url,omitempty"`
 }
 
 // ringBuf is a thin generic ring buffer for Console/Network events.
@@ -408,6 +410,15 @@ type PageEntry struct {
 
 	// jitterCancel 取消鼠标抖动 goroutine 的上下文。nil 表示未启用。
 	jitterCancel context.CancelFunc
+
+	// reqMethods：request 阶段的 HTTP 方法（键 -> 方法），供 response 事件回填 Method。
+	// 见 chrome_network_events.go。
+	reqMethods map[string]string
+
+	// frameProbes：本页面跨站 iframe（OOPIF）采集探针的登记表（targetID -> 探针槽）；
+	// frameProbeTotal 是页面生命周期内累计创建的探针数。见 chrome_frame_probe.go。
+	frameProbes     map[target.ID]*frameProbeSlot
+	frameProbeTotal int
 }
 
 func (e *PageEntry) pageState() PageState {
@@ -469,6 +480,10 @@ type CreatePageOpts struct {
 	// UserAgent overrides the browser's User-Agent string via CDP
 	// emulation.SetUserAgentOverride when non-empty.
 	UserAgent string
+	// LaunchUserAgent 是配置项 default_user_agent（不含请求级 user_agent 覆盖）。非空时
+	// 作为 Chrome 启动参数 --user-agent，进程内所有框架（含跨站 iframe）统一生效。
+	// 见 chrome_user_agent.go。
+	LaunchUserAgent string
 	// BlockResources lists resource types to intercept and fail (e.g.
 	// "Image", "Stylesheet", "Font"). Empty slice means no blocking.
 	BlockResources []string
@@ -680,20 +695,21 @@ func (pm *PageManager) New(params NewPageParams) (string, string, string, error)
 	}
 
 	opts := CreatePageOpts{
-		URL:            params.URL,
-		Headless:       params.Headless || pm.cfg.ChromeHeadless,
-		NoSandbox:      pm.cfg.ChromeNoSandbox,
-		UserDataDir:    pm.cfg.ChromeUserDataDir,
-		RemoteDebugURL: pm.cfg.RemoteDebugURL,
-		UseRemote:      pm.cfg.AutoConnect && pm.cfg.RemoteDebugURL != "",
-		WaitUntil:      params.WaitUntil,
-		PageTimeout:    time.Duration(pm.cfg.PageTimeoutSeconds) * time.Second,
-		Width:          pm.cfg.ChromeWidth,
-		Height:         pm.cfg.ChromeHeight,
-		AntiDetect:     pm.cfg.AntiDetect,
-		UserAgent:      userAgent,
-		BlockResources: blockResources,
-		HumanLike:      params.HumanLike || pm.cfg.HumanLike,
+		URL:             params.URL,
+		Headless:        params.Headless || pm.cfg.ChromeHeadless,
+		NoSandbox:       pm.cfg.ChromeNoSandbox,
+		UserDataDir:     pm.cfg.ChromeUserDataDir,
+		RemoteDebugURL:  pm.cfg.RemoteDebugURL,
+		UseRemote:       pm.cfg.AutoConnect && pm.cfg.RemoteDebugURL != "",
+		WaitUntil:       params.WaitUntil,
+		PageTimeout:     time.Duration(pm.cfg.PageTimeoutSeconds) * time.Second,
+		Width:           pm.cfg.ChromeWidth,
+		Height:          pm.cfg.ChromeHeight,
+		AntiDetect:      pm.cfg.AntiDetect,
+		UserAgent:       userAgent,
+		LaunchUserAgent: pm.cfg.DefaultUserAgent,
+		BlockResources:  blockResources,
+		HumanLike:       params.HumanLike || pm.cfg.HumanLike,
 	}
 
 	ctx, cancel, allocCancel, err := pm.createCtx(pm.rootCtx, opts)
@@ -831,6 +847,9 @@ func (pm *PageManager) cleanupEntry(e *PageEntry, reason closeReason) {
 
 	// 正在录制的页面：先收尾，已录素材照常产出，不能随页面一起丢掉
 	recorders.onPageClosed(e)
+
+	// 停掉跨站 iframe 探针（必须在取消页面上下文之前，原因见 chrome_frame_probe.go）
+	e.cancelFrameProbes()
 
 	// 取消 page-level CDP context，释放 chromedp 资源
 	if e.Cancel != nil {
@@ -1109,6 +1128,7 @@ func (pm *PageManager) attachListeners(e *PageEntry) {
 			e.mu.Unlock()
 		case *network.EventRequestWillBeSent:
 			e.mu.Lock()
+			e.rememberRequestMethod(string(v.RequestID), v.Request.Method)
 			e.network.push(NetworkEvent{
 				Timestamp: time.Now().UTC(),
 				RequestID: string(v.RequestID),
@@ -1120,16 +1140,8 @@ func (pm *PageManager) attachListeners(e *PageEntry) {
 			e.mu.Unlock()
 		case *network.EventResponseReceived:
 			e.mu.Lock()
-			e.network.push(NetworkEvent{
-				Timestamp:  time.Now().UTC(),
-				RequestID:  string(v.RequestID),
-				Phase:      "response",
-				URL:        v.Response.URL,
-				Status:     v.Response.Status,
-				StatusText: v.Response.StatusText,
-				MimeType:   v.Response.MimeType,
-			})
-			e.lastNetworkPush = time.Now().UTC()
+			e.pushResponse(string(v.RequestID), v.Response.URL, e.requestMethod(string(v.RequestID)),
+				v.Response.Status, v.Response.StatusText, v.Response.MimeType, "")
 			e.mu.Unlock()
 		case *fetch.EventRequestPaused:
 			pm.handleRequestPaused(e, v)
@@ -1140,12 +1152,18 @@ func (pm *PageManager) attachListeners(e *PageEntry) {
 			if pm.logger != nil {
 				pm.logger.Debugf("target.Created type=%s url=%s", v.TargetInfo.Type, v.TargetInfo.URL)
 			}
+		case *target.EventAttachedToTarget:
+			// 跨站 iframe（OOPIF）有自己的 target 与 session，它发起的请求不会出现在本页的
+			// network 事件里；挂一个探针把这些事件采回本页的环形缓冲（chrome_frame_probe.go）。
+			pm.onChildTargetAttached(e, v, frameProbeRootDepth)
 		case *target.EventTargetDestroyed:
 			// 当目标页面被销毁时（用户手动关闭 / JS window.close() / 崩溃），
 			// 自动从注册表中移除对应的 PageEntry 并释放资源。
 			if e.TargetID != "" && v.TargetID == e.TargetID {
 				pm.handlePageClosed(e, closeReasonTargetDestroyed)
 			}
+			// 页面内任意 target 被销毁都通知一次：iframe 被移除或页面跳转时回收对应探针。
+			pm.stopFrameProbe(e, v.TargetID)
 		}
 	})
 }
@@ -1331,6 +1349,11 @@ func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Cont
 				chromedp.Flag("disable-blink-features", "AutomationControlled"),
 			)
 		}
+		// 浏览器级 UA：页面级 Emulation 覆盖管不到跨站 iframe 里的请求，所以配置的
+		// default_user_agent 与反检测的默认 UA 都写进启动参数（chrome_user_agent.go）。
+		if launchUA := browserLevelUserAgent(opts); launchUA != "" {
+			execOpts = append(execOpts, chromedp.Flag("user-agent", launchUA))
+		}
 		if opts.UserDataDir != "" {
 			execOpts = append(execOpts, chromedp.UserDataDir(opts.UserDataDir))
 		}
@@ -1428,12 +1451,8 @@ func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Cont
 		return err
 	}))
 
-	// UserAgent 覆盖
-	if opts.UserAgent != "" {
-		_ = chromedp.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
-			return emulation.SetUserAgentOverride(opts.UserAgent).Do(ctx)
-		}))
-	}
+	// 页面级 UA 覆盖（请求 / 配置的 user_agent；没有任何显式 UA 时给反检测兜底）
+	applyPageUserAgentOverride(ctx, opts, nil)
 
 	return ctx, pageCancel, allocCancel, nil
 }

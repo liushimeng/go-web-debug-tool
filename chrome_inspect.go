@@ -719,7 +719,7 @@ func inspectNetwork(e *PageEntry, p map[string]any) (any, error) {
 		filtered = append(filtered, ev)
 	}
 	out := filterAndLimitEvents(filtered, p, func(ev NetworkEvent) map[string]any {
-		return map[string]any{
+		item := map[string]any{
 			"timestamp":   ev.Timestamp.Format(time.RFC3339Nano),
 			"request_id":  ev.RequestID,
 			"method":      ev.Method,
@@ -728,6 +728,11 @@ func inspectNetwork(e *PageEntry, p map[string]any) (any, error) {
 			"status_text": ev.StatusText,
 			"mime_type":   ev.MimeType,
 		}
+		if ev.FrameURL != "" {
+			// 来自跨站 iframe 探针的事件才带 frame_url（chrome_frame_probe.go）
+			item["frame_url"] = ev.FrameURL
+		}
+		return item
 	})
 	return map[string]any{
 		"events":              out,
