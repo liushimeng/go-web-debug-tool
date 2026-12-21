@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/emulation"
 	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/page"
@@ -123,6 +124,8 @@ func DispatchActionWithCtx(ctx context.Context, e *PageEntry, action string, par
 		return actClearStorage(e, params)
 	case "set_viewport":
 		return actSetViewport(e, params)
+	case "clear_viewport":
+		return actClearViewport(e, params)
 	case "screenshot":
 		return actScreenshot(e, params)
 	case "heartbeat":
@@ -1909,30 +1912,52 @@ func actSetViewport(e *PageEntry, p map[string]any) (any, error) {
 	}
 	mobile, _ := p["mobile"].(bool)
 
+	var out map[string]any
 	err := runCDP(e.Ctx, chromedp.ActionFunc(func(ctx context.Context) error {
-		// 通过 Emulation.setDeviceMetricsOverride 设置视口。
-		// 这是 CDP 原生 API，跨 chromedp 版本稳定可用。
-		return setDeviceMetricsOverride(ctx, int(w), int(h), deviceScale, mobile)
+		if err := setDeviceMetricsOverride(ctx, int(w), int(h), deviceScale, mobile); err != nil {
+			return err
+		}
+		// 回读实际生效的视口，调用方可以核对（此前 set_viewport 退化成
+		// window.resizeTo，普通标签页里是 no-op，返回值却永远是请求值）。
+		return chromedp.Evaluate(
+			`({width:window.innerWidth,height:window.innerHeight,devicePixelRatio:window.devicePixelRatio})`, &out).Do(ctx)
 	}))
 	if err != nil {
 		return nil, wrapAction(err)
 	}
-	return map[string]any{"width": int(w), "height": int(h), "device_scale_factor": deviceScale, "mobile": mobile}, nil
+	return map[string]any{
+		"width":               int(w),
+		"height":              int(h),
+		"device_scale_factor": deviceScale,
+		"mobile":              mobile,
+		"inner_width":         out["width"],
+		"inner_height":        out["height"],
+		"device_pixel_ratio":  out["devicePixelRatio"],
+	}, nil
 }
 
-// setDeviceMetricsOverride wraps the Emulation domain directly to avoid
-// depending on chromedp's evolving EmulateDevice/Emulate helpers.
-func setDeviceMetricsOverride(ctx context.Context, w, h int, _ float64, _ bool) error {
-	// chromedp's emulation package already imports cdproto. We can't import it
-	// here without adding a new import, so call it through a runtime eval that
-	// asks Chrome to set its own viewport via window.resizeTo and returns the
-	// resulting innerWidth/Height. This is the universal fallback path and
-	// works for both headless and headful modes.
-	js := fmt.Sprintf(
-		`(()=>{try{if(window.outerWidth){window.resizeTo(%d,%d);}}catch(e){};return {width:window.innerWidth,height:window.innerHeight,devicePixelRatio:window.devicePixelRatio};})()`,
-		w, h)
-	var out map[string]any
-	return chromedp.Evaluate(js, &out).Do(ctx)
+// actClearViewport 清除 set_viewport 设置的 Emulation 视口覆盖，回到窗口自身尺寸。
+func actClearViewport(e *PageEntry, _ map[string]any) (any, error) {
+	if err := runCDP(e.Ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		return clearDeviceMetricsOverride(ctx)
+	})); err != nil {
+		return nil, wrapAction(err)
+	}
+	return map[string]any{"cleared": true}, nil
+}
+
+// setDeviceMetricsOverride 通过 CDP 原生 Emulation 域真正设置视口。
+//
+// 历史实现退化成 `window.resizeTo()` 的 JS 求值：普通标签页里 resizeTo 是 no-op
+// （只有 script 打开的弹窗能改窗口大小），于是 set_viewport 返回成功但视口纹丝不动，
+// 调用方按「已经设成 375 宽」去做响应式验证会得到错误结论。
+func setDeviceMetricsOverride(ctx context.Context, w, h int, scale float64, mobile bool) error {
+	return emulation.SetDeviceMetricsOverride(int64(w), int64(h), scale, mobile).Do(ctx)
+}
+
+// clearDeviceMetricsOverride 清除视口覆盖。
+func clearDeviceMetricsOverride(ctx context.Context) error {
+	return emulation.ClearDeviceMetricsOverride().Do(ctx)
 }
 
 func actScreenshot(e *PageEntry, p map[string]any) (any, error) {

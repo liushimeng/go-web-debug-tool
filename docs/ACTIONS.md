@@ -201,15 +201,36 @@ modifier 支持: `ctrl/control/shift/alt/option/meta/cmd/command`，大小写不
 
 ## 8. 其它
 
-### 8.1 set_viewport
+### 8.1 set_viewport / clear_viewport
 
-通过 JS `window.resizeTo()` 设置视口尺寸，支持 `device_scale_factor` 和 `mobile` 参数。
+`set_viewport` 通过 CDP `Emulation.setDeviceMetricsOverride` 设置视口尺寸，`device_scale_factor`
+和 `mobile` 都真实生效；返回请求值与回读的 `inner_width` / `inner_height` / `device_pixel_ratio`。
+`clear_viewport` 调用 `Emulation.clearDeviceMetricsOverride` 复位。
+
+历史实现退化成 `window.resizeTo()`（普通标签页里是 no-op），返回成功但视口不变，
+响应式验证会得到错误结论——2026-12-21 已改为真正的 CDP 调用。
 
 ### 8.2 screenshot
 
 委托给 `inspectScreenshot()`，支持 png/jpeg/full_page/selector/quality。
 
-### 8.3 heartbeat
+截图前会先 `Page.bringToFront()`：headless Chrome 里未激活的 tab 是 `hidden`，
+不产生合成帧，viewport-only 的 `Page.captureScreenshot` 会一直等一帧
+（实测 30~150s，且只有下一个截图请求到达才返回）。激活后截图稳定在几百毫秒。
+`captureBeyondViewport` 的整页截图会强制重绘，所以整页截图原本就不受这个 bug 影响。
+
+### 8.3 对话框（alert / confirm / prompt / beforeunload）
+
+页面弹出的 JS 对话框由工具自动关闭，并记录到 `info=dialog`：
+
+- `beforeunload` → 放行（`accept=true`），否则 `navigate` 会被取消；
+- `alert` / `confirm` / `prompt` → 取消（`accept=false`），`confirm` 返回 `false`，不会替用户确认删除等危险操作。
+
+不自动关闭的后果：Page 域启用时未处理的对话框会阻塞渲染进程主线程，该 tab 上所有后续命令
+（`eval_js` / `click` / `screenshot` / `navigate` …）都会一直等到超时（实测每条 60s），
+而对话框不会自己消失。需要「确定」语义时用 `eval_js` 覆盖 `window.confirm`。
+
+### 8.4 heartbeat
 
 ```json
 {"action": "heartbeat", "params": {}}
@@ -218,7 +239,7 @@ modifier 支持: `ctrl/control/shift/alt/option/meta/cmd/command`，大小写不
 轻量保活：执行 `document.title` 只读操作，刷新 `LastUsedAt`，防止 Janitor 回收。
 推荐在长对局中每 4 分钟调用一次。
 
-### 8.4 wait / wait_for
+### 8.5 wait / wait_for
 
 - `wait`：`selector`（等到可见，`timeout_ms` 默认 10 s）或 `duration_ms`（固定等待）。
 - `wait_for`（`chrome_wait_for.go`，**条件轮询**，与插件模式 `wait_for` 同一套条件词表）：`timeout_ms` 默认 30000、

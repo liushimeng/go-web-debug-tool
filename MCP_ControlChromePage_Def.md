@@ -57,7 +57,9 @@ Content-Type: application/json
 | `delete_cookie` | `name`, `domain` (可选, 留空则取当前 host) | 删除 Cookie |
 | `set_storage` | `kind` (`"local"`/`"session"`, 默认 `"local"`) + `items` (object{key:value}) 或 `key`+`value` | 写入/批量写入 localStorage / sessionStorage |
 | `clear_storage` | `kind` (`"local"`/`"session"`, 默认 `"local"`), `keys` (string[] 可选, 不传则清空全部) | 清空 localStorage / sessionStorage（全部或指定 key） |
-| `set_viewport` | `width` (int), `height` (int), `device_scale_factor` (number, 默认 1), `mobile` (bool) | 调整浏览器视口大小（CSS 像素），同时影响后续截图分辨率 |
+| `set_viewport` | `width` (int), `height` (int), `device_scale_factor` (number, 默认 1), `mobile` (bool) | 用 `Emulation.setDeviceMetricsOverride` 真正调整视口（CSS 像素），影响后续截图分辨率与响应式断点；返回请求值与回读的 `inner_width` / `inner_height` / `device_pixel_ratio`。用 `clear_viewport` 复位 |
+| `clear_viewport` | — | 清除 `set_viewport` 的 Emulation 视口覆盖，回到窗口自身尺寸；返回 `{cleared: true}` |
+| `eval_js` 等任意 action | — | 页面里的 `alert`/`confirm`/`prompt` 会被自动关闭（`beforeunload` 放行、其余取消），并记录到 `info=dialog`；不处理的话对话框会阻塞渲染进程，该 tab 上所有后续命令都会等到超时。 |
 | `screenshot` | `full_page` (bool, 默认 `false`), `format` (`"png"`/`"jpeg"`, 默认 `"png"`), `quality` (int 1-100, 仅 jpeg) | 立即截图 (与 `/LookChromePageInfo info=screenshot` 等价，提供给习惯 control 入口的 Agent) |
 | `start_recording` | `fps`(默认 15), `width`/`height`, `max_width`/`max_height`, `quality`, `cursor`, `output_path`, `max_duration_ms` | 开始后台录制，立即返回 `recording_id`；完整字段见 [`docs/RECORDING.md`](./docs/RECORDING.md)。 |
 | `stop_recording` | `wait_ms`(默认 30000，封顶 55000), `discard`(默认 false), `keep_frames` | 停止采集并合成；返回路径、帧数、时长、编码器与降级/中断标记。 |
@@ -446,7 +448,10 @@ adopt 已有标签、或需要补装其它 hook 时调用此 action。
 }
 ```
 
-### 8.11 调整视口
+### 8.11 调整视口 / 复位视口
+
+`set_viewport` 走 CDP `Emulation.setDeviceMetricsOverride`，视口会真实变化
+（此前版本退化成 `window.resizeTo()`，普通标签页里是 no-op，返回成功但视口不变）。
 
 ```json
 {
@@ -455,6 +460,17 @@ adopt 已有标签、或需要补装其它 hook 时调用此 action。
   "params": { "width": 1280, "height": 800, "device_scale_factor": 2 }
 }
 ```
+
+```json
+{
+  "page_id": "p_8f2a3c91",
+  "action": "clear_viewport",
+  "params": {}
+}
+```
+
+> 截图前工具会自动 `Page.bringToFront`：headless 下未激活的 tab 不产合成帧，
+> viewport 截图会挂住几十秒；激活后截图稳定在几百毫秒。
 
 ### 8.12 按键序列
 

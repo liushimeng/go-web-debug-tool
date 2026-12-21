@@ -100,8 +100,10 @@ func getOrCreateSharedAlloc(key string, create func() (context.Context, context.
 	// 把锚点 tab 标记为内部页（best-effort）：导航到内部专用 URL。该 tab 用于
 	// 持有 Browser 句柄、供所有页面继承开新 tab，不对外暴露——SyncWithBrowser
 	// 采纳新 tab 时会跳过该 URL，避免内部页污染 ListChromePages 与 max_pages。
-	// 注意：不要尝试 CloseTarget 关闭锚点 tab——经 browser executor 关闭会
-	// 破坏共享 Browser 连接，导致后续页面 newTarget 报 "no browser is open"。
+	// 注意：不要尝试 CloseTarget 关闭锚点 tab——它是浏览器里唯一的 tab，关掉
+	// 会让 headless Chrome 直接退出（后续 newTarget 报 "no browser is open"）。
+	// 页面 tab 的可见性改由 defaultCreateCtx 里的 ensurePageVisible 处理
+	// （headless 下后创建的 tab 是 hidden，不产合成帧，截图会挂住）。
 	_ = chromedp.Run(anchorCtx, chromedp.Navigate(anchorInternalURL))
 	// 包装 teardown：取消原始 allocator 上下文（杀 Chrome 并等待进程退出，
 	// chromedp 的 cancelWait 内部 a.wg.Wait()），随后移除注册表条目。
@@ -419,6 +421,10 @@ type PageEntry struct {
 	// frameProbeTotal 是页面生命周期内累计创建的探针数。见 chrome_frame_probe.go。
 	frameProbes     map[target.ID]*frameProbeSlot
 	frameProbeTotal int
+
+	// dialogs 记录本页面最近的 JS 对话框（alert/confirm/prompt/beforeunload），
+	// 由 attachListeners 里的 Page.javascriptDialogOpening 填充（见 chrome_dialogs.go）。
+	dialogs []DialogEvent
 }
 
 func (e *PageEntry) pageState() PageState {
@@ -1152,6 +1158,12 @@ func (pm *PageManager) attachListeners(e *PageEntry) {
 			if pm.logger != nil {
 				pm.logger.Debugf("target.Created type=%s url=%s", v.TargetInfo.Type, v.TargetInfo.URL)
 			}
+		case *page.EventJavascriptDialogOpening:
+			// 对话框会阻塞渲染进程主线程：不自动关闭的话，该 tab 上所有后续命令
+			// 都会等到超时（实测每条 60s）。见 chrome_dialogs.go。
+			pm.handleDialogOpening(e, v)
+		case *page.EventJavascriptDialogClosed:
+			e.recordDialogClosed()
 		case *target.EventAttachedToTarget:
 			// 跨站 iframe（OOPIF）有自己的 target 与 session，它发起的请求不会出现在本页的
 			// network 事件里；挂一个探针把这些事件采回本页的环形缓冲（chrome_frame_probe.go）。
@@ -1413,6 +1425,10 @@ func defaultCreateCtx(parent context.Context, opts CreatePageOpts) (context.Cont
 		}
 		return nil, nil, nil, err
 	}
+	// 新页面 tab 在 headless 下是 hidden（共享锚点 tab 保持 visible），hidden tab
+	// 不产合成帧，viewport 截图会挂住几十秒。建页时先 bringToFront 激活它；
+	// 截图路径还会再确保一次（ensurePageVisible），多页并存时也不会漏。
+	ensurePageVisible(ctx)
 	// Page-level shim: runs before any of the page's own scripts on every
 	// navigation, so navigator.webdriver === false even on the first paint.
 	// Best-effort: a failure here just means the flag/script layers above
@@ -1490,7 +1506,10 @@ func (pm *PageManager) SyncWithBrowser(anchor *PageEntry) []string {
 	if anchor == nil || anchor.Ctx == nil {
 		return nil
 	}
-	// Use the browser-level context so target.GetTargets enumerates ALL pages.
+	// Use the browser-level executor so target.GetTargets enumerates ALL pages.
+	// 不能走 chromedp.Run(anchor.Ctx)：那条路径通过锚点 tab 的 session 发命令，
+	// 锚点 tab 一旦被关掉（用户手动关 / 崩溃 / 被复用方清理）session 就没了，
+	// 整个枚举会静默失败。browser 级 executor 只依赖 Browser 连接。
 	browserCtx := chromedp.FromContext(anchor.Ctx)
 	if browserCtx == nil || browserCtx.Browser == nil {
 		return nil
@@ -1498,12 +1517,9 @@ func (pm *PageManager) SyncWithBrowser(anchor *PageEntry) []string {
 	parentCtx, parentCancel := context.WithTimeout(anchor.Ctx, 2*time.Second)
 	defer parentCancel()
 
-	var infos []*target.Info
-	if err := chromedp.Run(parentCtx, chromedp.ActionFunc(func(ctx context.Context) error {
-		var err error
-		infos, err = target.GetTargets().Do(ctx)
-		return err
-	})); err != nil {
+	browserExec := cdp.WithExecutor(parentCtx, browserCtx.Browser)
+	infos, err := target.GetTargets().Do(browserExec)
+	if err != nil {
 		if pm.logger != nil {
 			pm.logger.Debugf("SyncWithBrowser GetTargets failed: %v", err)
 		}

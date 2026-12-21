@@ -49,6 +49,8 @@ func DispatchInspect(e *PageEntry, info string, params map[string]any) (any, err
 		return inspectMetrics(e)
 	case "page_meta":
 		return inspectPageMeta(e)
+	case "dialog":
+		return inspectDialog(e)
 	case "frame_tree":
 		return inspectFrameTree(e)
 	case "viewport":

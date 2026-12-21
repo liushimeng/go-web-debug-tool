@@ -113,6 +113,11 @@ func captureScreenshotRaw(e *PageEntry, p map[string]any) (*ScreenshotCapture, e
 		return nil, fmt.Errorf("%w: save_path must be absolute path, got %q", ErrInvalidParam, savePath)
 	}
 
+	// 截图前把 tab 切到前台：hidden tab 不产合成帧，viewport 截图会挂住（详见
+	// ensurePageVisible 的注释）。放在 save_path 校验之后，避免无浏览器上下文
+	// 的单元测试走到 CDP 调用。
+	ensurePageVisible(e.Ctx)
+
 	var buf []byte
 	var err error
 	switch {

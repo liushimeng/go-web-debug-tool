@@ -39,6 +39,7 @@ Content-Type: application/json
 | `lighthouse` | `categories` (string[], 默认全部), `form_factor` (`"mobile"`/`"desktop"`, 默认 `"desktop"`) | 见下 4.2 |
 | `screenshot` | `full_page` (bool, 默认 `true`), `selector` (string, 可选, 节点截图), `format` (`"png"`/`"jpeg"`, 默认 `"png"`), `quality` (int 1-100, 仅 jpeg), `save_path` (string, **绝对路径**, 可选) | `{ image_base64, format, byte_size, full_page, selector, saved_path }`。**`save_path` 非空时直接落盘**(自动创建父目录),响应里 `image_base64` 为空串、`saved_path` 为绝对路径;Agent 在反复抓大尺寸截图时用落盘模式可避免数 MB 的 base64 字符串在 HTTP 响应中来回传递。人工排错时可用 `GET /Screenshot` / `GET /Screenshots` 直接在浏览器看图,见 [`docs/SCREENSHOT_WEB.md`](./docs/SCREENSHOT_WEB.md)。 |
 | `metrics` | — | 浏览器即时指标 (`navigation`, `paint`) |
+| `dialog` | — | `{ count, dialogs[] }`：本页面最近的 JS 对话框记录（`alert`/`confirm`/`prompt`/`beforeunload`，最多 20 条）。工具会自动关闭对话框（`beforeunload` 放行、其余取消），字段：`timestamp`/`type`/`message`/`url`/`default_prompt`/`handled`（`auto_dismiss`/`auto_accept`/`closed`）。用于确认页面是否弹过框、弹了什么，而不是等待用户处理。 |
 | `page_meta` | — | `{ page_id, url, title, ready_state, viewport, user_agent, languages, created_at, ws_state }`（`ws_state` 见 4.3） |
 | `viewport` | — | `{ width, height, devicePixelRatio, scrollX, scrollY, scrollWidth, scrollHeight }` |
 | `frame_tree` | — | 当前 page 的 frame 树（含子 iframe） |

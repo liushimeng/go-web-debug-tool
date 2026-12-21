@@ -46,6 +46,8 @@
 | `chrome_actions.go` | 1799 | 所有 `action` 的具体实现：DOM 交互、导航、JS 执行、Cookie/Storage 管理等 | `DispatchAction()`, `DispatchActionWithCtx()`, `actClick()`, `actInputText()`, `actEvalJS()`（含 timeout_ms 覆盖）, `actNavigate()`, `actWait()`, `actScreenshot()`, `actHeartbeat()`, `wrapAction()`, 参数辅助 `pStr()/pStrReq()/pNum()` |
 | `chrome_actions_helpers.go` | 294 | 人类行为模拟辅助：Bezier 曲线鼠标移动 + 随机延迟打字；录制时同步光标轨迹 | `actHumanClick()`, `actHumanInput()`, `cubicBezier()` |
 | `chrome_recording.go` | 519 | CDP 网页录制：screencast 帧、会话、脚本步骤、光标叠层与生命周期收尾 | `startRecording()`, `stopRecording()`, `recordingStatus()`, `actRecordScript()`, `recordRunCDP()`, `recordCursorTo()` |
+| `chrome_dialogs.go` | 118 | JS 对话框（alert/confirm/prompt/beforeunload）自动关闭与记录：未处理的对话框会阻塞渲染进程主线程，让该 tab 上所有后续命令等到超时 | `handleDialogOpening()`, `recordDialogClosed()`, `DialogSnapshot()`, `inspectDialog()`, `DialogEvent` |
+| `chrome_page_visibility.go` | 34 | 截图/录屏前 `Page.bringToFront`：headless 下未激活的 tab 不产合成帧，viewport 截图会挂住几十秒 | `ensurePageVisible()` |
 | `chrome_wait_for.go` | 251 | CDP `wait_for`：与插件 `check` 同源的条件谓词轮询（含挑战页就绪 `challenge`） | `actWaitFor()`, `parseWaitCondition()`, `waitPredicateJS`, `waitForProbe` |
 | `recorder/recorder.go` | 385 | 双模式共享会话、帧队列、状态机与结果 | `Start()`, `Session.AddFrame()`, `Session.Stop()`, `Session.Wait()`, `Session.Status()` |
 | `recorder/encode.go` | 407 | 帧时间轴 → ffmpeg concat → H.264 MP4；编码参数与 html-video 对齐 | `Session.writeLoop()`, `Session.finalize()`, `Session.encode()`, `Session.runFfmpeg()` |
@@ -100,7 +102,7 @@
 | 文件 | 行数 | 职责 | 关键符号 |
 |------|------|------|----------|
 | `chrome_inspect.go` | 893 | 所有 `info` 的具体实现：DOM 查询、事件缓冲、存储、性能、探活 | `DispatchInspect()`, `inspectConsole()`, `inspectNetwork()`, `inspectElements()`, `inspectDOM()`, `inspectStorage()`, `inspectCookies()`, `inspectPerformance()`, `inspectMetrics()`, `inspectPageMeta()`, `inspectFrameTree()`, `inspectViewport()`, `inspectURL()`, `inspectTitle()`, `inspectPing()` |
-| `chrome_inspect_screenshot.go` | 158 | 截图实现：POST 语义（base64）与原始字节捕获共用同一逻辑 | `ScreenshotCapture`, `inspectScreenshot()`, `captureScreenshotRaw()` |
+| `chrome_inspect_screenshot.go` | 165 | 截图实现：POST 语义（base64）与原始字节捕获共用同一逻辑 | `ScreenshotCapture`, `inspectScreenshot()`, `captureScreenshotRaw()` |
 
 ### Info 完整列表 (15 个)
 
@@ -156,6 +158,9 @@
 | `handler_screenshot_web_test.go` | 274 | 截图画廊 HTML 转义 / 不泄露 token、会话 Cookie、GET 认证与错误码、query 参数校验 |
 | `chrome_recording_test.go` | 291 | 录制参数/状态机、脚本步骤、关闭页面与 janitor 收尾、动作预算 |
 | `chrome_recording_e2e_test.go` | 179 | 真实 Chrome：输入/点击/滚动 → H.264 MP4 → 全解码与非黑帧（`GWDT_RECORD_E2E=1`） |
+| `chrome_dialogs_test.go` | 120 | 对话框记录/上限/closed 标记、info=dialog 结构、JSON 字段名 |
+| `chrome_page_visibility_test.go` | 60 | bringToFront best-effort、set_viewport 参数校验、clear_viewport 错误路径 |
+| `chrome_page_visibility_e2e_test.go` | 120 | 真实 Chrome：hidden tab 截图不再挂住、set_viewport 真实生效、alert/confirm 不再卡死页面（`GWDT_SCREENSHOT_E2E=1` / `GWDT_DIALOG_E2E=1`） |
 | `recorder/recorder_test.go` | 313 | 真实编码、静帧保持、丢弃/失败、AVI 兜底、偶数尺寸与叠层像素 |
 
 ---
