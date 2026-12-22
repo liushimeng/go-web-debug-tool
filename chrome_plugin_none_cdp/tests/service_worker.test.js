@@ -140,6 +140,8 @@ function createHarness(shared = {}) {
   const runtimeMessageListeners = [];
   // chrome.action 调用记录：工具栏角标 / 标题
   const actionCalls = [];
+  // chrome.alarms.onAlarm 监听器：空闲扫描 + 兜底重连
+  const alarmListeners = [];
   const chrome = {
     action: {
       onClicked: listener(),
@@ -179,7 +181,7 @@ function createHarness(shared = {}) {
     alarms: {
       get: (name, callback) => callback(undefined),
       create() {},
-      onAlarm: listener(),
+      onAlarm: { addListener(fn) { alarmListeners.push(fn); } },
     },
     windows: {
       async update() {},
@@ -333,7 +335,7 @@ function createHarness(shared = {}) {
     tabs, store, sockets, plans, removed, reloads, command: null, context: null, scheduled,
     captures: 0, captureData: Buffer.from([1, 2, 3, 4]).toString("base64"), captureError: "",
     offscreenDoc: null, offscreenClosed: 0, offscreenMessages: [], streamRequests: [],
-    runtimeMessageListeners, actionCalls, createdURLs: [],
+    runtimeMessageListeners, actionCalls, createdURLs: [], alarmListeners,
     dispose: () => {
       for (const timer of timers) {
         clearTimeout(timer);
@@ -666,6 +668,43 @@ test("a service worker restart does not make managed tabs look untouchable to th
   // 紧接着的一次空闲扫描不会把它关掉
   assert.equal(await vm.runInContext("sweepIdleTabs()", restarted.context), 0);
   assert.deepEqual(restarted.removed, []);
+});
+
+test("the idle alarm reconnects a service worker whose bridge link was lost with its timers", async () => {
+  // 桥接重启期间 Service Worker 被回收：socket 已关闭、socketAuthenticated 复位，setTimeout 的重连定时器不复存在
+  const harness = createHarness();
+  await bridgeReady(harness);
+  assert.equal(harness.alarmListeners.length, 1);
+  vm.runInContext("socket.readyState = WebSocket.CLOSED; socketAuthenticated = false;", harness.context);
+  const before = harness.sockets.length;
+  harness.alarmListeners[0]({ name: "gowebplugin_idle_close" });
+  for (let round = 0; round < 100 && harness.sockets.length === before; round += 1) await sleep(10);
+  assert.equal(harness.sockets.length, before + 1, "the alarm must trigger a reconnect when the link is down");
+  // 其它闹钟不触发重连
+  harness.alarmListeners[0]({ name: "something_else" });
+  await sleep(30);
+  assert.equal(harness.sockets.length, before + 1);
+});
+
+test("the idle alarm leaves a healthy or still-connecting link alone and revives a stale one", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const connected = harness.sockets.length;
+  harness.alarmListeners[0]({ name: "gowebplugin_idle_close" });
+  await sleep(30);
+  assert.equal(harness.sockets.length, connected, "an authenticated link must not be reconnected");
+  // 正常进行中的连接尝试（刚发起、尚未鉴权）不打断
+  vm.runInContext("socketAuthenticated = false; connectingSince = Date.now();", harness.context);
+  harness.alarmListeners[0]({ name: "gowebplugin_idle_close" });
+  await sleep(30);
+  assert.equal(harness.sockets.length, connected, "a fresh connection attempt must not be interrupted");
+  // 卡在 CONNECTING 超过阈值的 socket 视为失效：关掉并重连
+  vm.runInContext("socket.readyState = WebSocket.CONNECTING; connectingSince = Date.now() - 11000;", harness.context);
+  const stale = harness.sockets[harness.sockets.length - 1];
+  harness.alarmListeners[0]({ name: "gowebplugin_idle_close" });
+  for (let round = 0; round < 100 && harness.sockets.length === connected; round += 1) await sleep(10);
+  assert.equal(harness.sockets.length, connected + 1, "a stale connecting socket must be replaced");
+  assert.equal(stale.readyState, MockWebSocket.CLOSED);
 });
 
 test("healthy pages keep working: navigation result, eval_js expression and awaited script", async () => {

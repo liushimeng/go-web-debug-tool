@@ -12,6 +12,11 @@ let socket = null;
 let socketAuthenticated = false;
 let reconnectTimer = null;
 let reconnectDelay = 1000;
+// 本轮连接尝试开始的时刻：用来判定卡在 CONNECTING / 未鉴权 OPEN 的 socket 是否已失效（见 ensureConnected）
+let connectingSince = 0;
+// 桥接重启期间 Service Worker 可能被回收，setTimeout 的重连定时器随之丢失，之后没有任何事件会再触发
+// connect()（每分钟的闹钟原本只清扫受管页）。超过这个时长仍没鉴权成功的 socket 视为失效，关掉重连。
+const STALE_CONNECTING_MS = 10000;
 let bridgeURL = DEFAULT_BRIDGE;
 // 多实例：同一份解压扩展可以加载在多个 Chrome 配置文件里（扩展 ID 相同），每个配置文件的 Service Worker
 // 都会来连桥接。instance_id 是本配置文件的随机身份，桥接据此区分实例：同一时刻只让一个实例在线，
@@ -944,6 +949,7 @@ async function connect() {
     const instance = await loadInstanceID();
     const ws = new WebSocket(envelope.data.ws_url);
     socket = ws;
+    connectingSince = Date.now();
     // 这条连接被桥接以 hello_busy 劝退时要等多久再试；0 表示没有被劝退
     let busyRetryMS = 0;
     ws.onopen = () => {
@@ -975,6 +981,7 @@ async function connect() {
       }
       if (message.type === "hello_ok") {
         socketAuthenticated = true;
+        connectingSince = 0;
         reconnectDelay = 1000;
         chrome.storage.local.set({ bridge_connected: true, bridge_last_error: "", bridge_waiting_for: "" });
         // 桥接带回版本匹配结果：不匹配时提示到选项页、工具栏角标与每个受管 Tab 的标题
@@ -1013,7 +1020,10 @@ async function connect() {
     };
     ws.onerror = () => chrome.storage.local.set({ bridge_last_error: "WebSocket connection error" });
     ws.onclose = () => {
-      if (socket === ws) socket = null;
+      if (socket === ws) {
+        socket = null;
+        connectingSince = 0;
+      }
       socketAuthenticated = false;
       chrome.storage.local.set({ bridge_connected: false });
       // 被 hello_busy 劝退的连接已经在处理里排好了下一次尝试，这里不再按断线重连
@@ -1046,6 +1056,24 @@ function scheduleReconnect(delayMS = 0) {
   }, reconnectDelay + Math.floor(Math.random() * 250));
 }
 
+// 闹钟兜底重连（每分钟一次）：连接已鉴权成功就什么都不做；socket 空或已关闭直接重连；
+// 仍在 CONNECTING / 未鉴权 OPEN 的连接只有超过 STALE_CONNECTING_MS 才视为失效（关掉后重连），
+// 避免把一次正常的连接尝试打断成两次。
+function ensureConnected() {
+  if (socket) {
+    const { readyState } = socket;
+    if (readyState === WebSocket.OPEN && socketAuthenticated) return;
+    if ((readyState === WebSocket.OPEN || readyState === WebSocket.CONNECTING)
+      && Date.now() - connectingSince < STALE_CONNECTING_MS) return;
+    const dead = socket;
+    socket = null;
+    connectingSince = 0;
+    try { dead.close(); } catch { /* 已关闭 */ }
+  }
+  reconnectDelay = 1000;
+  connect();
+}
+
 chrome.tabs.onUpdated.addListener((id, changeInfo) => {
   if (!changeInfo.title && !changeInfo.url && changeInfo.status !== "complete") return;
   managedLoaded.then(() => {
@@ -1063,7 +1091,10 @@ chrome.tabs.onRemoved.addListener((id) => {
 
 if (chrome.alarms) {
   chrome.alarms.onAlarm.addListener((alarm) => {
-    if (alarm.name === IDLE_ALARM) sweepIdleTabs().catch(() => {});
+    if (alarm.name !== IDLE_ALARM) return;
+    sweepIdleTabs().catch(() => {});
+    // 桥接重启 / 断线期间 Service Worker 被回收后，重连定时器已丢失，这里是唯一的兜底入口
+    ensureConnected();
   });
 }
 
