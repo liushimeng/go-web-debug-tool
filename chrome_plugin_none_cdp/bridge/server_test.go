@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -115,6 +116,41 @@ func TestBootstrapIsExtensionOnly(t *testing.T) {
 	data := envelope.Data.(map[string]any)
 	if envelope.Code != CodeOK || data["token"] != s.cfg.AuthToken {
 		t.Fatalf("bootstrap = %#v", envelope)
+	}
+}
+
+// 连接日志带实例 ID：多个 Chrome 配置文件加载同一份扩展时，据此分清「同一实例重连 / 重载」与
+// 「另一个配置文件顶上来」。在线连接断开时另记一条，标明是哪个实例掉线（在途命令已以 2100 失败）。
+// 2026-12-27 采集途中扩展进程被重载，日志里只有一收一发两条不含实例的记录，事后分不清是谁重连。
+func TestExtensionLogNamesTheInstance(t *testing.T) {
+	s, ts := testHTTPServer(t)
+	var logs bytes.Buffer
+	s.hub.SetLogger(log.New(&logs, "", 0))
+	hello := extensionHello{Token: s.cfg.AuthToken, ExtensionVersion: ExtensionVersion, InstanceID: "inst-a"}
+	if _, reply := dialExtensionHello(t, s, ts, hello); reply["type"] != "hello_ok" {
+		t.Fatalf("hello reply = %#v", reply)
+	}
+	if first := logs.String(); !strings.Contains(first, "extension connected: instance=inst-a version=") ||
+		strings.Contains(first, "replaced=") {
+		t.Fatalf("the first connect must be logged with its instance and without a replaced one: %s", first)
+	}
+	// 同一实例重连：顶替旧连接（旧连接不是掉线，不记 link lost）
+	logs.Reset()
+	dialExtensionHello(t, s, ts, hello)
+	if again := logs.String(); !strings.Contains(again, "instance=inst-a version=") || !strings.Contains(again, "replaced=inst-a") ||
+		strings.Contains(again, "link lost") {
+		t.Fatalf("a reconnect must name the instance it replaced: %s", again)
+	}
+	// 在线连接断开：记下掉线的实例
+	logs.Reset()
+	last, _ := dialExtensionHello(t, s, ts, hello)
+	last.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !strings.Contains(logs.String(), "extension link lost: instance=inst-a") {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if lost := logs.String(); !strings.Contains(lost, "extension link lost: instance=inst-a") {
+		t.Fatalf("losing the active link must be logged with its instance: %s", lost)
 	}
 }
 

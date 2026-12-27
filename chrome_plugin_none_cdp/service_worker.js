@@ -923,10 +923,25 @@ async function loadInstanceID() {
   return instanceID;
 }
 
+// 进行中的连接尝试。connect() 在建 socket 之前要先读配置、取引导信息（两段 await），这期间 socket 还是空的：
+// 冷启动时脚本顶层的 connect() 与闹钟 / onInstalled 触发的那一次重叠，各自再建一条连接。桥接只保留每个实例
+// 最新的连接，被顶替的那条随即关闭——两条 hello 之间到达的命令以 2100 失败。所以同一段时刻只允许一次尝试。
+let connecting = null;
+
 async function connect() {
   if (socket && [WebSocket.CONNECTING, WebSocket.OPEN].includes(socket.readyState)) return;
+  if (connecting) return connecting;
   clearTimeout(reconnectTimer);
   socketAuthenticated = false;
+  connecting = openSocket();
+  try {
+    await connecting;
+  } finally {
+    connecting = null;
+  }
+}
+
+async function openSocket() {
   try {
     const base = await bridgeSettings();
     const controller = new AbortController();
@@ -952,6 +967,10 @@ async function connect() {
     connectingSince = Date.now();
     // 这条连接被桥接以 hello_busy 劝退时要等多久再试；0 表示没有被劝退
     let busyRetryMS = 0;
+    // 这条连接自己是否已通过桥接鉴权。全局的 socketAuthenticated 只跟着「当前连接」走：被更新的连接顶替的
+    // 旧连接（桥接只保留最新的一条）晚到的 hello_ok / close 都不能改它，否则新连接会被当成未鉴权——命令结果
+    // 不再回传，下一次闹钟还会把健康的连接当成失效的重连。
+    let authenticated = false;
     ws.onopen = () => {
       // 版本匹配：hello 上报扩展版本、协议版本与能力清单，桥接据此判定并做命令门禁（不匹配 → 2105）
       ws.send(JSON.stringify({
@@ -970,8 +989,11 @@ async function connect() {
         // 另一个配置文件里的扩展实例在线：本实例退避等待，不去顶替它（在线实例消失后桥接自然放行）
         busyRetryMS = Number.isFinite(message.retry_after_ms) && message.retry_after_ms > 0
           ? message.retry_after_ms : DEFAULT_BUSY_RETRY_MS;
-        if (socket === ws) socket = null;
-        socketAuthenticated = false;
+        if (socket === ws) {
+          socket = null;
+          socketAuthenticated = false;
+          connectingSince = 0;
+        }
         chrome.storage.local.set({
           bridge_connected: false, bridge_waiting_for: String(message.active_instance_id || ""),
         });
@@ -980,9 +1002,12 @@ async function connect() {
         return;
       }
       if (message.type === "hello_ok") {
-        socketAuthenticated = true;
-        connectingSince = 0;
+        authenticated = true;
         reconnectDelay = 1000;
+        if (socket === ws) {
+          socketAuthenticated = true;
+          connectingSince = 0;
+        }
         chrome.storage.local.set({ bridge_connected: true, bridge_last_error: "", bridge_waiting_for: "" });
         // 桥接带回版本匹配结果：不匹配时提示到选项页、工具栏角标与每个受管 Tab 的标题
         applyVersionStatus(message).catch(() => {});
@@ -997,7 +1022,7 @@ async function connect() {
         return;
       }
       if (message.type === "ping") {
-        if (socketAuthenticated) ws.send(JSON.stringify({ type: "pong" }));
+        if (authenticated) ws.send(JSON.stringify({ type: "pong" }));
         return;
       }
       if (message.type === "cancel" && message.id) {
@@ -1020,14 +1045,13 @@ async function connect() {
     };
     ws.onerror = () => chrome.storage.local.set({ bridge_last_error: "WebSocket connection error" });
     ws.onclose = () => {
-      if (socket === ws) {
-        socket = null;
-        connectingSince = 0;
-      }
+      // 只有当前连接的断开才算断线。被更新的连接顶替的旧连接随后关闭，它的 close 事件可能晚于新连接的
+      // hello_ok 到达：不能在这里清掉新连接的鉴权状态，也不能再排一次重连。
+      if (socket !== ws) return;
+      socket = null;
+      connectingSince = 0;
       socketAuthenticated = false;
       chrome.storage.local.set({ bridge_connected: false });
-      // 被 hello_busy 劝退的连接已经在处理里排好了下一次尝试，这里不再按断线重连
-      if (busyRetryMS > 0) return;
       scheduleReconnect();
     };
   } catch (error) {

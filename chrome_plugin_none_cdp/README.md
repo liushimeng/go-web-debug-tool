@@ -148,8 +148,16 @@ curl -X POST http://127.0.0.1:29100/v1/status \
 先读完请求体后，连接在任何情况下关闭时都已读空，调用方无需为此改用长连接或合并发送。
 
 扩展重连（新连接顶替旧连接）时，旧连接上尚未返回的命令会立即以 `2100` 失败，而不是各自等到自己的超时。
+在线连接断开（Chrome 回收 Service Worker、扩展重载）时，在途命令同样立即以 `2100 extension disconnected` 失败；**失败的命令不会被执行两次**。
 顶替只发生在同一实例重连、首选实例到来、或在线实例已经没有回包时（见 §4.8）；别的配置文件里的实例来连接不会顶替健康的在线连接。
 桥接在发出 `hello_ok` 之前就发布新连接，因此调用方看到 `hello_ok` 后立即发出的命令不会被误判为「扩展未连接」。
+
+**在途命令撞上 `2100` 时调用方的标准做法**（2026-12-27 预测市场采集实测：单个受管页、刷新存量进行到 3700 / 13536 时扩展进程被重载，1 秒内已重连，采集器却因这一条 2100 整批中止）：
+
+- **只读命令**（`look`、读取用的 `eval_js`、`close`）：轮询 `/v1/status` 等 `extension_connected` 恢复，再**原样重发**；重发次数设上限（如 3 次，每次最多等 60 秒），超限仍失败才报错。受管页的 `page_id` 在 Service Worker 重启、扩展重载后仍然有效，不必重建页面；受管集合存在 `chrome.storage.local`，脚本里正在跑的那一条不会被执行第二次。
+- **有副作用的命令**（点击、输入、导航）不自动重发，由调用方按业务判断；`new` 按地址在 `pages/list` 里对账后再决定是否重建（见 §4.6）。
+- 重发要兜在**每一条**经过桥接的命令上，不能只兜导航：长采集里断连多半落在页面读取、条件等待或收尾的 `pages/list` 上。
+- 桥接日志带实例 ID，据此分清是哪一种断连：`extension connected: instance=<实例> version=… replaced=<被顶替的实例>`、`extension link lost: instance=<实例>（在途命令已以 2100 失败）`。`link lost` 之后同一实例紧跟着 `connected` 是 Chrome 回收 Service Worker 或扩展重载；换成另一个实例 ID 则是别的配置文件顶上来（§4.8）。
 
 ### 4.0 受管 Tab 的资源回收（防泄漏）
 
@@ -383,7 +391,7 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 | 导航后落在人机挑战页（Cloudflare「Just a moment」、百度安全验证、极验滑块…） | `wait_for {"challenge":true}` 不成立，`failures` 带 `challenge_title=…` / `challenge_selector present` | 先等挑战自动过去（`timeout_ms` 15 s 左右），再等业务选择器；超时仍是挑战页就按登录 / 验证码处理停下等人工，不循环重试、不绕过（≥ 0.8.3） |
 | 站点拦截（封禁页、`Access Denied`、403 页面） | 页面可读，正文开头是拦截说明 | 不换 IP、不改指纹重试；记录受阻并停下 |
 | 页面脚本策略禁止 `unsafe-eval` | `eval_js` 返回 `2002`，message 以 `EvalError: Evaluating a string as JavaScript violates the following Content Security Policy directive` 开头 | 不是站点拦截：同源取数 / 下载改用 `look info=fetch`，DOM 读取照旧；只有确需页面 JS 变量时才受限 |
-| 扩展瞬断 | `2100 Chrome extension disconnected`：MV3 的 Service Worker 被浏览器回收后自动重连，在途命令立即以 2100 失败（不会被执行两次） | 轮询 `/v1/status` 等 `extension_connected` 恢复（几秒到几十秒）后重发读取 / 控制 / 关闭命令；`new` 不要原样重发——响应丢失时无法判断标签页是否已建，按地址在 `pages/list` 里对账。短时间里反复断连说明浏览器内存紧张，放慢导航间隔 |
+| 扩展瞬断 | `2100 Chrome extension disconnected`：MV3 的 Service Worker 被浏览器回收（单个受管页也会发生）或扩展被重载，在途命令立即以 2100 失败（不会被执行两次），通常 1 秒内自动重连 | 只读命令（`look` / 读取用的 `eval_js` / `close`）轮询 `/v1/status` 等 `extension_connected` 恢复后原样重发，重发次数设上限；`page_id` 仍有效。`new` 不要原样重发——响应丢失时无法判断标签页是否已建，按地址在 `pages/list` 里对账。短时间里反复断连说明浏览器内存紧张，放慢导航间隔 |
 | 受管页突然读不了 | `eval_js` 返回 `2002`，message 为 `evaluation returned no result` | 瞬时状态：标签页被浏览器回收（内存紧张时）或页面正在重载，脚本注入没有返回。`close` 该页后重新 `new` / `navigate` 再读（退避几秒），不要因此放弃插件通道去撞直连 |
 | 受管页已提交、同源 `fetch` 却迟迟不返回 | `new` 返回 `load_timeout=true`（页面 `load` 迟迟不触发），首个 `fetch` 要等几十秒到几分钟，之后的请求又变快 | 页面很重（子资源在当前网络下加载不完），页内请求被它自己的资源请求排队饿死。受管页改用**同源的轻量地址**（接口自身的 URL，如 `/api/models?limit=1`），再从里面发同源请求；两者同源，接口权限完全一致（2026-12-09 实测：HuggingFace 镜像列表页首个请求 82~289 秒，换轻量文档后 1 秒） |
 | 同源 `fetch` 返回只含 JS 挑战的小页面（瑞数 / nox 等，常见 405） | `fetch` 的 `status` 命中调用方给的 `challenge_status`，结果带 `warmup_navigated` / `first_status`（≥ 0.8.2） | 调用方按站点指定 `challenge_status`（如 `[405]`），扩展导航一次、重发一次；`warmup_navigated=true` 且状态码仍命中说明挑战没过（页面本身可能就是验证页），按登录 / 验证码处理停下等人工，不要循环重试；`warmup_error` 表示导航失败，首次响应仍可用。不带该参数时 405 就是 405，扩展不会自行导航 |
@@ -424,6 +432,8 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 - **选实例**：默认先到先得。要指定某个配置文件，在那个配置文件的扩展选项页点「设为首选（接管桥接）」，或 `POST /v1/extension/prefer {"instance_id": "<实例 ID>"}`（实例 ID 取 `/v1/status` 的 `extension_instances`）；首选实例下次来连接时顶替当前实例，其余实例等待，`{"instance_id": ""}` 取消。**受管 Tab 开在在线实例所属配置文件的窗口里**——管线依赖某个配置文件的登录态时先设首选再开页。
 - **状态**：`/v1/status` 增加 `extension_instance_id`（在线实例，早期扩展为空串）、`preferred_instance_id`、`preferred_instance_pending`（已设首选但尚未连上）、`extension_instances`（本次运行见过的实例：`instance_id` / `extension_version` / `state` 为 `active` 或 `waiting` / `last_seen`）、`extension_busy_rejects`（被劝退的 hello 次数）；诊断页同样列出在线与等待中的实例。
 - **调用方处理**：`extension_instances` 里有 `waiting` 的实例、`extension_busy_rejects` 缓慢增长，说明还有别的配置文件开着扩展，属于正常等待，不是故障；`2100` 仍按「扩展瞬断」处理（等 `/v1/status` 恢复后按地址对账重发）。MCP 侧 `plugin_status` 原样带回以上字段，`plugin_prefer_extension` 对应 `/v1/extension/prefer`。
+- **日志**：`extension connected: instance=<实例> version=… replaced=<被顶替的实例>`（没有顶替时不带 `replaced`）、`extension link lost: instance=<实例>`（在线连接掉线，在途命令已以 2100 失败）、`extension instance waiting: instance=… active instance=…`（每个「被劝退的实例 → 在线实例」组合只记一条）。排查 2100 时先看掉线与重连的是不是同一个实例。
+- **扩展冷启动只建一条连接**：Service Worker 启动时脚本顶层的 `connect()` 与闹钟 / `onInstalled` 触发的重连共用同一次连接尝试（`connect()` 单飞）；鉴权状态只跟当前连接走，被顶替的旧连接晚到的 `close` / `hello_ok` 不改它。此前每次冷启动都会在同一秒内建出两条连接（桥接日志两条 `extension connected`），被顶替的那条关闭时会把新连接的鉴权状态清掉——之后命令结果不再回传，下一次闹钟还会把健康的连接当成失效的重连。
 
 ## 5. 人工等待
 

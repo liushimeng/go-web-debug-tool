@@ -38,7 +38,7 @@ MCP Client ──stdio JSON-RPC┤
 | 文件 | 职责 |
 |------|------|
 | `manifest.json` | MV3 清单（0.8.3，带固定 `key`，扩展 ID 与加载路径无关）。权限 `tabs/scripting/storage/tabGroups/activeTab/offscreen/tabCapture`；**无 `debugger`、无常驻 content scripts、无 web_accessible_resources** |
-| `service_worker.js` | WebSocket、受管标签集合、红色标签组、按需注入、导航与取消（含错误页失败信号 `2004`）、全页截图的滚动分段采集、fetch 挑战预热（`challenge_status`：导航一次 + 重发一次）；命令分派表 `pageCommands` 派生 hello 的能力清单；`hello_ok` 的版本匹配结果驱动工具栏角标与受管 Tab 标题提示 |
+| `service_worker.js` | WebSocket、受管标签集合、红色标签组、按需注入、导航与取消（含错误页失败信号 `2004`）、全页截图的滚动分段采集、fetch 挑战预热（`challenge_status`：导航一次 + 重发一次）；命令分派表 `pageCommands` 派生 hello 的能力清单；`hello_ok` 的版本匹配结果驱动工具栏角标与受管 Tab 标题提示；连接单飞（冷启动时 `connect()` 与闹钟 / `onInstalled` 触发的重连共用一次尝试）、鉴权状态只跟当前连接走、闹钟兜底重连 |
 | `version.js` | 扩展 ↔ 桥接协议常量 `EXTENSION_PROTOCOL_VERSION`，与 `bridge/compat.go` 一致（`bridge/manifest_test.go` 断言） |
 | `record_capture.js` | 录制会话：`tab_capture` / `visible_tab` / `synthetic`、activeTab 授权、隐私检查与帧回传 |
 | `record_offscreen.html` / `record_offscreen.js` | 持有 tab capture 流并把 track 交给 Worker；Worker 不可用时本页回退 |
@@ -105,7 +105,7 @@ MCP 工具：`plugin_status`、`plugin_check_version`（三方版本匹配报告
 
 **条件等待与挑战页就绪（≥ 0.8.3）**：`wait_for` / `wait-human` 共用条件词表 `ready_state` / `url_contains` / `text` / `selector` / `selector_visible` / `selector_absent` / `title_contains` / `title_not_match`（正则）/ `challenge:true`（= 页面不再是「Just a moment / 安全验证…」挑战页且没有挑战容器）。反爬站点导航后先等 `challenge` 再等业务选择器；**只等待、不绕过**。旧扩展（<0.8.3）收到新条件会被桥接以 `2105` 拒绝（它会把未知条件当成成立），不会静默跳过等待。详见 [`README.md`](./README.md) §5。
 
-**扩展瞬断（`2100`）**：Service Worker 被浏览器回收后会自动重连，在途命令以 `2100` 失败且不会被执行两次；调用方等 `/v1/status` 的 `extension_connected` 恢复后重发读取 / 控制 / 关闭命令，`new` 按地址在 `pages/list` 对账后再决定是否重建（2026-12-08 采集实测：不重试会留下受管标签页并中断整批任务）。
+**扩展瞬断（`2100`）**：Service Worker 被浏览器回收（单个受管页也会发生）或扩展被重载后会自动重连（通常 1 秒内），在途命令以 `2100` 失败且不会被执行两次；调用方对**每一条**只读命令（`look` / 读取用的 `eval_js` / `close`）都等 `/v1/status` 的 `extension_connected` 恢复后原样重发（次数设上限，受管页 `page_id` 仍有效），有副作用的命令不自动重发；`new` 按地址在 `pages/list` 对账后再决定是否重建（2026-12-08 采集实测：不重试会留下受管标签页并中断整批任务；2026-12-27：只兜导航的采集器在页面读取上因一条 2100 整批中止）。桥接日志 `extension link lost: instance=…` 与 `extension connected: instance=… replaced=…` 标明掉线 / 重连的是哪个配置文件的实例，详见 [`README.md`](./README.md) §4 与 §4.8。
 
 **站点不可达（`2004`）**：导航落在 Chrome 错误页（DNS 失败、主机不可达、连接重置 / 超时、证书错误）时 `new` / `new_tab` / `navigate` / `reload` / `back` / `forward` 立即返回 `2004`，对该页的后续 `look` / `eval_js` 同样返回 `2004`。`new` / `new_tab` 失败的标签页由扩展关闭（`keep_failed=true` 保留）。这是该地址的**终态**：不重试、不绕过，记录后停下或换通道，由人工排查网络。
 

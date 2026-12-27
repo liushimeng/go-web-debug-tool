@@ -410,6 +410,11 @@ async function bridgeReady(harness) {
   return socket;
 }
 
+// 选项页经 chrome.runtime.sendMessage 发给 Service Worker 的消息，返回它的应答
+const sendTo = (harness, message) => new Promise((resolve) => {
+  for (const listener of harness.runtimeMessageListeners) listener(message, {}, resolve);
+});
+
 const idleOf = async (harness, pageID) => {
   const listed = await harness.command("list");
   return listed.pages.find((page) => page.page_id === pageID).idle_ms;
@@ -1415,6 +1420,48 @@ test("instances: the options page can make this profile the preferred instance, 
   for (let round = 0; round < 200 && harness.sockets.length < 3; round += 1) await sleep(10);
   const next = harness.sockets[2].sent.find((message) => message.type === "hello");
   assert.equal(next.prefer, false);
+});
+
+// ---- 连接单飞与鉴权状态归属：冷启动时脚本顶层的 connect() 与闹钟 / onInstalled 触发的那一次重叠 ----
+
+test("connect is single-flight: an alarm arriving while the first attempt still awaits bootstrap opens one socket", async () => {
+  // 冷启动：脚本顶层的 connect() 还在读配置、取引导信息（尚未建 socket）时闹钟就到了，兜底重连也调用 connect()。
+  // 两次调用必须共用同一次尝试，否则建出两条连接：桥接只保留最新的一条，被顶替的那条关闭时会动全局鉴权状态，
+  // 两条 hello 之间到达的命令还会以 2100 失败（2026-12-27 桥接日志里每次冷启动都是同一秒内两条 extension connected）。
+  const harness = createHarness();
+  assert.equal(harness.sockets.length, 0, "the first attempt has not opened its socket yet");
+  harness.alarmListeners[0]({ name: "gowebplugin_idle_close" });
+  await sleep(50);
+  assert.equal(harness.sockets.length, 1, "overlapping connect() calls must open exactly one socket");
+});
+
+test("connect: the late close of a displaced socket leaves the surviving link authenticated", async () => {
+  // 桥接只保留每个实例最新的连接：旧连接被顶替后关闭，它的 close 事件可能晚于新连接的 hello_ok 到达。
+  const harness = createHarness();
+  const first = await bridgeReady(harness);
+  await sendTo(harness, { type: "bridge_reconnect", bridge_url: "http://127.0.0.1:29100" });
+  for (let round = 0; round < 200 && harness.sockets.length < 2; round += 1) await sleep(10);
+  const second = harness.sockets[1];
+  second.onmessage({ data: matchingHelloOK() });
+  const scheduled = harness.scheduled.length;
+  first.onclose();
+  assert.equal(harness.store.bridge_connected, true, "the surviving link is still authenticated");
+  assert.equal(harness.scheduled.length, scheduled, "a displaced socket must not schedule a reconnect");
+  // 鉴权状态还在：命令结果与 pong 都经新连接回传，选项页看到的也是已连接
+  assert.equal((await sendTo(harness, { type: "bridge_status" })).socket_connected, true);
+  second.onmessage({ data: JSON.stringify({ type: "command", id: "cmd-surviving", action: "list", params: {} }) });
+  for (let round = 0; round < 100 && !second.sent.some((message) => message.type === "result"); round += 1) await sleep(10);
+  assert.ok(second.sent.some((message) => message.type === "result" && message.id === "cmd-surviving"),
+    "command results must go out on the surviving link");
+  second.onmessage({ data: JSON.stringify({ type: "ping" }) });
+  assert.ok(second.sent.some((message) => message.type === "pong"), "an authenticated link answers pings");
+  // 反过来：晚到的旧连接 hello_ok 不会把尚未鉴权的新连接标成已鉴权
+  const third = createHarness();
+  const stale = await bridgeReady(third);
+  await sendTo(third, { type: "bridge_reconnect", bridge_url: "http://127.0.0.1:29100" });
+  for (let round = 0; round < 200 && third.sockets.length < 2; round += 1) await sleep(10);
+  stale.onmessage({ data: matchingHelloOK() });
+  assert.equal(vm.runInContext("socketAuthenticated", third.context), false, "a hello_ok on a displaced socket authenticates nothing");
 });
 
 // ---- wait_for 新条件（≥ 0.8.3）：title_contains / title_not_match / selector_absent / challenge ----

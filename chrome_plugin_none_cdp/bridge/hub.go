@@ -221,10 +221,17 @@ func (h *Hub) Run(conn *websocket.Conn, expectedToken string) error {
 				Message: "extension reconnected while the command was in flight"})
 		}
 	}
+	// 日志带上实例 ID 与被顶替的实例：多配置文件时据此分清「同一实例重连 / 重载」与「另一个配置文件顶上来」。
+	replaced := ""
+	if replacedInstance != "" {
+		replaced = " replaced=" + replacedInstance
+	}
 	if match.Match == MatchOK {
-		h.logf("extension connected: version=%s protocol=%d capabilities=%d match=ok", hello.ExtensionVersion, match.ExtensionProtocol, len(match.Capabilities))
+		h.logf("extension connected: instance=%s version=%s protocol=%d capabilities=%d match=ok%s",
+			hello.InstanceID, hello.ExtensionVersion, match.ExtensionProtocol, len(match.Capabilities), replaced)
 	} else {
-		h.logf("extension connected: version=%s protocol=%d capabilities=%d match=%s: %s", hello.ExtensionVersion, match.ExtensionProtocol, len(match.Capabilities), match.Match, match.Hint)
+		h.logf("extension connected: instance=%s version=%s protocol=%d capabilities=%d match=%s: %s",
+			hello.InstanceID, hello.ExtensionVersion, match.ExtensionProtocol, len(match.Capabilities), match.Match, match.Hint)
 	}
 	// hello_ok 把匹配结果带回给扩展（>= 0.8.0 的扩展据此在选项页、工具栏角标与受管 Tab 标题上提示；
 	// 旧扩展忽略未知字段）。reload_advised 表示桥接随后会自动发一次 extension_reload。
@@ -247,6 +254,7 @@ func (h *Hub) Run(conn *websocket.Conn, expectedToken string) error {
 	defer func() {
 		if h.detach(conn) {
 			h.failAll(CommandResult{OK: false, Code: CodeExtensionDisconnected, Message: "extension disconnected"})
+			h.logf("extension link lost: instance=%s (in-flight commands failed with 2100)", hello.InstanceID)
 		}
 	}()
 
