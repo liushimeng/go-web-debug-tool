@@ -36,6 +36,30 @@ const DEFAULT_IDLE_CLOSE_MS = 15 * 60 * 1000;
 let idleCloseMS = DEFAULT_IDLE_CLOSE_MS;
 const IDLE_ALARM = "gowebplugin_idle_close";
 const busyTabs = new Set();
+// Refcount per page_id: with a Set alone, command A finishing on a tab clears the busy flag
+// while command B is still running (idle sweep could then close a tab with live work).
+const busyCounts = new Map();
+function busyAcquire(pid) {
+  if (!pid) return;
+  busyCounts.set(pid, (busyCounts.get(pid) || 0) + 1);
+  busyTabs.add(pid);
+}
+function busyRelease(pid) {
+  if (!pid) return;
+  const left = (busyCounts.get(pid) || 0) - 1;
+  if (left <= 0) {
+    busyCounts.delete(pid);
+    busyTabs.delete(pid);
+  } else {
+    busyCounts.set(pid, left);
+  }
+}
+function clearPageQueueState(pid) {
+  if (!pid) return;
+  busyCounts.delete(pid);
+  busyTabs.delete(pid);
+  pageQueues.delete(pid);
+}
 let groupChain = Promise.resolve();
 const managedLoaded = (async () => {
   const stored = await chrome.storage.local.get(["managed_tab_ids", "idle_close_ms"]);
@@ -79,6 +103,7 @@ async function sweepIdleTabs() {
   const targets = doomed.filter((id) => present.has(id));
   if (targets.length) await chrome.tabs.remove(targets).catch(() => {});
   for (const id of doomed) {
+    clearPageQueueState(pageID(id));
     managedTabs.delete(id);
     lastUsed.delete(id);
   }
@@ -96,6 +121,9 @@ async function closeAllManaged() {
   if (targets.length) await chrome.tabs.remove(targets).catch(() => {});
   managedTabs = new Set();
   lastUsed.clear();
+  busyTabs.clear();
+  busyCounts.clear();
+  pageQueues.clear();
   await saveManagedTabs();
   return { closed, page_ids: targets.map(pageID) };
 }
@@ -128,6 +156,62 @@ async function markManaged(id) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Bound a single await on Chrome extension APIs. chrome.scripting.executeScript can occasionally
+// never settle (e.g. injected document is replaced by a client-side redirect); without a per-await
+// race an outer while(Date.now() < deadline) loop never regains control and wedges pageQueues.
+function withDeadline(promise, ms, makeError) {
+  const duration = Math.max(1, Number(ms) || 1);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(makeError());
+    }, duration);
+    Promise.resolve(promise).then((value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    }, (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+}
+
+function deadlineError(label, ms) {
+  const error = new Error(`${label} did not respond within ${Math.round(ms)} ms`);
+  error.code = 2001; // transient for navigation loops: keep waiting within the overall deadline
+  return error;
+}
+
+function cancelledError() {
+  const error = new Error("command canceled");
+  error.code = 2002;
+  return error;
+}
+
+function throwIfCancelled(commandID) {
+  if (commandID && cancelledCommands.has(commandID)) throw cancelledError();
+}
+
+// Race a bounded step against bridge cancellation so a hung Chrome API call aborts within ~100 ms
+// of {type:"cancel"} instead of waiting for the full step timeout. Timers are always cleared.
+function raceStep(promise, ms, label, commandID) {
+  const bounded = withDeadline(promise, ms, () => deadlineError(label, ms));
+  if (!commandID) return bounded;
+  let iv = null;
+  const cancelWatch = new Promise((_, reject) => {
+    iv = setInterval(() => {
+      if (cancelledCommands.has(commandID)) reject(cancelledError());
+    }, 100);
+  });
+  return Promise.race([bounded, cancelWatch]).finally(() => clearInterval(iv));
+}
 const pageID = (tabID) => `ext_${tabID}`;
 const tabID = (id) => {
   const match = /^ext_(\d+)$/.exec(id || "");
@@ -279,7 +363,7 @@ async function evaluate(id, params) {
 
 async function documentMarker(id) {
   try {
-    const result = await executePageDetailed(id, "ping");
+    const result = await withDeadline(executePageDetailed(id, "ping"), 4000, () => deadlineError("documentMarker ping", 4000));
     return { documentID: result.documentID, url: result.data.url };
   } catch {
     return null;
@@ -351,30 +435,30 @@ function updateToolbarBadge(status) {
 
 // 等待导航结束：文档代次变化且 status=complete 才算新页面加载完。
 // stage 用于错误页信号（"new failed" / "navigate failed" ...）。
-async function waitForTab(id, timeoutMS = 30000, previous = null, navigating = false, stage = "navigation") {
+async function waitForTab(id, timeoutMS = 30000, previous = null, navigating = false, stage = "navigation", commandID = "") {
   const duration = Math.max(1000, Math.min(timeoutMS || 30000, 3600000));
   const deadline = Date.now() + duration;
+  const remainingBudget = () => Math.max(300, deadline - Date.now());
   let lastError = "";
   let lastPendingURL = "";
-  // previous 存在（旧文档可访问）或 navigating（刚新建的标签页）时，错误页只可能来自本次导航；
-  // 否则标签页可能停在上一轮失败留下的旧错误页上，本次导航尚未开始（status 还没变成 loading）
   let sawLoading = !!previous || !!navigating;
   let errorSince = 0;
   while (Date.now() < deadline) {
+    throwIfCancelled(commandID);
     try {
-      const tab = await getTab(id);
+      const getBudget = Math.min(5000, remainingBudget());
+      const tab = await raceStep(getTab(id), getBudget, "tabs.get", commandID);
       if (tab.status === "loading") {
         sawLoading = true;
         errorSince = 0;
       }
       if (tab.status === "complete") {
+        throwIfCancelled(commandID);
         let result;
         try {
-          result = await executePageDetailed(id, "page_meta");
+          result = await raceStep(executePageDetailed(id, "page_meta"), Math.min(8000, remainingBudget()), "page_meta injection", commandID);
         } catch (error) {
           if (!isErrorPageFailure(error)) throw error;
-          // 本次导航已开始过之后仍是错误页 → 这次导航失败，立即上抛；
-          // 否则是上一轮留下的旧错误页，给一小段宽限期等新导航开始
           if (sawLoading) throw errorPageError(tab, `${stage} failed`);
           if (!errorSince) errorSince = Date.now();
           if (Date.now() - errorSince >= ERROR_PAGE_GRACE_MS) throw errorPageError(tab, `${stage} failed`);
@@ -382,13 +466,19 @@ async function waitForTab(id, timeoutMS = 30000, previous = null, navigating = f
           await sleep(250);
           continue;
         }
+        throwIfCancelled(commandID);
         const sameDocument = previous && previous.documentID && previous.documentID === result.documentID && previous.url === result.data.url;
         if (!sameDocument) {
-          const badge = await applyBadge(id);
-          return { page_id: pageID(tab.id), title: badge.data.title, final_url: result.data.url, load_timeout: false };
+          // Badging is cosmetic: never fail or hang a loaded navigation just because badge injection stalls.
+          let badge = null;
+          try {
+            badge = await withDeadline(applyBadge(id), Math.min(3000, remainingBudget()), () => deadlineError("applyBadge", 3000));
+          } catch { badge = null; }
+          return { page_id: pageID(tab.id), title: (badge && badge.data && badge.data.title) || tab.title || "", final_url: result.data.url, load_timeout: false };
         }
       }
     } catch (error) {
+      if (error.code === 2002 && commandID && cancelledCommands.has(commandID)) throw error;
       if (error.code === CODE_NAV_FAILED) throw error;
       if (error.code === 2000 && !error.transient) throw error;
       lastError = error.message;
@@ -396,12 +486,9 @@ async function waitForTab(id, timeoutMS = 30000, previous = null, navigating = f
     }
     await sleep(250);
   }
-  // 超时时标签页已提交到某个文档（可能还在加载，或已是错误页）：按「加载超时」返回，由调用方决定继续等还是关闭
+  throwIfCancelled(commandID);
   try {
-    const tab = await getTab(id);
-    // committed=false：文档代次没变，页面仍停在上一轮的旧文档（新地址一直没提交成功）。
-    // 调用方据此区分「新页面还在加载」和「导航根本没发生、look 读到的是旧内容」，
-    // 避免把旧文档的正文当成目标页内容继续解析。
+    const tab = await withDeadline(getTab(id), 3000, () => deadlineError("tabs.get at timeout", 3000));
     const committed = !(previous && previous.url && previous.documentID && previous.url === (tab.url || ""));
     return { page_id: pageID(tab.id), title: tab.title || "", final_url: tab.url,
              load_timeout: true, committed, pending_url: lastPendingURL };
@@ -409,8 +496,6 @@ async function waitForTab(id, timeoutMS = 30000, previous = null, navigating = f
     if (error.code !== 2000 || !error.transient) throw error;
     lastPendingURL = (error.data && error.data.pending_url) || lastPendingURL;
   }
-  // 超时仍未提交：可能只是站点很慢，也可能 DNS / 连接正在超时。按超时上报并带上 page_id，
-  // 调用方可以继续 wait，或按 page_id 关闭；标签页保持打开
   const failure = new Error(
     `${stage} did not commit within ${duration} ms: the tab is still loading or the site is unreachable ` +
     `(slow DNS, connection timeout): ${lastPendingURL || "unknown URL"}`);
@@ -424,9 +509,9 @@ async function waitForTab(id, timeoutMS = 30000, previous = null, navigating = f
 
 // 新建标签页的导航落在错误页上时，调用方拿不到 page_id、无从关闭：由扩展直接关掉，
 // 避免每失败一次就遗留一个占内存的标签页；keep_failed=true 时保留，便于人工在浏览器里查看错误页。
-async function settleNewTab(id, timeoutMS, stage, keepFailed = false) {
+async function settleNewTab(id, timeoutMS, stage, keepFailed = false, commandID = "") {
   try {
-    return await waitForTab(id, timeoutMS, null, true, stage);
+    return await waitForTab(id, timeoutMS, null, true, stage, commandID);
   } catch (error) {
     if (error.code === CODE_NAV_FAILED && !keepFailed) {
       managedTabs.delete(id);
@@ -768,6 +853,8 @@ async function lookPage(id, params) {
 // 关闭只要求「受管且仍存在」：首次导航尚未提交、停在 about:blank 或错误页的标签页同样要能关闭
 async function closeManagedTab({ page_id: id }) {
   const { numericID } = await managedTab(id);
+  // Drop stale pageQueues / busy markers before closing so a hung navigate cannot block or poison this tab id.
+  clearPageQueueState(pageID(numericID));
   await chrome.tabs.remove(numericID);
   managedTabs.delete(numericID);
   lastUsed.delete(numericID);
@@ -800,27 +887,32 @@ async function attachTab({ page_id: id }) {
   return { attached: true, page_id: id, title: result.data.title, final_url: tab.url };
 }
 
-async function createTab({ params = {} }, stage) {
+async function createTab({ params = {}, id: commandID }, stage) {
   const tab = await chrome.tabs.create({ url: params.url, active: params.active !== false });
   await markManaged(tab.id);
   const timeoutMS = Number(params.timeout_ms) || 30000;
-  if (stage === "new") return settleNewTab(tab.id, timeoutMS, "new", params.keep_failed === true);
+  if (stage === "new") return settleNewTab(tab.id, timeoutMS, "new", params.keep_failed === true, commandID);
   // 刚创建的标签页文档尚未提交，url 可能为空，目标地址在 pendingUrl 里
   const target = tab.pendingUrl || tab.url || "";
-  if (/^https?:\/\//.test(target)) return settleNewTab(tab.id, timeoutMS, "new_tab", params.keep_failed === true);
+  if (/^https?:\/\//.test(target)) return settleNewTab(tab.id, timeoutMS, "new_tab", params.keep_failed === true, commandID);
   return { page_id: pageID(tab.id), title: tab.title || "", final_url: tab.url || "about:blank", load_timeout: false };
 }
 
-async function historyCommand({ page_id: id, params = {} }, stage) {
+async function historyCommand(command, stage) {
+  const { page_id: id, params = {}, id: commandID } = command;
+  throwIfCancelled(commandID);
+  const timeoutBudget = Number(params.timeout_ms) || Number(params.wait_ms) || 30000;
   const previous = await documentMarker(id);
+  throwIfCancelled(commandID);
+  const apiBudget = Math.max(1000, Math.min(timeoutBudget, 10000));
   if (stage === "navigate") {
-    await chrome.tabs.update(tabID(id), { url: params.url });
-    return waitForTab(id, Number(params.timeout_ms) || Number(params.wait_ms) || 30000, previous, false, "navigate");
+    await withDeadline(chrome.tabs.update(tabID(id), { url: params.url }), apiBudget, () => deadlineError("tabs.update navigate", apiBudget));
+    return waitForTab(id, timeoutBudget, previous, false, "navigate", commandID);
   }
-  if (stage === "back") await chrome.tabs.goBack(tabID(id));
-  else if (stage === "forward") await chrome.tabs.goForward(tabID(id));
-  else await chrome.tabs.reload(tabID(id), { bypassCache: !!params.bypass_cache });
-  return waitForTab(id, Number(params.timeout_ms) || 30000, previous, false, stage);
+  if (stage === "back") await withDeadline(chrome.tabs.goBack(tabID(id)), apiBudget, () => deadlineError("goBack", apiBudget));
+  else if (stage === "forward") await withDeadline(chrome.tabs.goForward(tabID(id)), apiBudget, () => deadlineError("goForward", apiBudget));
+  else await withDeadline(chrome.tabs.reload(tabID(id), { bypassCache: !!params.bypass_cache }), apiBudget, () => deadlineError("reload", apiBudget));
+  return waitForTab(id, timeoutBudget, previous, false, stage, commandID);
 }
 
 async function waitFor({ page_id: id, params = {}, id: commandID }) {
@@ -866,8 +958,10 @@ const pageCommands = {
   scroll_to: ({ page_id: id, params = {} }) => executePage(id, "scroll_to", params),
 };
 
-// 不进入页面队列的全局命令（没有 page_id 或作用于整个浏览器）
-const GLOBAL_COMMANDS = new Set(["list", "new", "close_all", "extension_reload"]);
+// 不进入页面队列的命令：全局命令（list/new/close_all/extension_reload）与单页清理命令（close/close_tab）。
+// close/close_tab 必须绕过 pageQueues：前一个 navigate/eval 卡死时，清理命令若排在它后面会永远执行不到，
+// 同时它们不占 busy 计数，避免排队中的 close 自己把 busy 标记一直续上导致空闲扫描永久跳过。
+const GLOBAL_COMMANDS = new Set(["list", "new", "close", "close_tab", "close_all", "extension_reload"]);
 
 // 上报给桥接的能力清单：分派表的键 + 每个 look info。record 由桥接用 start/stop_recording 组合而成，
 // 依赖扩展的录制能力，所以一并上报。
@@ -881,19 +975,56 @@ async function handleCommand(command) {
   return handler(command);
 }
 
+// Backstop timeout for a queued page command: only used to guarantee pageQueues and busy refcounts
+// are released if a handler promise never settles. Explicit-timeout commands fire after the bridge's
+// own deadline (+2s) so the guard never cuts off work the bridge is still waiting for; commands whose
+// budget comes from server config get a generous 5-minute backstop (close/close_tab already bypass).
+function commandQueueGuardMS(action, params = {}) {
+  const MAX_HUMAN_WAIT_MS = 3600000;
+  let ms = null;
+  if (action === "wait_human" || action === "wait_for" || action === "new" || action === "navigate") {
+    const v = Number(params.timeout_ms);
+    if (Number.isFinite(v) && v > 0) ms = v;
+  } else if (action === "wait") {
+    const v = Number(params.wait_ms);
+    if (Number.isFinite(v) && v > 0) ms = v;
+  } else if (action === "look" && params.info === "fetch") {
+    const v = Number(params.timeout_ms);
+    ms = Number.isFinite(v) && v > 60000 ? v : 60000;
+    if (Array.isArray(params.challenge_status) && params.challenge_status.length) {
+      const navV = Number(params.timeout_ms) || Number(params.wait_ms) || 30000;
+      ms += Number.isFinite(navV) && navV > 0 ? navV : 30000;
+    }
+  }
+  if (ms === null) return 300000;
+  if (ms > MAX_HUMAN_WAIT_MS) ms = MAX_HUMAN_WAIT_MS;
+  if (action === "wait_human" || action === "wait_for" || action === "wait" || action === "new" || action === "navigate") ms += 10000;
+  return ms + 2000;
+}
+
 function dispatchCommand(command) {
   if (GLOBAL_COMMANDS.has(command.action)) return handleCommand(command);
   const key = command.page_id || "browser";
-  if (command.page_id) busyTabs.add(command.page_id);
+  const pid = command.page_id || "";
   const previous = pageQueues.get(key) || Promise.resolve();
-  const run = previous.catch(() => {}).then(() => handleCommand(command));
-  const tracked = run.finally(() => {
-    if (command.page_id) {
-      busyTabs.delete(command.page_id);
-      touch(command.page_id);
-    }
+  const budgetMS = commandQueueGuardMS(command.action, command.params || {});
+  const run = previous.catch(() => {}).then(() => {
+    throwIfCancelled(command.id);
+    return handleCommand(command);
+  });
+  const guarded = withDeadline(run, budgetMS, () => {
+    const error = new Error(`extension queue guard timed out after ${budgetMS} ms (${command.action}); releasing page queue slot`);
+    error.code = 2101;
+    error.data = { reason: "extension_guard_timeout", action: command.action, guard_ms: budgetMS };
+    return error;
+  });
+  const tracked = guarded.finally(() => {
+    busyRelease(pid);
     if (pageQueues.get(key) === tracked) pageQueues.delete(key);
   });
+  // Prevent unhandled rejection on the internal chain when tracked is already handled by callers.
+  tracked.catch(() => {});
+  busyAcquire(pid);
   pageQueues.set(key, tracked);
   return tracked;
 }
@@ -1106,6 +1237,7 @@ chrome.tabs.onUpdated.addListener((id, changeInfo) => {
 });
 chrome.tabs.onRemoved.addListener((id) => {
   recordingTabRemoved(id);
+  clearPageQueueState(pageID(id));
   managedLoaded.then(() => {
     lastUsed.delete(id);
     if (managedTabs.delete(id)) return saveManagedTabs();

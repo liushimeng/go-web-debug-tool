@@ -1525,3 +1525,189 @@ test("wait_for title_contains / title_not_match / selector_absent truth table", 
   harness.context.document.body = null;
   assert.deepEqual([...(await check({ challenge: true })).failures], ["no_body"]);
 });
+
+// ---- Queue / busy / cancellation deadlock regressions (found in live Anjuke long-running collection) ----
+
+test("queue deadlock: close bypasses a hung navigate on the same page and clears busy/queue state", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  harness.plans.create = (url) => healthyPage(url, "Healthy", `doc-${url}`);
+  const opened = await harness.command("new", { url: HEALTHY });
+  const pageID = opened.page_id;
+  const numID = tabNumberOf(pageID);
+
+  const origExec = harness.context.chrome.scripting.executeScript;
+  harness.context.chrome.scripting.executeScript = async function (opts) {
+    if (opts && opts.args && opts.args[0] && opts.args[0].op === "page_meta") {
+      return new Promise(() => {}); // Chrome never invokes callback after a client-side redirect
+    }
+    return origExec.call(this, opts);
+  };
+
+  const hungNav = outcome(harness.command("navigate", { url: HEALTHY + "&next=1", timeout_ms: 60000 }, pageID));
+  await sleep(120);
+  let listed = await listedPages(harness);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].busy, true, "in-flight navigate must mark page busy");
+
+  const closed = await Promise.race([
+    harness.command("close", {}, pageID),
+    sleep(1500).then(() => { throw new Error("close was blocked by hung navigate queue"); }),
+  ]);
+  assert.equal(closed.closed, true);
+  assert.equal(harness.tabs.has(numID), false, "tab must actually be removed from Chrome");
+  listed = await listedPages(harness);
+  assert.equal(listed.length, 0);
+  assert.equal(await vm.runInContext(`busyTabs.has(${JSON.stringify(pageID)})`, harness.context), false);
+  assert.equal(await vm.runInContext(`pageQueues.has(${JSON.stringify(pageID)})`, harness.context), false);
+  void hungNav;
+});
+
+test("queue guard: a never-settling handler releases pageQueues and busy flag so next command runs", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  harness.plans.create = (url) => healthyPage(url, "Healthy", `doc-${url}`);
+  const opened = await harness.command("new", { url: HEALTHY });
+  const pageID = opened.page_id;
+
+  const origExec = harness.context.chrome.scripting.executeScript;
+  harness.context.chrome.scripting.executeScript = async function (opts) {
+    if (opts && opts.args && typeof opts.args[0] === "string" && opts.args[0].includes("__hang_forever")) {
+      return new Promise(() => {});
+    }
+    return origExec.call(this, opts);
+  };
+  vm.runInContext("commandQueueGuardMS = () => 120;", harness.context);
+
+  const first = outcome(harness.command("eval_js", { expression: "__hang_forever()" }, pageID));
+  await sleep(20);
+  const second = outcome(harness.command("look", { info: "page_meta" }, pageID));
+
+  const r1 = await Promise.race([first, sleep(1500).then(() => ({ timeout: true }))]);
+  assert.notEqual(r1.timeout, true, "first command should be rejected by extension queue guard");
+  assert.equal(r1.ok, false);
+  assert.equal(r1.error.code, 2101);
+
+  const r2 = await Promise.race([second, sleep(1500).then(() => ({ timeout: true }))]);
+  assert.notEqual(r2.timeout, true, "second queued command must run after guard releases slot");
+  assert.equal(r2.ok, true);
+  await sleep(50);
+  assert.equal(await vm.runInContext(`busyTabs.has(${JSON.stringify(pageID)})`, harness.context), false);
+  assert.equal(await vm.runInContext(`pageQueues.has(${JSON.stringify(pageID)})`, harness.context), false);
+});
+
+test("cancel: bridge cancel message promptly aborts a hung navigate and frees its queue slot", async () => {
+  const harness = createHarness();
+  const socket = await bridgeReady(harness);
+  harness.plans.create = (url) => healthyPage(url, "Healthy", `doc-${url}`);
+  harness.plans.navigate = (url) => healthyPage(url, "Healthy", `doc-${url}`);
+  const opened = await harness.command("new", { url: HEALTHY });
+  const pageID = opened.page_id;
+
+  let blockMeta = true;
+  const origExec = harness.context.chrome.scripting.executeScript;
+  harness.context.chrome.scripting.executeScript = async function (opts) {
+    if (blockMeta && opts && opts.args && opts.args[0] && opts.args[0].op === "page_meta") {
+      return new Promise(() => {});
+    }
+    return origExec.call(this, opts);
+  };
+
+  socket.onmessage({ data: JSON.stringify({
+    type: "command", id: "cmd-hang-nav-1", action: "navigate", page_id: pageID,
+    params: { url: HEALTHY + "&slow=1", timeout_ms: 60000 },
+  }) });
+  await sleep(80);
+  socket.onmessage({ data: JSON.stringify({ type: "cancel", id: "cmd-hang-nav-1" }) });
+
+  const deadline = Date.now() + 2500;
+  let reply = null;
+  while (Date.now() < deadline) {
+    reply = socket.sent.find((m) => m.type === "result" && m.id === "cmd-hang-nav-1") || null;
+    if (reply) break;
+    await sleep(50);
+  }
+  assert.ok(reply, "extension must send a result after cancel rather than hanging forever");
+  assert.equal(reply.ok, false);
+  assert.equal(reply.code, 2002);
+  assert.match(reply.message, /canceled/);
+  blockMeta = false;
+
+  const next = await Promise.race([
+    harness.command("look", { info: "page_meta" }, pageID),
+    sleep(1000).then(() => { throw new Error("page queue was not released after cancel"); }),
+  ]);
+  assert.ok(next.url.includes("healthy.example.org"));
+  assert.equal(await vm.runInContext(`busyTabs.has(${JSON.stringify(pageID)})`, harness.context), false);
+});
+
+test("busy refcount: command A finishing does not clear busy while B is queued/running (idle sweep safe)", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  harness.plans.create = (url) => healthyPage(url, "Healthy", `doc-${url}`);
+  const opened = await harness.command("new", { url: HEALTHY });
+  const pageID = opened.page_id;
+  const numID = tabNumberOf(pageID);
+
+  const deferreds = [];
+  const origExec = harness.context.chrome.scripting.executeScript;
+  harness.context.chrome.scripting.executeScript = async function (opts) {
+    if (opts && opts.args && typeof opts.args[0] === "string" && opts.args[0].includes("__deferred")) {
+      return new Promise((resolve) => {
+        deferreds.push(() => resolve([{ result: { ok: true, result_type: "number", value_json: "1" }, documentId: "d-" + deferreds.length }]));
+      });
+    }
+    return origExec.call(this, opts);
+  };
+
+  const aP = harness.command("eval_js", { expression: "__deferred_A" }, pageID);
+  const bP = harness.command("eval_js", { expression: "__deferred_B" }, pageID);
+  await sleep(60);
+  assert.equal(deferreds.length, 1, "B must still be queued behind A on the per-page serial queue");
+  assert.equal(await vm.runInContext(`busyCounts.get(${JSON.stringify(pageID)})`, harness.context), 2);
+
+  // A finishes; B then starts running
+  deferreds[0]();
+  await aP;
+  await sleep(80);
+  assert.equal(deferreds.length, 2, "B must now be running after A completed");
+  const listed = await listedPages(harness);
+  assert.equal(listed[0].busy, true, "busy must stay true while B is still running after A finished");
+  assert.equal(await vm.runInContext(`busyCounts.get(${JSON.stringify(pageID)})`, harness.context), 1);
+
+  // Even with an already-expired idle clock, sweep must not close a tab with B in flight
+  vm.runInContext(`idleCloseMS = 1; lastUsed.set(${numID}, Date.now() - 60000);`, harness.context);
+  const swept = await vm.runInContext("sweepIdleTabs()", harness.context);
+  assert.equal(swept, 0);
+  assert.equal(harness.tabs.has(numID), true);
+
+  deferreds[1]();
+  await bP;
+  await sleep(40);
+  assert.equal(await vm.runInContext(`busyTabs.has(${JSON.stringify(pageID)})`, harness.context), false);
+  assert.equal(await vm.runInContext(`busyCounts.has(${JSON.stringify(pageID)})`, harness.context), false);
+});
+
+test("manual external tab close clears busy and pageQueues state", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  harness.plans.create = (url) => healthyPage(url, "Healthy", `doc-${url}`);
+  const opened = await harness.command("new", { url: HEALTHY });
+  const pageID = opened.page_id;
+  const numID = tabNumberOf(pageID);
+
+  const origExec = harness.context.chrome.scripting.executeScript;
+  harness.context.chrome.scripting.executeScript = async function (opts) {
+    if (opts && opts.args && typeof opts.args[0] === "string" && opts.args[0].includes("__hang_forever")) return new Promise(() => {});
+    return origExec.call(this, opts);
+  };
+  const hung = outcome(harness.command("eval_js", { expression: "__hang_forever" }, pageID));
+  await sleep(60);
+  assert.equal(await vm.runInContext(`busyTabs.has(${JSON.stringify(pageID)})`, harness.context), true);
+
+  await harness.context.chrome.tabs.remove(numID);
+  await sleep(30);
+  assert.equal(await vm.runInContext(`busyTabs.has(${JSON.stringify(pageID)})`, harness.context), false);
+  assert.equal(await vm.runInContext(`pageQueues.has(${JSON.stringify(pageID)})`, harness.context), false);
+  void hung;
+});
