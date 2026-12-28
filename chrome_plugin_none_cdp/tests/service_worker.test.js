@@ -1711,3 +1711,67 @@ test("manual external tab close clears busy and pageQueues state", async () => {
   assert.equal(await vm.runInContext(`pageQueues.has(${JSON.stringify(pageID)})`, harness.context), false);
   void hung;
 });
+
+// ---------------------------------------------------------------- 页面在命令途中被导航（frame gone）
+test("frame gone: a read-only injection is retried once after the page settles", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  harness.plans.create = (url) => healthyPage(url, "Healthy", `doc-${url}`);
+  const opened = await harness.command("new", { url: HEALTHY });
+  const pageID = opened.page_id;
+  // 模拟 Chrome 回收后台标签页后重载：第一次注入时旧 frame 已被销毁，等页面稳定后重注入即可
+  let calls = 0;
+  const origExec = harness.context.chrome.scripting.executeScript;
+  harness.context.chrome.scripting.executeScript = async function (opts) {
+    if (opts && opts.args && opts.args[0] && opts.args[0].op === "page_meta" && calls++ === 0) {
+      throw new Error("Frame with ID 0 was removed.");
+    }
+    return origExec.call(this, opts);
+  };
+  const meta = await outcome(harness.command("look", { info: "page_meta" }, pageID));
+  assert.equal(meta.ok, true, "读操作应当在页面稳定后重注入一次并成功");
+  assert.equal(calls, 2, "只重注入一次");
+  assert.equal(plain(meta.value).ready_state, "complete");
+});
+
+test("frame gone: a mutating operation is not retried (no duplicate side effects)", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  harness.plans.create = (url) => healthyPage(url, "Healthy", `doc-${url}`);
+  const opened = await harness.command("new", { url: HEALTHY });
+  const pageID = opened.page_id;
+  let calls = 0;
+  const origExec = harness.context.chrome.scripting.executeScript;
+  harness.context.chrome.scripting.executeScript = async function (opts) {
+    if (opts && opts.args && opts.args[0] && opts.args[0].op === "click" && calls++ === 0) {
+      throw new Error("Frame with ID 0 was removed.");
+    }
+    return origExec.call(this, opts);
+  };
+  const clicked = await outcome(harness.command("click", { selector: "#go" }, pageID));
+  assert.equal(clicked.ok, false, "写入类操作不自动重发");
+  assert.match(String(clicked.error.message || ""), /Frame with ID 0 was removed/);
+  assert.equal(calls, 1);
+});
+
+test("frame gone: execution context destroyed during a fetch is retried once", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  harness.plans.create = (url) => healthyPage(url, "Healthy", `doc-${url}`);
+  const opened = await harness.command("new", { url: HEALTHY });
+  const pageID = opened.page_id;
+  harness.context.location = new URL(HEALTHY);
+  harness.context.fetch = async () => new Response(JSON.stringify({ ok: 1 }), { status: 200, headers: { "content-type": "application/json" } });
+  let calls = 0;
+  const origExec = harness.context.chrome.scripting.executeScript;
+  harness.context.chrome.scripting.executeScript = async function (opts) {
+    if (opts && opts.args && opts.args[0] && String(opts.args[0].op || "").startsWith("fetch") && calls++ === 0) {
+      throw new Error("Execution context was destroyed.");
+    }
+    return origExec.call(this, opts);
+  };
+  const result = await outcome(harness.command("look", { info: "fetch", url: "/api/x", as_text: true }, pageID));
+  assert.equal(result.ok, true, "同源取数应当在页面稳定后重注入一次");
+  assert.equal(calls, 2);
+  assert.match(plain(result.value).text, /"ok":1/);
+});

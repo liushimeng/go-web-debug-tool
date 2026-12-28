@@ -281,19 +281,53 @@ function errorPageError(tab, stage) {
   return error;
 }
 
+// 「命令执行途中页面被导航 / 被 Chrome 回收重载」时旧 frame 被销毁，executeScript 报
+// "Frame with ID 0 was removed"（执行上下文被销毁同理）。等页面稳定后重新注入一次即可，
+// 调用方不必重建受管页。只对只读操作重试：写入类操作重复执行会有副作用。
+// 2026-12-28 实测：后台受管页被 Chrome 内存省电回收，下一次取数时旧 frame 已不存在，扩展回 2002。
+const FRAME_GONE_RE = /frame with id \d+ (?:is |was )?removed|execution context was destroyed|cannot access dead object/i;
+const READ_ONLY_OPS = new Set(["ping", "page_meta", "url", "title", "text", "dom", "elements", "attributes",
+  "local_storage", "session_storage", "fetch", "fetch_chunk", "fetch_clear", "page_geometry"]);
+
+function isFrameGoneFailure(error) {
+  return !!error && FRAME_GONE_RE.test(String(error.message || ""));
+}
+
+// 等标签页重新加载完（status 变回 complete）；标签页已被关闭返回 false。
+async function waitForTabSettled(tabID, timeoutMS = 4000) {
+  const deadline = Date.now() + Math.max(0, Number(timeoutMS) || 0);
+  while (Date.now() < deadline) {
+    let tab;
+    try {
+      tab = await withDeadline(chrome.tabs.get(tabID), 1500, () => deadlineError("tabs.get", 1500));
+    } catch {
+      return false;
+    }
+    if (!tab) return false;
+    if (tab.status === "complete") return true;
+    await sleep(250);
+  }
+  return false;
+}
+
 async function executePageDetailed(id, op, params = {}, world = "ISOLATED") {
   const targetTab = await getTab(id);
   let injected;
-  try {
-    injected = await chrome.scripting.executeScript({
-      target: { tabId: targetTab.id, frameIds: [0] },
-      func: pageOperation,
-      args: [{ op, params }],
-      world,
-    });
-  } catch (error) {
-    if (isErrorPageFailure(error)) throw errorPageError(targetTab, "page is not accessible");
-    throw error;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      injected = await chrome.scripting.executeScript({
+        target: { tabId: targetTab.id, frameIds: [0] },
+        func: pageOperation,
+        args: [{ op, params }],
+        world,
+      });
+      break;
+    } catch (error) {
+      if (isErrorPageFailure(error)) throw errorPageError(targetTab, "page is not accessible");
+      if (attempt === 0 && READ_ONLY_OPS.has(op) && isFrameGoneFailure(error)
+        && await waitForTabSettled(targetTab.id)) continue;
+      throw error;
+    }
   }
   if (!injected.length) throw new Error("page injection returned no frame result");
   return { data: injected[0].result, documentID: injected[0].documentId || "" };
