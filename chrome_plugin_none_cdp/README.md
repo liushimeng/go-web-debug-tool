@@ -282,6 +282,8 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 - 页面**无法滚动**（`overflow:hidden` 或滚动被拦截）时，退化为单张可见窗口截图，`page_height` 等于视口高度，`truncated_reason="scroll_blocked"`。
 - 页面已经在视口内（一屏放下）时，同样只返回一张分段。
 - 每段截图前会等待滚动稳定并等待视口内图片加载完成（懒加载内容），页面高度停止增长即结束拼接。
+- `captureVisibleTab` 有 **每秒 2 次**的 Chrome 配额：扩展对每次截图节流（相邻两次 ≥ 600 ms，含连续两张截图之间），配额错误再等一个间隔重试一次。
+  2026-12-29 之前静态页面稳定太快，第二段截图距上一张不到 500 ms，整张全页截图以 `2103 … exceeds the MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND quota` 失败。
 - 拼接画布超过 **4000 万像素**（`MaxStitchedPixels`）时返回错误码 `2103`，请调小 `max_height`。
 - `sticky` / `fixed` 定位的页头页脚会在每一段中重复出现，这是滚动拼接方案的固有限制；需要严格整页请用根工程的 CDP 模式。
 - 全页截图期间 Tab 必须是可见窗口的当前标签页，且请勿在采集过程中切换标签页。

@@ -662,6 +662,13 @@ const FULL_PAGE_MIN_STEP = 64;
 // Full-page segments travel in one websocket message, so the accumulated
 // base64 payload is capped well below the bridge read limit.
 const FULL_PAGE_MAX_SEGMENT_BYTES = 48 * 1024 * 1024;
+// chrome.tabs.captureVisibleTab is quota-limited to 2 calls per second. A page
+// that settles within one round (static content) used to fire the next segment
+// capture ~150 ms after the previous one and fail the whole capture with
+// "exceeds the MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND quota" (2026-12-29,
+// Axure prototype pages). Keep every capture at least this far apart.
+const MIN_CAPTURE_INTERVAL_MS = 600;
+let lastCaptureAt = 0;
 const CODE_CAPTURE_FAILED = 2103;
 
 function clampInt(value, fallback, min, max) {
@@ -675,13 +682,31 @@ function fullPageRequested(params) {
 }
 
 async function captureVisiblePng(windowId) {
+  // Stay under captureVisibleTab's 2 calls/second quota across segments and
+  // consecutive screenshots (the settle loop can return within ~120 ms).
+  const wait = lastCaptureAt + MIN_CAPTURE_INTERVAL_MS - Date.now();
+  if (wait > 0) await sleep(wait);
+  lastCaptureAt = Date.now();
   let dataURL;
   try {
     dataURL = await chrome.tabs.captureVisibleTab(windowId, { format: "png" });
   } catch (error) {
-    const wrapped = new Error(`visible tab capture failed: ${error.message || String(error)}`);
-    wrapped.code = CODE_CAPTURE_FAILED;
-    throw wrapped;
+    // Quota errors are transient: one more try after a full interval.
+    if (/quota|MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND/i.test(error.message || String(error))) {
+      await sleep(MIN_CAPTURE_INTERVAL_MS);
+      lastCaptureAt = Date.now();
+      try {
+        dataURL = await chrome.tabs.captureVisibleTab(windowId, { format: "png" });
+      } catch (error2) {
+        const wrapped = new Error(`visible tab capture failed: ${error2.message || String(error2)}`);
+        wrapped.code = CODE_CAPTURE_FAILED;
+        throw wrapped;
+      }
+    } else {
+      const wrapped = new Error(`visible tab capture failed: ${error.message || String(error)}`);
+      wrapped.code = CODE_CAPTURE_FAILED;
+      throw wrapped;
+    }
   }
   const base64 = (dataURL || "").split(",", 2)[1] || "";
   if (!base64) {
@@ -874,8 +899,9 @@ async function lookPage(id, params) {
     const tab = await getTab(id);
     if (!tab.active) throw new Error("screenshot requires an active tab; set params.activate=true to switch focus explicitly");
     if (fullPageRequested(params)) return captureFullPage(tab, params);
-    const dataURL = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
-    return { mime_type: "image/png", encoding: "base64", data: dataURL.split(",", 2)[1], url: tab.url, full_page: false };
+    // 与全页截图共用节流封装：连续两张可见窗口截图同样受 captureVisibleTab 2 次/秒配额限制
+    const data = await captureVisiblePng(tab.windowId);
+    return { mime_type: "image/png", encoding: "base64", data, url: tab.url, full_page: false };
   }
   // fetch / fetch_chunk / fetch_clear：隔离世界里的同源取数与附件下载（固定函数，不受页面 CSP 的 unsafe-eval 限制）
   if (!LOOK_INFO_SET.has(info)) throw new Error(`unsupported non-CDP inspection: ${info}`);
