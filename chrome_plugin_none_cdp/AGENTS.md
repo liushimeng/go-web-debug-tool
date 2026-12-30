@@ -37,10 +37,10 @@ MCP Client ──stdio JSON-RPC┤
 
 | 文件 | 职责 |
 |------|------|
-| `manifest.json` | MV3 清单（0.8.3，带固定 `key`，扩展 ID 与加载路径无关）。权限 `tabs/scripting/storage/tabGroups/activeTab/offscreen/tabCapture`；**无 `debugger`、无常驻 content scripts、无 web_accessible_resources** |
+| `manifest.json` | MV3 清单（0.9.0，带固定 `key`，扩展 ID 与加载路径无关）。权限 `tabs/scripting/storage/tabGroups/activeTab/offscreen/tabCapture`；**无 `debugger`、无常驻 content scripts、无 web_accessible_resources** |
 | `service_worker.js` | WebSocket、受管标签集合、红色标签组、按需注入、导航与取消（含错误页失败信号 `2004`）、全页截图的滚动分段采集、fetch 挑战预热（`challenge_status`：导航一次 + 重发一次）；命令分派表 `pageCommands` 派生 hello 的能力清单；`hello_ok` 的版本匹配结果驱动工具栏角标与受管 Tab 标题提示；连接单飞（冷启动时 `connect()` 与闹钟 / `onInstalled` 触发的重连共用一次尝试）、鉴权状态只跟当前连接走、闹钟兜底重连 |
 | `version.js` | 扩展 ↔ 桥接协议常量 `EXTENSION_PROTOCOL_VERSION`，与 `bridge/compat.go` 一致（`bridge/manifest_test.go` 断言） |
-| `record_capture.js` | 录制会话：`tab_capture` / `visible_tab` / `synthetic`、activeTab 授权、隐私检查与帧回传 |
+| `record_capture.js` | 录制会话：`tab_capture` / `visible_tab` / `synthetic`、activeTab 授权、采集失败自动降级、前台保持、隐私检查与帧回传 |
 | `record_offscreen.html` / `record_offscreen.js` | 持有 tab capture 流并把 track 交给 Worker；Worker 不可用时本页回退 |
 | `record_worker.js` | `MediaStreamTrackProcessor` / 测试动画 → JPEG 帧，按视口比例裁剪 |
 | `page_operation.js` | 自包含 DOM 操作函数（`chrome.scripting.executeScript` 序列化注入）；`check` 的条件词表（≥ 0.8.3 含 `title_contains` / `title_not_match` / `selector_absent` / `challenge` 挑战页就绪，常量与根工程 `chrome_wait_for.go` 逐字一致）；全页截图用 `page_geometry` / `scroll_page`；`badge` 的 `notice` 参数把版本提示写进受管 Tab 标题 / 图标 |

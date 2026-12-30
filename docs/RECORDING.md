@@ -39,6 +39,11 @@
 | `crf` / `video_quality` / `threads` | 20 / 80 / 2 | 编码参数 |
 | `source` | auto | 仅插件：`auto` / `tab_capture` / `visible_tab` / `synthetic`，见 §3 |
 | `consent_timeout_ms` | 0 | 仅插件：等待人工授权手势的时长；0 = 不等待，直接降级或报错 |
+| `wait_challenge_ms` | 0 | 双模式（≥0.9.0）：第一步前与每次 `navigate`/`reload`/`back`/`forward` 之后自动 `wait_for {challenge:true}`，最多等该毫秒数；超时只记一条 `action="wait_challenge"` 步骤，不中断录制 |
+| `activate_tab` | false | 仅插件（≥0.9.0）：开始录制时把受管 Tab 切到前台并聚焦窗口 |
+| `keep_foreground` | false | 仅插件（≥0.9.0）：`visible_tab` 录制中每 5 秒把受管窗口拉回前台，避免遮挡掉帧 |
+| `capture_fallback` | true | 仅插件（≥0.9.0）：`tab_capture` 采集失败/授权失效时自动降级 `visible_tab` 继续录（只降级一次） |
+| `punctuation_pause_ms` | 0 | 仅插件 `input_text`（≥0.9.0）：中文/英文标点后额外停顿 120–320 ms（人形节奏） |
 | `steps` | — | 仅 `record`：步骤数组（见 §4） |
 | `continue_on_error` | false | 某步失败后是否继续后续步骤；失败信息记在 `steps[i].error` |
 
@@ -76,7 +81,7 @@ curl -sS -X POST "$BASE/ControlChromePage" -H 'Content-Type: application/json' \
 
 | source | 机制 | 授权 | 帧率 |
 | --- | --- | --- | --- |
-| `visible_tab` | `captureVisibleTab` 循环 | 无 | **≤2 fps**（Chrome 配额 `MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND=2`，只有真实用户手势才豁免） |
+| `visible_tab` | `captureVisibleTab` 循环 | 无 | **≤2 fps**（Chrome 配额 `MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND=2`，只有真实用户手势才豁免）；`tab_capture` 采集失败时（`capture_fallback=true`，默认）自动降级到本行 |
 | `tab_capture` | `chrome.tabCapture.getMediaStreamId` → offscreen document + Worker（`MediaStreamTrackProcessor`） | **activeTab 手势一次** | 随窗口可见性；被遮挡时约 1 fps |
 | `synthetic` | Worker 画确定性测试动画 | 无 | 目标 fps；用于自检与自动化测试 |
 | `auto` | 先试 `tab_capture`，未授权则降级 `visible_tab` | 同前 | 结果带 `degraded` 与 `reason` |
@@ -91,6 +96,12 @@ curl -sS -X POST "$BASE/ControlChromePage" -H 'Content-Type: application/json' \
   后台页面的 `setInterval` 会被节流到 ~1Hz；捕获分辨率与视口比例不一致时按视口比例居中裁剪去黑边。
 - **隐私**：只录受管 Tab。`visible_tab` 每次拍摄前检查 active/minimized；`tab_capture` 起流后用
   `getCapturedTabs()` 核对 tab id，不一致立即停轨失败。切走标签页不会录到别的页面。
+  **自动降级只发生在受管 Tab 上**：`rec_track_ended` / `rec_error` 时若 `capture_fallback=true` 且本次
+  尚未降级，桥接切到 `visible_tab` 继续收帧并置 `degraded=true`、`reason` 说明原因；不会重试别的 Tab。
+- **反爬录制参数（0.9.0）**：`wait_challenge_ms` 只等待挑战页过去（标题/挑战容器判定与 `wait_for
+  {challenge:true}` 同一套词表），**不绕过验证码**；`activate_tab` / `keep_foreground` 只在显式开启时
+  抢焦点（默认关闭，避免打扰人工使用同一窗口）；`punctuation_pause_ms` 让逐字输入在标点后自然停顿。
+  旧扩展收到这些参数会被桥接以 `2105` 拒绝（`record:anti_bot` 门禁），不会静默忽略。
 - **macOS 可能需要「屏幕录制」系统权限**（TCC），由系统弹窗请求，只能人工允许。
 - `input_text` 支持 `per_char_ms`（逐字输入，打字机效果）；`click` 返回 `point` 供光标叠层使用。
 

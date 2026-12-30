@@ -347,7 +347,14 @@ func actRecordScript(ctx context.Context, e *PageEntry, p map[string]any) (any, 
 		return nil, err
 	}
 	rec := recorders.current(e.ID)
-	results := make([]recorder.StepResult, 0, len(rawSteps))
+	challengeMS := 0
+	if v, ok := pNum(p, "wait_challenge_ms"); ok && v > 0 {
+		challengeMS = int(v)
+	}
+	results := make([]recorder.StepResult, 0, len(rawSteps)+2)
+	if challengeMS > 0 {
+		results = append(results, waitChallengeStep(ctx, e, challengeMS))
+	}
 	for _, raw := range rawSteps {
 		action, params, err := parseRecordStep(raw)
 		if err != nil {
@@ -372,9 +379,40 @@ func actRecordScript(ctx context.Context, e *PageEntry, p map[string]any) (any, 
 		}
 		step.OK = true
 		results = append(results, step)
+		if challengeMS > 0 && isRecordNavigationAction(action) {
+			results = append(results, waitChallengeStep(ctx, e, challengeMS))
+		}
 	}
 	rec.session.SetSteps(results)
 	return stopRecording(e, p)
+}
+
+func isRecordNavigationAction(action string) bool {
+	switch action {
+	case "navigate", "reload", "back", "forward":
+		return true
+	default:
+		return false
+	}
+}
+
+// waitChallengeStep 等待人机挑战页过去（只等待、不绕过）；超时只记步骤失败，不中断录制。
+func waitChallengeStep(ctx context.Context, e *PageEntry, ms int) recorder.StepResult {
+	step := recorder.StepResult{Action: "wait_challenge"}
+	begin := time.Now()
+	stepCtx, cancel := stepContext(ctx, "wait_for", map[string]any{
+		"challenge": true, "timeout_ms": ms,
+	})
+	_, err := DispatchActionWithCtx(stepCtx, e, "wait_for", map[string]any{
+		"challenge": true, "timeout_ms": ms,
+	})
+	cancel()
+	step.MS = time.Since(begin).Milliseconds()
+	step.OK = err == nil
+	if err != nil {
+		step.Error = err.Error()
+	}
+	return step
 }
 
 // stepContext 为单步派生 ctx：以整段 record 的 ctx 为父级，客户端断开或总预算耗尽时

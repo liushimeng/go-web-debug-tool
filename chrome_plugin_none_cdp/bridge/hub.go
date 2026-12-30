@@ -372,6 +372,15 @@ func (h *Hub) currentMatch() (VersionMatch, string) {
 	return h.match, h.statusPageURL
 }
 
+// CheckCommand 暴露版本门禁给「组合命令」使用（例如 record 的参数级门禁）。
+// 未连接时返回 disconnected 判定，调用方应把它交给正常的 Call 处理（2100）。
+func (h *Hub) CheckCommand(action string, params map[string]any) *MismatchError {
+	h.mu.RLock()
+	match := h.match
+	h.mu.RUnlock()
+	return match.CheckCommand(action, params)
+}
+
 // mismatchResult 把版本门禁的拒绝原因包成 2105 结果；data 原样进入 REST / MCP 信封。
 func mismatchResult(err *MismatchError, statusPageURL, pageID string) CommandResult {
 	data := map[string]any{

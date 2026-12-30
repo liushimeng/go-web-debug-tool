@@ -340,10 +340,15 @@ async function pageOperation(request) {
           element.dispatchEvent(inputEvent("input", text, "insertText"));
         };
         let typed = "";
+        const punctuationPause = Math.max(0, Math.min(1200, Number(params.punctuation_pause_ms) || 0));
         for (const ch of value) {
           typed += ch;
           writeChar(typed);
-          await new Promise((resolve) => setTimeout(resolve, perCharMS * (0.6 + Math.random() * 0.8)));
+          // 标点后额外停顿：既不改变最终文本，也更接近真人阅读节奏（反爬友好）。
+          const extra = /[，。！？、；：,.!?;:]/.test(ch)
+            ? punctuationPause * (0.6 + Math.random() * 0.8)
+            : 0;
+          await new Promise((resolve) => setTimeout(resolve, perCharMS * (0.6 + Math.random() * 0.8) + extra));
         }
         element.dispatchEvent(event("change"));
         return { value: typed, tag: element.tagName.toLowerCase(), per_char: true, chars: [...value].length };

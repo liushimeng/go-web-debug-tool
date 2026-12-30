@@ -303,3 +303,52 @@ func TestPluginRecordingCursor(t *testing.T) {
 		t.Fatal("recording_end should mark interrupted")
 	}
 }
+
+// 0.9.0：record 的 wait_challenge_ms 在第一步前自动等挑战页过去（只等待，不绕过）。
+func TestPluginRecordWaitsForChallenge(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	s, ts := recordingServer(t)
+	conn := dialExtension(t, s, ts, s.cfg.AuthToken)
+	stop := make(chan struct{})
+	defer close(stop)
+	answerCommands(t, conn, recordingTestJPEG(t, 40), stop)
+
+	envelope := controlEnvelope(t, ts, s.cfg.AuthToken, "record", map[string]any{
+		"fps": 20, "source": "synthetic", "wait_challenge_ms": 80,
+		"steps":   []any{map[string]any{"action": "wait", "params": map[string]any{"duration_ms": 60}}},
+		"wait_ms": 60000,
+	})
+	if envelope.Code != CodeOK {
+		t.Fatalf("record: %#v", envelope)
+	}
+	raw, _ := json.Marshal(envelope.Data)
+	var result recorder.Result
+	if err := json.Unmarshal(raw, &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Steps) != 2 {
+		t.Fatalf("steps = %+v", result.Steps)
+	}
+	if result.Steps[0].Action != "wait_challenge" || !result.Steps[0].OK {
+		t.Fatalf("challenge wait must be the first step: %+v", result.Steps)
+	}
+}
+
+// 0.9.0：旧扩展收到录制增强参数必须在桥接被 2105 拒绝，不能静默忽略。
+func TestPluginRecordRejectsAntiBotParamsOnOldExtension(t *testing.T) {
+	s, ts := recordingServer(t)
+	conn := dialExtensionVersion(t, s, ts, s.cfg.AuthToken, "0.8.3")
+	defer conn.Close()
+	stop := make(chan struct{})
+	defer close(stop)
+	answerCommands(t, conn, recordingTestJPEG(t, 20), stop)
+
+	envelope := controlEnvelope(t, ts, s.cfg.AuthToken, "start_recording", map[string]any{
+		"source": "synthetic", "activate_tab": true,
+	})
+	if envelope.Code != CodeExtensionVersionMismatch {
+		t.Fatalf("expected 2105, got %#v", envelope)
+	}
+}

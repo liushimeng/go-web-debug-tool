@@ -108,6 +108,10 @@ async function visibleTabLoop(rec) {
   while (rec.running) {
     const begin = Date.now();
     try {
+      if (rec.keepForeground && Date.now() - (rec.lastForegroundAt || 0) > 5000) {
+        rec.lastForegroundAt = Date.now();
+        await activateManagedTab(rec.tabID);
+      }
       const tab = await chrome.tabs.get(rec.tabID);
       if (!tab.active) {
         rec.hidden += 1;
@@ -223,8 +227,23 @@ async function stopOffscreenPump(rec) {
 // start / stop / status
 // ---------------------------------------------------------------------------
 
+async function activateManagedTab(tabID) {
+  // 录制要求页面可见：可见窗口采集在非 active 标签页上不拍，tab_capture 被遮挡时约 1 fps。
+  // 受管 Tab 本来就是「录制用」的页面，开始时主动带到前台。
+  try {
+    const tab = await chrome.tabs.get(tabID);
+    await chrome.tabs.update(tabID, { active: true });
+    await chrome.windows.update(tab.windowId, { focused: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function startRecording(id, params, commandID) {
   const tab = await getTab(id);
+  // 默认不抢焦点：插件模式也可能在人工正在使用的窗口里录制；由调用方显式打开。
+  if (params.activate_tab === true) await activateManagedTab(tab.id);
   if (recordings.has(tab.id)) {
     throw recordingError("a recording is already running for this tab");
   }
@@ -242,6 +261,11 @@ async function startRecording(id, params, commandID) {
     running: true,
     seq: 0, frames: 0, dropped: 0, hidden: 0, captureErrors: 0,
     degraded: false, reason: "",
+    // 反爬友好参数：采集链路失效时自动降级；窗口被切走后按 keep_foreground 拉回前台。
+    captureFallback: params.capture_fallback !== false,
+    keepForeground: params.keep_foreground === true,
+    fallbackUsed: false,
+    lastForegroundAt: 0,
   };
   let source = requested;
   if (requested === "auto" || requested === "tab_capture") {
@@ -328,6 +352,24 @@ async function stopRecording(id, params) {
     capture_errors: rec.captureErrors, duration_ms: Date.now() - rec.startedAt,
     offscreen: stats,
   };
+}
+
+// tab_capture 失效（跨源导航后 activeTab 授权丢失、offscreen/Worker 异常、轨道结束）时，
+// 自动切到 captureVisibleTab 继续录；只降级一次，视频不中断。
+async function tryRecordingFallback(rec, reason) {
+  if (!rec || !rec.running || rec.fallbackUsed) return false;
+  if (rec.source !== "tab_capture" || rec.captureFallback === false) return false;
+  rec.fallbackUsed = true;
+  try {
+    await stopOffscreenPump(rec);
+  } catch { /* 停止失败也要继续降级 */ }
+  rec.offscreen = false;
+  rec.source = "visible_tab";
+  rec.degraded = true;
+  rec.reason = `${reason}; switched to captureVisibleTab at <=2 fps`;
+  rec.lastForegroundAt = 0;
+  visibleTabLoop(rec);
+  return true;
 }
 
 async function recordingStatus(id) {

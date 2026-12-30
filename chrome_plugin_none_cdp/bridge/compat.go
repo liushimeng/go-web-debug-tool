@@ -40,6 +40,9 @@ var commandMinVersion = map[string]string{
 	"stop_recording":   "0.7.0",
 	"recording_status": "0.7.0",
 	"record":           "0.7.0",
+	// 0.9.0 起的录制增强参数（前台保持 / 采集降级 / 标点停顿）旧扩展会静默忽略，
+	// 按参数门禁要求扩展升级，避免「参数写了但没生效」。
+	"record:anti_bot": "0.9.0",
 	// wait_for 的挑战页就绪等新条件是 0.8.3 才有的：旧扩展会忽略未知条件立即返回 matched，
 	// 把「等挑战过去」静默变成「不等」，所以按参数门禁而不只看 wait_for 能力本身。
 	"wait_for:advanced": "0.8.3",

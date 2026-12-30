@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -119,12 +120,36 @@ func TestBootstrapIsExtensionOnly(t *testing.T) {
 	}
 }
 
+// syncBuffer 让测试读取日志时与桥接后台 goroutine 的写入互斥（go test -race 会抓普通 bytes.Buffer）。
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func (s *syncBuffer) Reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.b.Reset()
+}
+
 // 连接日志带实例 ID：多个 Chrome 配置文件加载同一份扩展时，据此分清「同一实例重连 / 重载」与
 // 「另一个配置文件顶上来」。在线连接断开时另记一条，标明是哪个实例掉线（在途命令已以 2100 失败）。
 // 2026-12-27 采集途中扩展进程被重载，日志里只有一收一发两条不含实例的记录，事后分不清是谁重连。
 func TestExtensionLogNamesTheInstance(t *testing.T) {
 	s, ts := testHTTPServer(t)
-	var logs bytes.Buffer
+	var logs syncBuffer
 	s.hub.SetLogger(log.New(&logs, "", 0))
 	hello := extensionHello{Token: s.cfg.AuthToken, ExtensionVersion: ExtensionVersion, InstanceID: "inst-a"}
 	if _, reply := dialExtensionHello(t, s, ts, hello); reply["type"] != "hello_ok" {

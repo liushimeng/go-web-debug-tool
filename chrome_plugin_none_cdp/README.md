@@ -82,19 +82,19 @@ curl -X POST http://127.0.0.1:29100/v1/status \
   "data": {
     "extension_connected": true,
     "extension_id": "dmjbeokdnjmfaijgcalbplhceclaepgd",
-    "extension_version": "0.8.3",
-    "bridge_version": "0.8.3",
+    "extension_version": "0.9.0",
+    "bridge_version": "0.9.0",
     "status_page": "http://127.0.0.1:29100/",
     "auto_reload_outdated_extension": true,
     "extension_instance_id": "ded19708a9de0d8f",
     "extension_instances": [
-      {"instance_id": "ded19708a9de0d8f", "extension_version": "0.8.3", "state": "active", "last_seen": "2026-12-18T14:42:01Z"}
+      {"instance_id": "ded19708a9de0d8f", "extension_version": "0.9.0", "state": "active", "last_seen": "2026-12-18T14:42:01Z"}
     ],
     "extension_busy_rejects": 0,
     "version_match": {
       "match": "ok", "compatible": true, "reload_advised": false,
-      "bridge_version": "0.8.3", "protocol_version": 1, "min_extension_version": "0.5.0",
-      "extension_version": "0.8.3", "extension_protocol_version": 1, "extension_capabilities": ["…"], "hint": ""
+      "bridge_version": "0.9.0", "protocol_version": 1, "min_extension_version": "0.5.0",
+      "extension_version": "0.9.0", "extension_protocol_version": 1, "extension_capabilities": ["…"], "hint": ""
     },
     "mode": "chrome_extension_none_cdp"
   }
@@ -288,7 +288,7 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 - `sticky` / `fixed` 定位的页头页脚会在每一段中重复出现，这是滚动拼接方案的固有限制；需要严格整页请用根工程的 CDP 模式。
 - 全页截图期间 Tab 必须是可见窗口的当前标签页，且请勿在采集过程中切换标签页。
 
-### 4.4.1 网页操作录制（`action=record`，0.7.0）
+### 4.4.1 网页操作录制（`action=record`，0.7.0；0.9.0 反爬增强）
 
 只录制**受管 Tab** 的操作过程，产出 H.264 MP4（`yuv420p`、`+faststart`，编码参数与 `html-video` 一致）；没有 ffmpeg 时退 MJPEG AVI。与根工程 CDP 模式使用相同的动作名、参数和结果结构，完整字段见 [`../docs/RECORDING.md`](../docs/RECORDING.md)。
 
@@ -305,6 +305,7 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
   "action": "record",
   "params": {
     "source": "tab_capture", "fps": 15, "consent_timeout_ms": 120000,
+    "wait_challenge_ms": 15000, "activate_tab": true, "punctuation_pause_ms": 180,
     "steps": [
       {"action": "input_text", "params": {"selector": "#q", "text": "关键词", "per_char_ms": 80}},
       {"action": "click", "params": {"selector": "#go"}},
@@ -323,7 +324,14 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 
 - 显式 `source=tab_capture` 未授权时返回 `2102`（`data.reason=capture_consent_timeout`）；`auto` 会降级并在 `reason` 说明。跨源导航后需要重新授权。
 - 隐私：`visible_tab` 每次拍摄前检查目标 Tab 为 active 且窗口未最小化；`tab_capture` 起流后用 `getCapturedTabs()` 核对 tab id，不一致立即停轨失败。不会录制其他标签页或整个屏幕。
-- 光标移动与点击涟漪只画在视频帧上，不注入页面 DOM/JS；`input_text` 支持 `per_char_ms` 逐字输入。
+- 光标移动与点击涟漪只画在视频帧上，不注入页面 DOM/JS；`input_text` 支持 `per_char_ms` 逐字输入与 `punctuation_pause_ms` 标点停顿。
+- **0.9.0 反爬参数**（旧扩展收到会被 `2105` 拒绝，不会静默忽略）：
+  - `wait_challenge_ms`：第一步前、以及 `navigate`/`reload`/`back`/`forward` 之后自动 `wait_for {challenge:true}`；
+    超时只记一条 `wait_challenge` 步骤，不中断录制；**只等待、不绕过**。
+  - `capture_fallback`（默认 `true`）：`tab_capture` 的 `rec_track_ended` / `rec_error` 时自动降级
+    `visible_tab` 继续录（只降级一次，`degraded=true` + `reason`），视频不中断。
+  - `activate_tab` / `keep_foreground`：默认 `false`，显式开启才把受管 Tab/窗口拉到前台（`visible_tab`
+    每 5 秒兜底一次）；不开启时与非 CDP 隐私规则一致——非 active/最小化不拍。
 - 页面关闭或扩展断连时 `interrupted=true`，已收到的帧仍会合成。macOS 首次可能需要系统「屏幕录制」权限，只能人工允许。
 - 默认输出到配置文件旁的 `recordings/`（`recording_dir` 可改）；`output_path` 必须是绝对路径。测试配置、Token 和录像放在仓库外。
 - 录制客户端只关闭自己创建的 `page_id`，**不调用 `/v1/pages/close-all`**：共享桥上它会把其他会话的受管 Tab 一并关掉。

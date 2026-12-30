@@ -208,6 +208,43 @@ type recordingFailure struct {
 	data    any
 }
 
+// requiresAntiBotExtension 判断参数是否用到 0.9.0 才有的录制增强；旧扩展会静默忽略。
+func requiresAntiBotExtension(params map[string]any) bool {
+	for _, key := range []string{"activate_tab", "capture_fallback", "keep_foreground", "punctuation_pause_ms"} {
+		if _, ok := params[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// waitChallenge 在录制中等待人机挑战页过去（只等待、不绕过）。
+// 超时只记一条失败的步骤，不中断录制：画面里停在挑战页时仍由人工处理。
+func (s *Server) waitChallenge(r *http.Request, pageID string, ms int) recorder.StepResult {
+	step := recorder.StepResult{Action: "wait_challenge"}
+	begin := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(ms)*time.Millisecond+10*time.Second)
+	defer cancel()
+	result := s.hub.Call(ctx, "wait_for", pageID, map[string]any{
+		"challenge": true, "timeout_ms": ms,
+	})
+	step.MS = time.Since(begin).Milliseconds()
+	step.OK = result.OK
+	if !result.OK {
+		step.Error = result.Message
+	}
+	return step
+}
+
+func isNavigationAction(action string) bool {
+	switch action {
+	case "navigate", "reload", "back", "forward":
+		return true
+	default:
+		return false
+	}
+}
+
 // startRecording 建会话 → 通知扩展开始采集。
 // beginRecording 不写响应：record 动作只能在最后写一次信封（否则两个 JSON 会拼在同一个响应体里）。
 func (s *Server) beginRecording(r *http.Request, req controlRequest) (*bridgeRecording, map[string]any, *recordingFailure) {
@@ -220,6 +257,13 @@ func (s *Server) beginRecording(r *http.Request, req controlRequest) (*bridgeRec
 	opts, err := s.recordings.recordingOptions(req.PageID, req.Params)
 	if err != nil {
 		return nil, nil, &recordingFailure{code: CodeInvalidParam, message: err.Error()}
+	}
+	// 参数级版本门禁：旧扩展不认识前台保持 / 采集降级 / 标点停顿，必须在桥接就拒绝。
+	if requiresAntiBotExtension(req.Params) {
+		if mismatch := s.hub.CheckCommand("record:anti_bot", nil); mismatch != nil && mismatch.Reason != MatchDisconnected {
+			result := mismatchResult(mismatch, "", req.PageID)
+			return nil, nil, &recordingFailure{code: result.Code, message: result.Message, data: result.Data}
+		}
 	}
 	session, err := recorder.Start(opts)
 	if err != nil {
@@ -363,7 +407,15 @@ func (s *Server) recordScript(w http.ResponseWriter, r *http.Request, req contro
 		return
 	}
 	continueOnError := boolParam(req.Params, "continue_on_error", false)
-	results := make([]recorder.StepResult, 0, len(rawSteps))
+	challengeMS := 0
+	if v, ok := numberParam(req.Params, "wait_challenge_ms"); ok && v > 0 {
+		challengeMS = int(v)
+	}
+	results := make([]recorder.StepResult, 0, len(rawSteps)+2)
+	if challengeMS > 0 {
+		// 第一步之前先等挑战页过去（反爬站点导航后才会跑挑战脚本）。
+		results = append(results, s.waitChallenge(r, req.PageID, challengeMS))
+	}
 	for _, raw := range rawSteps {
 		action, params, err := parsePluginStep(raw)
 		if err != nil {
@@ -390,6 +442,10 @@ func (s *Server) recordScript(w http.ResponseWriter, r *http.Request, req contro
 		}
 		step.OK = true
 		results = append(results, step)
+		if challengeMS > 0 && isNavigationAction(action) {
+			// 导航会触发新的挑战页；自动等它过去再继续后续步骤。
+			results = append(results, s.waitChallenge(r, req.PageID, challengeMS))
+		}
 		if r.Context().Err() != nil {
 			break
 		}

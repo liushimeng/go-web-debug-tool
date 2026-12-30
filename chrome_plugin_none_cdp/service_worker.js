@@ -1351,7 +1351,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === "rec_track_ended" || message.type === "rec_error") {
     for (const rec of recordings.values()) {
       if (rec.id === message.recordingId) {
-        endRecording(rec, message.type === "rec_error" ? `capture_error: ${message.error}` : "capture_ended");
+        const reason = message.type === "rec_error"
+          ? `capture_error: ${message.error}`
+          : "capture_ended";
+        // 反爬站点常见的「挑战页跳转 / 授权失效」只应降级，不应把整段素材掐断。
+        if (tryRecordingFallback(rec, reason)) break;
+        endRecording(rec, reason);
         recordings.delete(rec.tabID);
         break;
       }
