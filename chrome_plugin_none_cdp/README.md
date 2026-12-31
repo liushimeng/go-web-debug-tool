@@ -82,19 +82,19 @@ curl -X POST http://127.0.0.1:29100/v1/status \
   "data": {
     "extension_connected": true,
     "extension_id": "dmjbeokdnjmfaijgcalbplhceclaepgd",
-    "extension_version": "0.9.0",
-    "bridge_version": "0.9.0",
+    "extension_version": "0.9.1",
+    "bridge_version": "0.9.1",
     "status_page": "http://127.0.0.1:29100/",
     "auto_reload_outdated_extension": true,
     "extension_instance_id": "ded19708a9de0d8f",
     "extension_instances": [
-      {"instance_id": "ded19708a9de0d8f", "extension_version": "0.9.0", "state": "active", "last_seen": "2026-12-18T14:42:01Z"}
+      {"instance_id": "ded19708a9de0d8f", "extension_version": "0.9.1", "state": "active", "last_seen": "2026-12-31T03:40:00Z"}
     ],
     "extension_busy_rejects": 0,
     "version_match": {
       "match": "ok", "compatible": true, "reload_advised": false,
-      "bridge_version": "0.9.0", "protocol_version": 1, "min_extension_version": "0.5.0",
-      "extension_version": "0.9.0", "extension_protocol_version": 1, "extension_capabilities": ["…"], "hint": ""
+      "bridge_version": "0.9.1", "protocol_version": 1, "min_extension_version": "0.5.0",
+      "extension_version": "0.9.1", "extension_protocol_version": 1, "extension_capabilities": ["…"], "hint": ""
     },
     "mode": "chrome_extension_none_cdp"
   }
@@ -352,7 +352,7 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 | 2002 | Action execution failed（动作执行失败） |
 | 2004 | **Navigation failed**：导航落在 Chrome 错误页上，站点不可达（见 §4.6） |
 | 2100 | Chrome extension disconnected |
-| 2101 | Command timeout：桥接等待扩展超时；或导航超时仍未提交（`data.reason=not_committed`，见 §4.6） |
+| 2101 | Command timeout：桥接等待扩展超时；或导航超时仍未提交（`data.reason=not_committed`，见 §4.6）。桥接对 `navigate` / `new` / `wait_for` / `wait_human` 的预算是 `timeout_ms + 18 秒`，覆盖扩展在超时之外的开销（文档标记 4 秒 + `tabs.update` 最多 10 秒 + 收尾 `tabs.get` 3 秒；弹窗卡页时每轮 `check` 注入最多 15 秒），让调用方拿到扩展的结构化结果而不是这条笼统超时 |
 | 2102 | Human wait timeout；或 `tab_capture` 等待 activeTab 授权超时（`data.reason=capture_consent_timeout`） |
 | 2103 | **Capture failed**：可见窗口截图失败，或全页拼接画布超过像素上限 |
 | 2104 | **Recording failed**：会话不存在/冲突、采集或合成失败、输出目录不可写 |
@@ -404,6 +404,7 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 | 扩展瞬断 | `2100 Chrome extension disconnected`：MV3 的 Service Worker 被浏览器回收（单个受管页也会发生）或扩展被重载，在途命令立即以 2100 失败（不会被执行两次），通常 1 秒内自动重连 | 只读命令（`look` / 读取用的 `eval_js` / `close`）轮询 `/v1/status` 等 `extension_connected` 恢复后原样重发，重发次数设上限；`page_id` 仍有效。`new` 不要原样重发——响应丢失时无法判断标签页是否已建，按地址在 `pages/list` 里对账。短时间里反复断连说明浏览器内存紧张，放慢导航间隔 |
 | 受管页突然读不了 | `eval_js` 返回 `2002`，message 为 `evaluation returned no result` | 瞬时状态：标签页被浏览器回收（内存紧张时）或页面正在重载，脚本注入没有返回。`close` 该页后重新 `new` / `navigate` 再读（退避几秒），不要因此放弃插件通道去撞直连 |
 | 页面在命令执行途中被导航 / 重载 | `2002`，message 为 `Frame with ID 0 was removed.` / `Execution context was destroyed.`（Chrome 内存省电回收后台标签页后重载、或页面自己跳转，旧 frame 被销毁） | 扩展对**只读操作**（`ping` / `page_meta` / `url` / `title` / `text` / `dom` / `elements` / `attributes` / `local_storage` / `session_storage` / `fetch*` / `page_geometry`）会等页面稳定后重新注入一次，调用方通常无感；写入类操作（点击 / 输入 / 滚动等）不重发（避免重复副作用），返回原错误。调用方仍要把这类 2002 与「页失效」同等对待：重建受管页后重发（见 §4.6 通用流程） |
+| 页面弹出 JS 模态框（`alert` / `confirm` / `prompt`）把页面卡住 | `look` / 写入类动作返回 `2002`，message 为 `<op> injection did not return within 15000 ms: … a JavaScript dialog (alert / confirm / prompt) is blocking it`，`data.reason=injection_timeout`；`navigate` / `new` 返回 `2101 not_committed`（页面 `status` 停在 `loading`，Chrome 在弹窗关闭前不执行新导航）。≥ 0.9.1 之前注入没有上限，要等桥接按 `command_timeout_ms`（默认 60 秒）切断，只拿到 `2101 extension command timed out` | 弹窗只能人工在 Chrome 里点掉，扩展不代答。急着继续就 `close` 该页，直接在一个没有弹窗的地址重开；`detach` 不受去标注入卡住影响（≥ 0.9.1）。2026-12-31 实测：锐捷 SMP 自助平台未登录页 `window.alert` 后 `look` / `navigate` 全部 `2101` |
 | 受管页已提交、同源 `fetch` 却迟迟不返回 | `new` 返回 `load_timeout=true`（页面 `load` 迟迟不触发），首个 `fetch` 要等几十秒到几分钟，之后的请求又变快 | 页面很重（子资源在当前网络下加载不完），页内请求被它自己的资源请求排队饿死。受管页改用**同源的轻量地址**（接口自身的 URL，如 `/api/models?limit=1`），再从里面发同源请求；两者同源，接口权限完全一致（2026-12-09 实测：HuggingFace 镜像列表页首个请求 82~289 秒，换轻量文档后 1 秒） |
 | 同源 `fetch` 返回只含 JS 挑战的小页面（瑞数 / nox 等，常见 405） | `fetch` 的 `status` 命中调用方给的 `challenge_status`，结果带 `warmup_navigated` / `first_status`（≥ 0.8.2） | 调用方按站点指定 `challenge_status`（如 `[405]`），扩展导航一次、重发一次；`warmup_navigated=true` 且状态码仍命中说明挑战没过（页面本身可能就是验证页），按登录 / 验证码处理停下等人工，不要循环重试；`warmup_error` 表示导航失败，首次响应仍可用。不带该参数时 405 就是 405，扩展不会自行导航 |
 | 接口返回非法 JSON | 站点自己把模型卡里未转义的引号拼进了 JSON，整页解析失败 | 不是通道问题：按数组逐对象解析，坏对象丢掉出错的成员后保留其余字段；采集侧尽量不请求模型卡字段 |

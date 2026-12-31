@@ -195,6 +195,28 @@ function cancelledError() {
   return error;
 }
 
+// 单次注入的等待上限（fetch 系列自带 timeout_ms、可能很长，不设上限）。页面弹出 JS 模态框
+// （alert / confirm / prompt）时 status 停在 loading、脚本线程被占用，chrome.scripting.executeScript
+// 永不 settle：此前裸 await 要等桥接按 command_timeout_ms（默认 60 秒）切断，调用方只拿到
+// 「extension command timed out」，分不清是站点慢还是被弹窗卡住（2026-12-31 锐捷 SMP 自助平台实测：
+// 未登录页 window.alert 后 look / navigate 全部 2101，只能 close 后换地址重开）。到点按 2002 返回并
+// 给出处置提示；迟到的注入结果直接丢弃。
+function injectionDeadlineMS() {
+  return 15000;
+}
+
+const UNBOUNDED_INJECTION_OPS = /^fetch/;
+
+function injectionDeadlineError(op, ms) {
+  const error = new Error(
+    `${op} injection did not return within ${ms} ms: the page is still loading, or a JavaScript dialog ` +
+    "(alert / confirm / prompt) is blocking it; dismiss the dialog in Chrome, or close the tab and reopen " +
+    "a page without one");
+  error.code = 2002;
+  error.data = { reason: "injection_timeout", op, timeout_ms: ms };
+  return error;
+}
+
 function throwIfCancelled(commandID) {
   if (commandID && cancelledCommands.has(commandID)) throw cancelledError();
 }
@@ -315,12 +337,15 @@ async function executePageDetailed(id, op, params = {}, world = "ISOLATED") {
   let injected;
   for (let attempt = 0; ; attempt += 1) {
     try {
-      injected = await chrome.scripting.executeScript({
+      const injection = chrome.scripting.executeScript({
         target: { tabId: targetTab.id, frameIds: [0] },
         func: pageOperation,
         args: [{ op, params }],
         world,
       });
+      injected = UNBOUNDED_INJECTION_OPS.test(op)
+        ? await injection
+        : await withDeadline(injection, injectionDeadlineMS(), () => injectionDeadlineError(op, injectionDeadlineMS()));
       break;
     } catch (error) {
       if (isErrorPageFailure(error)) throw errorPageError(targetTab, "page is not accessible");
@@ -931,11 +956,17 @@ async function reloadExtension() {
 
 async function detachTab({ page_id: id }) {
   const numericID = tabID(id);
-  const result = await applyBadge(numericID, true);
+  // 去标是装饰性的：页面被 JS 模态框卡住时注入不返回，不能因此拒绝 detach（把受管页交人工时正需要它）；
+  // 失败只是标题前缀暂时留在页面上，下一次成功去标或关页即消失。
+  let title = "";
+  try {
+    const result = await withDeadline(applyBadge(numericID, true), 3000, () => deadlineError("applyBadge", 3000));
+    title = (result.data && result.data.title) || "";
+  } catch { title = ""; }
   managedTabs.delete(numericID);
   await saveManagedTabs();
   await chrome.tabs.ungroup(numericID);
-  return { detached: true, page_id: id, title: result.data.title };
+  return { detached: true, page_id: id, title };
 }
 
 async function attachTab({ page_id: id }) {
@@ -1039,6 +1070,9 @@ async function handleCommand(command) {
 // are released if a handler promise never settles. Explicit-timeout commands fire after the bridge's
 // own deadline (+2s) so the guard never cuts off work the bridge is still waiting for; commands whose
 // budget comes from server config get a generous 5-minute backstop (close/close_tab already bypass).
+// 桥接对 navigate / new / wait_for / wait_human 的预算是 timeout_ms + 18 秒（桥接 commandTimeout），
+// 覆盖扩展在 timeout_ms 之外的最坏开销：navigate 的 documentMarker 4 秒 + tabs.update 最多 10 秒 +
+// 收尾 tabs.get 3 秒；wait_for 被弹窗卡住时每轮 check 注入最多 15 秒。两边必须一起改。
 function commandQueueGuardMS(action, params = {}) {
   const MAX_HUMAN_WAIT_MS = 3600000;
   let ms = null;
@@ -1058,7 +1092,7 @@ function commandQueueGuardMS(action, params = {}) {
   }
   if (ms === null) return 300000;
   if (ms > MAX_HUMAN_WAIT_MS) ms = MAX_HUMAN_WAIT_MS;
-  if (action === "wait_human" || action === "wait_for" || action === "wait" || action === "new" || action === "navigate") ms += 10000;
+  if (action === "wait_human" || action === "wait_for" || action === "wait" || action === "new" || action === "navigate") ms += 18000;
   return ms + 2000;
 }
 

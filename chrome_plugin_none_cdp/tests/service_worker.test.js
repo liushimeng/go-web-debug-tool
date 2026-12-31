@@ -278,6 +278,9 @@ function createHarness(shared = {}) {
         for (const id of tabIds) tabs.get(id).groupId = groupID;
         return groupID;
       },
+      async ungroup(ids) {
+        for (const id of [].concat(ids)) { const tab = tabs.get(id); if (tab) tab.groupId = undefined; }
+      },
       onUpdated: listener(),
       onRemoved: { addListener(fn) { tabRemovedListeners.push(fn); } },
       onAttached: listener(),
@@ -1594,6 +1597,86 @@ test("queue guard: a never-settling handler releases pageQueues and busy flag so
   await sleep(50);
   assert.equal(await vm.runInContext(`busyTabs.has(${JSON.stringify(pageID)})`, harness.context), false);
   assert.equal(await vm.runInContext(`pageQueues.has(${JSON.stringify(pageID)})`, harness.context), false);
+});
+
+// ---- JS 模态框（alert / confirm / prompt）卡住受管页：注入按上限失败并给出处置提示 ----
+
+// 2026-12-31 锐捷 SMP 自助平台实测：未登录页 window.alert 后 status 停在 loading，任何注入都不再
+// 返回；此前裸 await 要等桥接按 command_timeout_ms 切断，调用方只拿到「extension command timed out」。
+test("JS dialog: a blocked page injection fails within the deadline with a dialog hint; fetch stays unbounded", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const pageID = await openHealthy(harness);
+
+  const origExec = harness.context.chrome.scripting.executeScript;
+  let fetchDelayMS = 0;
+  harness.context.chrome.scripting.executeScript = function (opts) {
+    const request = opts && opts.args && opts.args[0];
+    const op = request && typeof request === "object" && request.op;
+    if (typeof op === "string" && /^fetch/.test(op) && fetchDelayMS) {
+      return new Promise((resolve) => setTimeout(() => resolve(origExec.call(this, opts)), fetchDelayMS));
+    }
+    if (typeof op === "string") return new Promise(() => {}); // 页面线程被 alert 占用，注入永不返回
+    return origExec.call(this, opts);
+  };
+  vm.runInContext("injectionDeadlineMS = () => 40;", harness.context);
+
+  const started = Date.now();
+  const blocked = await Promise.race([
+    outcome(harness.command("look", { info: "page_meta" }, pageID)),
+    sleep(2000).then(() => ({ timeout: true })),
+  ]);
+  assert.notEqual(blocked.timeout, true, "a blocked injection must fail within the deadline instead of hanging");
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error.code, 2002);
+  assert.match(String(blocked.error.message), /JavaScript dialog/);
+  assert.equal(blocked.error.data.reason, "injection_timeout");
+  assert.equal(blocked.error.data.op, "page_meta");
+  assert.ok(Date.now() - started < 1000, "the deadline must be honoured promptly");
+  assert.equal(await vm.runInContext(`pageQueues.has(${JSON.stringify(pageID)})`, harness.context), false, "queue slot released");
+  assert.equal(await vm.runInContext(`busyTabs.has(${JSON.stringify(pageID)})`, harness.context), false, "busy flag released");
+
+  // 同一页上后续的写入类动作同样按上限失败，而不是排在一个永不结束的命令后面
+  const click = await Promise.race([
+    outcome(harness.command("click", { selector: "#go" }, pageID)),
+    sleep(2000).then(() => ({ timeout: true })),
+  ]);
+  assert.notEqual(click.timeout, true);
+  assert.equal(click.ok, false);
+  assert.equal(click.error.data && click.error.data.op, "click");
+
+  // fetch 系列自带 timeout_ms：注入超过注入上限也必须照常返回
+  harness.context.fetch = async (url) => ({
+    ok: true, status: 200, url, headers: { get: () => "application/json", entries: () => [] }, text: async () => "{\"ok\":true}",
+  });
+  fetchDelayMS = 150;
+  const slowFetch = await outcome(harness.command("look", { info: "fetch", url: "/api/me", as_text: true }, pageID));
+  assert.equal(slowFetch.ok, true, `fetch must stay unbounded: ${slowFetch.ok ? "" : slowFetch.error.message}`);
+  assert.equal(slowFetch.value.text, "{\"ok\":true}");
+});
+
+test("JS dialog: detach still releases the page when the badge injection never settles", async () => {
+  const harness = createHarness();
+  await bridgeReady(harness);
+  const pageID = await openHealthy(harness);
+
+  const origExec = harness.context.chrome.scripting.executeScript;
+  harness.context.chrome.scripting.executeScript = function (opts) {
+    const request = opts && opts.args && opts.args[0];
+    if (request && typeof request === "object" && request.op === "badge") return new Promise(() => {});
+    return origExec.call(this, opts);
+  };
+  const started = Date.now();
+  const detached = await Promise.race([
+    outcome(harness.command("detach", {}, pageID)),
+    sleep(4000).then(() => ({ timeout: true })),
+  ]);
+  assert.notEqual(detached.timeout, true, "detach must not wait for a blocked badge injection");
+  assert.equal(detached.ok, true, detached.ok ? "" : detached.error.message);
+  assert.equal(detached.value.detached, true);
+  assert.equal(detached.value.title, "");
+  assert.equal(await vm.runInContext(`managedTabs.has(${tabNumberOf(pageID)})`, harness.context), false);
+  assert.ok(Date.now() - started < 3600, "badge removal is bounded by its own 3 s deadline instead of the injection deadline");
 });
 
 test("cancel: bridge cancel message promptly aborts a hung navigate and frees its queue slot", async () => {

@@ -687,6 +687,33 @@ func TestCommandTimeoutFollowsFetchDeadline(t *testing.T) {
 	}
 }
 
+// TestCommandTimeoutOutlastsExtensionWorstCase verifies that navigate / new / wait_for /
+// wait_human budget timeout_ms + 18 s. Beyond timeout_ms the extension may spend up to
+// 4 s on the document marker, 10 s on tabs.update, 3 s on the closing tabs.get (navigate),
+// or 15 s per check injection when a JS dialog blocks the page (wait_for); the caller must
+// get the extension's structured result (load_timeout / 2101 not_committed), not this generic
+// timeout (2026-12-31: an alert-blocked page made navigate hit the old +10 s budget first).
+func TestCommandTimeoutOutlastsExtensionWorstCase(t *testing.T) {
+	s, _ := testHTTPServer(t)
+	cases := []struct {
+		action string
+		params map[string]any
+		want   time.Duration
+	}{
+		{"navigate", map[string]any{"timeout_ms": 20000}, 38 * time.Second},
+		{"new", map[string]any{"timeout_ms": 20000}, 38 * time.Second},
+		{"wait_for", map[string]any{"timeout_ms": 20000}, 38 * time.Second},
+		{"wait_human", map[string]any{"timeout_ms": 20000}, 38 * time.Second},
+		{"wait", map[string]any{"wait_ms": 5000}, 23 * time.Second},
+		{"navigate", map[string]any{}, time.Duration(s.cfg.CommandTimeoutMS+18000) * time.Millisecond},
+	}
+	for _, tc := range cases {
+		if got := s.commandTimeout(tc.action, tc.params); got != tc.want {
+			t.Fatalf("%s %v: got %s want %s", tc.action, tc.params, got, tc.want)
+		}
+	}
+}
+
 // look info=fetch 的 challenge_status 原样透传到发给扩展的命令报文（桥接不校验、不改写、不重试）；
 // 扩展随结果带回的 warmup_navigated / first_status 也原样回到 REST 信封。
 func TestFetchChallengeStatusRoundTripsToTheExtension(t *testing.T) {

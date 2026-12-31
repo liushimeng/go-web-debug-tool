@@ -37,7 +37,7 @@ MCP Client ──stdio JSON-RPC┤
 
 | 文件 | 职责 |
 |------|------|
-| `manifest.json` | MV3 清单（0.9.0，带固定 `key`，扩展 ID 与加载路径无关）。权限 `tabs/scripting/storage/tabGroups/activeTab/offscreen/tabCapture`；**无 `debugger`、无常驻 content scripts、无 web_accessible_resources** |
+| `manifest.json` | MV3 清单（0.9.1，带固定 `key`，扩展 ID 与加载路径无关）。权限 `tabs/scripting/storage/tabGroups/activeTab/offscreen/tabCapture`；**无 `debugger`、无常驻 content scripts、无 web_accessible_resources** |
 | `service_worker.js` | WebSocket、受管标签集合、红色标签组、按需注入、导航与取消（含错误页失败信号 `2004`）、全页截图的滚动分段采集、fetch 挑战预热（`challenge_status`：导航一次 + 重发一次）；命令分派表 `pageCommands` 派生 hello 的能力清单；`hello_ok` 的版本匹配结果驱动工具栏角标与受管 Tab 标题提示；连接单飞（冷启动时 `connect()` 与闹钟 / `onInstalled` 触发的重连共用一次尝试）、鉴权状态只跟当前连接走、闹钟兜底重连 |
 | `version.js` | 扩展 ↔ 桥接协议常量 `EXTENSION_PROTOCOL_VERSION`，与 `bridge/compat.go` 一致（`bridge/manifest_test.go` 断言） |
 | `record_capture.js` | 录制会话：`tab_capture` / `visible_tab` / `synthetic`、activeTab 授权、采集失败自动降级、前台保持、隐私检查与帧回传 |
@@ -110,6 +110,8 @@ MCP 工具：`plugin_status`、`plugin_check_version`（三方版本匹配报告
 **站点不可达（`2004`）**：导航落在 Chrome 错误页（DNS 失败、主机不可达、连接重置 / 超时、证书错误）时 `new` / `new_tab` / `navigate` / `reload` / `back` / `forward` 立即返回 `2004`，对该页的后续 `look` / `eval_js` 同样返回 `2004`。`new` / `new_tab` 失败的标签页由扩展关闭（`keep_failed=true` 保留）。这是该地址的**终态**：不重试、不绕过，记录后停下或换通道，由人工排查网络。
 
 **超时仍未提交（`2101`，`data.reason=not_committed`）**：标签页保持打开并随错误返回 `page_id`，按 `page_id` 继续 `wait` 或 `close`，不要原样重试。`load_timeout=true` 才表示页面已提交、仍在加载。`pages/list` 按目标地址列出尚未提交的受管 Tab（`committed=false`），`close` 对任何受管 Tab 都有效。判定表与读取任意网站的通用流程见 [`README.md`](./README.md) §4.6。
+
+**页面被 JS 模态框卡住（≥ 0.9.1）**：页面 `window.alert()` 后 `status` 停在 `loading`、任何注入都不返回。单次注入按 15 秒上限失败：`look` / 写入类动作返回 `2002`（`data.reason=injection_timeout`，message 提示 `a JavaScript dialog … is blocking it`），`navigate` / `new` 返回 `2101 not_committed`；`fetch` 系列自带超时不受此上限影响，`detach` 不因去标注入卡住而失败。弹窗只能人工点掉；急着继续就 `close` 该页、在没有弹窗的地址重开（2026-12-31 锐捷 SMP 自助平台实测）。
 
 ## 7. Agent 调用示例
 

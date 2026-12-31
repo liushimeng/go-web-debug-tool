@@ -466,7 +466,13 @@ func (s *Server) commandTimeout(action string, params map[string]any) time.Durat
 		}
 	}
 	if action == "wait_human" || action == "wait_for" || action == "wait" || action == "new" || action == "navigate" {
-		ms += 10000
+		// Must outlast the extension's own worst case beyond timeout_ms, so the caller gets the
+		// extension's structured result (load_timeout / 2101 not_committed) instead of this
+		// generic timeout: navigate spends up to 4 s on the document marker + 10 s on
+		// tabs.update + 3 s on the closing tabs.get; a wait_for whose page is blocked by a JS
+		// dialog loses up to 15 s per check injection. The extension's queue guard mirrors
+		// this figure (+2 s) so it never fires while the bridge is still waiting.
+		ms += 18000
 	}
 	return time.Duration(ms) * time.Millisecond
 }
