@@ -82,19 +82,19 @@ curl -X POST http://127.0.0.1:29100/v1/status \
   "data": {
     "extension_connected": true,
     "extension_id": "dmjbeokdnjmfaijgcalbplhceclaepgd",
-    "extension_version": "0.9.1",
-    "bridge_version": "0.9.1",
+    "extension_version": "0.9.2",
+    "bridge_version": "0.9.2",
     "status_page": "http://127.0.0.1:29100/",
     "auto_reload_outdated_extension": true,
     "extension_instance_id": "ded19708a9de0d8f",
     "extension_instances": [
-      {"instance_id": "ded19708a9de0d8f", "extension_version": "0.9.1", "state": "active", "last_seen": "2026-12-31T03:40:00Z"}
+      {"instance_id": "ded19708a9de0d8f", "extension_version": "0.9.2", "state": "active", "last_seen": "2026-12-31T03:40:00Z"}
     ],
     "extension_busy_rejects": 0,
     "version_match": {
       "match": "ok", "compatible": true, "reload_advised": false,
-      "bridge_version": "0.9.1", "protocol_version": 1, "min_extension_version": "0.5.0",
-      "extension_version": "0.9.1", "extension_protocol_version": 1, "extension_capabilities": ["…"], "hint": ""
+      "bridge_version": "0.9.2", "protocol_version": 1, "min_extension_version": "0.5.0",
+      "extension_version": "0.9.2", "extension_protocol_version": 1, "extension_capabilities": ["…"], "hint": ""
     },
     "mode": "chrome_extension_none_cdp"
   }
@@ -398,7 +398,7 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 | 超时仍未提交 | 导航返回 `2101`，`data.reason=not_committed`，带 `page_id` | 按 `page_id` 继续等或 `close`；不要原样重试 |
 | 页面仍在加载 | 导航成功但 `load_timeout=true` | 先看 `committed`：`false` 表示文档代次没变、页面仍停在上一页（旧文档），此时 `look text/dom` 读到的是**旧内容**，不要当成目标页解析；用 `wait`（`ready_state=complete` 或选择器）继续等，再读取 |
 | 登录 / 验证码 / 人机验证 | 页面可读，正文开头是验证页 | `wait-human` 等人工完成，**不绕过** |
-| 导航后落在人机挑战页（Cloudflare「Just a moment」、百度安全验证、极验滑块…） | `wait_for {"challenge":true}` 不成立，`failures` 带 `challenge_title=…` / `challenge_selector present` | 先等挑战自动过去（`timeout_ms` 15 s 左右），再等业务选择器；超时仍是挑战页就按登录 / 验证码处理停下等人工，不循环重试、不绕过（≥ 0.8.3） |
+| 导航后落在人机挑战页（Cloudflare「Just a moment」、百度安全验证、极验滑块…） | `wait_for {"challenge":true}` 不成立，`failures` 带 `challenge_title=…` / `challenge_selector present` | 先等挑战自动过去（`timeout_ms` 15 s 左右），再等业务选择器；超时仍是挑战页就按登录 / 验证码处理停下等人工，不循环重试、不绕过（≥ 0.8.3）。标题词表 ≥ 0.9.2 含「验证码 / 滑动验证」：此前猎聘「安全中心-验证码」、51job「滑动验证页面」不命中任何词，`challenge:true` 会在验证页上直接判成立（2026-12-31 实测）；业务页标题本身带「验证码」的站点不要用 `challenge:true`，改用 `title_not_match` 窄正则或业务选择器 |
 | 站点拦截（封禁页、`Access Denied`、403 页面） | 页面可读，正文开头是拦截说明 | 不换 IP、不改指纹重试；记录受阻并停下 |
 | 页面脚本策略禁止 `unsafe-eval` | `eval_js` 返回 `2002`，message 以 `EvalError: Evaluating a string as JavaScript violates the following Content Security Policy directive` 开头 | 不是站点拦截：同源取数 / 下载改用 `look info=fetch`，DOM 读取照旧；只有确需页面 JS 变量时才受限 |
 | 扩展瞬断 | `2100 Chrome extension disconnected`：MV3 的 Service Worker 被浏览器回收（单个受管页也会发生）或扩展被重载，在途命令立即以 2100 失败（不会被执行两次），通常 1 秒内自动重连 | 只读命令（`look` / 读取用的 `eval_js` / `close`）轮询 `/v1/status` 等 `extension_connected` 恢复后原样重发，重发次数设上限；`page_id` 仍有效。`new` 不要原样重发——响应丢失时无法判断标签页是否已建，按地址在 `pages/list` 里对账。短时间里反复断连说明浏览器内存紧张，放慢导航间隔 |
@@ -464,7 +464,7 @@ MV3 没有 `captureBeyondViewport`，扩展通过「滚动受管 Tab → 逐屏 
 
 条件支持 `selector`、`selector_visible`、`text`、`url_contains`、`ready_state`，全部满足才返回。等待期间允许跨页导航；取消 MCP/HTTP 请求会向扩展发送取消，超时返回 `2102`。最大等待为一小时。
 
-**≥ 0.8.3 新增条件**（`wait_for` / `wait-human` 共用，可平铺或放 `ready`）：`title_contains`（标题包含）、`title_not_match`（正则，标题匹配则不成立）、`selector_absent`（选择器不存在才成立）、`challenge:true`（**挑战页已过去**：标题不匹配 `just a moment|attention required|security check|access denied|verifying|checking your browser|unusual traffic|安全验证|访问验证|请完成验证|输入验证码|验证失败|人机验证|滑块验证`，且页面里没有 `#challenge-form,#cf-challenge-running,.nc_wrapper,#captcha,.geetest_panel,.geetest_holder,#verify-form,.captcha-container`）。反爬站点导航后先 `{"action":"wait_for","params":{"challenge":true,"timeout_ms":15000}}` 再等业务选择器；常量与根工程 `chrome_wait_for.go` 逐字一致。**只等待、不绕过**：超时仍停在挑战页就按登录 / 验证码处理等人工。旧扩展（<0.8.3）收到这些条件会被桥接以 `2105` 拒绝（`data.hint` 给出处理步骤）——它会把未知条件当成成立。
+**≥ 0.8.3 新增条件**（`wait_for` / `wait-human` 共用，可平铺或放 `ready`）：`title_contains`（标题包含）、`title_not_match`（正则，标题匹配则不成立）、`selector_absent`（选择器不存在才成立）、`challenge:true`（**挑战页已过去**：标题不匹配 `just a moment|attention required|security check|access denied|verifying|checking your browser|unusual traffic|安全验证|访问验证|请完成验证|输入验证码|验证失败|人机验证|滑块验证|验证码|滑动验证`（≥ 0.9.2 补后两项），且页面里没有 `#challenge-form,#cf-challenge-running,.nc_wrapper,#captcha,.geetest_panel,.geetest_holder,#verify-form,.captcha-container`）。反爬站点导航后先 `{"action":"wait_for","params":{"challenge":true,"timeout_ms":15000}}` 再等业务选择器；常量与根工程 `chrome_wait_for.go` 逐字一致。**只等待、不绕过**：超时仍停在挑战页就按登录 / 验证码处理等人工。旧扩展（<0.8.3）收到这些条件会被桥接以 `2105` 拒绝（`data.hint` 给出处理步骤）——它会把未知条件当成成立。
 
 ## 6. 独立 stdio MCP
 

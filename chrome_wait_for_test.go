@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -187,6 +188,35 @@ func TestWaitPredicateMatchesPluginCheck(t *testing.T) {
 	for _, failure := range []string{"selector not found: ", "selector still present: ", "challenge_selector present", "title_not_match regex invalid"} {
 		if !strings.Contains(plugin, failure) || !strings.Contains(waitPredicateJS, failure) {
 			t.Fatalf("failure text %q missing on one side", failure)
+		}
+	}
+}
+
+// TestWaitChallengeTitleCoversVerificationPages 固化挑战页标题词表（0.9.2 起含「验证码 / 滑动验证」）：
+// 猎聘安全中心「安全中心-验证码」与 51job「滑动验证页面」此前不命中任何词，challenge:true 会在验证页上直接判成立。
+// 受管 Tab 标题带「GoWebDebugTool | 」前缀，前缀本身绝不能被判成挑战页。
+func TestWaitChallengeTitleCoversVerificationPages(t *testing.T) {
+	re := regexp.MustCompile("(?i)" + waitChallengeTitleRE)
+	for _, title := range []string{
+		"GoWebDebugTool | 安全中心-验证码",
+		"GoWebDebugTool | 滑动验证页面",
+		"Just a moment...",
+		"Attention Required! | Cloudflare",
+		"百度安全验证",
+		"请完成验证",
+		"GoWebDebugTool | 输入短信验证码",
+	} {
+		if !re.MatchString(title) {
+			t.Fatalf("challenge title %q should match waitChallengeTitleRE", title)
+		}
+	}
+	for _, title := range []string{
+		"GoWebDebugTool | ",
+		"GoWebDebugTool | 「AI全栈招聘」_庭宇招聘-BOSS直聘",
+		"GoWebDebugTool | 「全国招聘」-2026年全国人才招聘信息 -",
+	} {
+		if re.MatchString(title) {
+			t.Fatalf("normal title %q must not be treated as a challenge page", title)
 		}
 	}
 }

@@ -247,7 +247,7 @@ modifier 支持: `ctrl/control/shift/alt/option/meta/cmd/command`，大小写不
   `ready_state`（`interactive`/`complete`）、`url_contains`、`text`、`selector`、`selector_visible`、
   `selector_absent`、`title_contains`、`title_not_match`（正则）、`challenge`。
 - `challenge:true` = 页面不再处于人机挑战态：标题不匹配
-  `just a moment|attention required|security check|access denied|verifying|checking your browser|unusual traffic|安全验证|访问验证|请完成验证|输入验证码|验证失败|人机验证|滑块验证`，
+  `just a moment|attention required|security check|access denied|verifying|checking your browser|unusual traffic|安全验证|访问验证|请完成验证|输入验证码|验证失败|人机验证|滑块验证|验证码|滑动验证`（≥ 0.9.2 补「验证码 / 滑动验证」），
   且页面里没有 `#challenge-form,#cf-challenge-running,.nc_wrapper,#captcha,.geetest_panel,.geetest_holder,#verify-form,.captcha-container`。
   常量与 `chrome_plugin_none_cdp/page_operation.js` 的 `CHALLENGE_TITLE/CHALLENGE_SELECTOR` 逐字一致（`chrome_wait_for_test.go` 断言）。
 - 返回 `{matched:true,url,title,ready_state,waited_ms,failures:[]}`；超时 `2002`，`message` 带最后一次 `failures`。

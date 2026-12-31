@@ -88,7 +88,7 @@ async function pageOperation(request) {
   // CHALLENGE_TITLE / CHALLENGE_SELECTOR 与根工程 chrome_wait_for.go 的 waitChallengeTitleRE /
   // waitChallengeSelector 逐字一致（两侧测试断言）：challenge:true = 标题不像人机挑战页、
   // 页面里没有挑战容器、且已有 body。反爬站导航后先落在挑战页，等它过去再找业务选择器。
-  const CHALLENGE_TITLE = /(?:just a moment|attention required|security check|access denied|verifying|checking your browser|unusual traffic|安全验证|访问验证|请完成验证|输入验证码|验证失败|人机验证|滑块验证)/i;
+  const CHALLENGE_TITLE = /(?:just a moment|attention required|security check|access denied|verifying|checking your browser|unusual traffic|安全验证|访问验证|请完成验证|输入验证码|验证失败|人机验证|滑块验证|验证码|滑动验证)/i;
   const CHALLENGE_SELECTOR = "#challenge-form,#cf-challenge-running,.nc_wrapper,#captcha,.geetest_panel,.geetest_holder,#verify-form,.captcha-container";
   const check = (condition = {}) => {
     const failures = [];

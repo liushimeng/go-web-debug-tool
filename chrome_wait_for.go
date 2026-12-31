@@ -26,8 +26,10 @@ import (
 
 // waitChallengeTitleRE / waitChallengeSelector 必须与 page_operation.js 的
 // CHALLENGE_TITLE / CHALLENGE_SELECTOR 逐字一致（测试断言）。
+// 0.9.2 补「验证码 / 滑动验证」：猎聘安全中心标题「安全中心-验证码」、51job 滑块页「滑动验证页面」
+// 都不含旧词表里的任何词，challenge:true 会在验证页上直接判成立（2026-12-31 实测）。
 const (
-	waitChallengeTitleRE    = "just a moment|attention required|security check|access denied|verifying|checking your browser|unusual traffic|安全验证|访问验证|请完成验证|输入验证码|验证失败|人机验证|滑块验证"
+	waitChallengeTitleRE    = "just a moment|attention required|security check|access denied|verifying|checking your browser|unusual traffic|安全验证|访问验证|请完成验证|输入验证码|验证失败|人机验证|滑块验证|验证码|滑动验证"
 	waitChallengeSelector   = "#challenge-form,#cf-challenge-running,.nc_wrapper,#captcha,.geetest_panel,.geetest_holder,#verify-form,.captcha-container"
 	waitDefaultTimeoutMS    = 30000
 	waitMinPollMS           = 100
